@@ -1005,11 +1005,7 @@ static void probe_ops(void)
     OP("resize-0x0", p_resize, p_resize(s.pc, c0), "invalid size");
     OP("resize-80x25", p_resize, p_resize(s.pc, c80), "");
     /* After each operation that is not a resize, a resize to 81x25 or 80x25 shows whether the
-     * host still handles signals at all. */
-    OP("clear-keep-cursor-row", p_clear, p_clear(s.pc, TRUE), "");
-    OP("check-resize-81x25-after-clear-keep", p_resize, p_resize(s.pc, c81), "");
-    OP("clear", p_clear, p_clear(s.pc, FALSE), "");
-    OP("check-resize-80x25-after-clear", p_resize, p_resize(s.pc, c80), "");
+     * host still handles signals at all. Clear comes last: on some hosts it stops later signals. */
     OP("showhide-hide", p_showhide, p_showhide(s.pc, FALSE), "");
     OP("showhide-show", p_showhide, p_showhide(s.pc, TRUE), "");
     OP("check-resize-81x25-after-showhide", p_resize, p_resize(s.pc, c81), "");
@@ -1065,6 +1061,10 @@ static void probe_ops(void)
         /* the packed HPCON is not closed: closing it would wait for the host to exit */
     }
     OP("check-resize-80x25-after-pack", p_resize, p_resize(s.pc, c80), "");
+    OP("clear-keep-cursor-row", p_clear, p_clear(s.pc, TRUE), "");
+    OP("check-resize-81x25-after-clear-keep", p_resize, p_resize(s.pc, c81), "");
+    OP("clear", p_clear, p_clear(s.pc, FALSE), "");
+    OP("check-resize-80x25-after-clear", p_resize, p_resize(s.pc, c80), "");
     {
         double close_at = qpc_ms(), close_ms = pc_close(&s, 10000);
         long code = 0;
@@ -1188,7 +1188,7 @@ static void probe_asuser(void)
     rec_str("host_image", host ? img8 : "none found");
     rec_exit(exited, code, exit_ms - s.spawn_ms);
     EnterCriticalSection(&s.lock);
-    rec_bool("child_output_seen", has_bytes(s.buf, s.len, "x"));
+    rec_bool("child_output_seen", has_bytes(s.buf, s.len, "SHORT-MARKER"));
     LeaveCriticalSection(&s.lock);
     rec_session(&s, s.spawn_ms);
     rec_end();
