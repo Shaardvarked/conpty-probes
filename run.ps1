@@ -48,7 +48,7 @@ function New-Combo([string]$dllVersion, [string]$hostVersion) {
 function Invoke-Probes([string[]]$names, [int]$runs, [string]$combo, [string]$dll) {
     if ($dll) { $env:CONPROBE_DLL = $dll } else { Remove-Item Env:CONPROBE_DLL -ErrorAction SilentlyContinue }
     foreach ($name in $names) {
-        $n = if ($name -in @("env", "render", "render1", "render1-noanswer", "asuser", "stdio", "leak")) { 1 } else { $runs }
+        $n = if ($name -in @("env", "render", "render1", "render1-noanswer", "asuser", "quickexit", "stdio", "leak")) { 1 } else { $runs }
         for ($run = 1; $run -le $n; $run++) {
             $stdout = "out-$name-$run.jsonl"
             $stderr = "err-$name-$run.txt"
@@ -71,8 +71,8 @@ function Invoke-Probes([string[]]$names, [int]$runs, [string]$combo, [string]$dl
     }
 }
 
-$full = @("env", "eof", "closeinput", "ctrl", "render", "ops", "asuser", "ownerdeath", "stdio", "leak")
-$short = @("env", "eof", "closeinput", "ctrl", "render1", "render1-noanswer", "ops", "asuser", "ownerdeath")
+$full = @("env", "eof", "closeinput", "ctrl", "render", "ops", "asuser", "quickexit", "ownerdeath", "stdio", "leak")
+$short = @("env", "eof", "closeinput", "ctrl", "render1", "render1-noanswer", "ops", "asuser", "quickexit", "ownerdeath")
 Remove-Item -ErrorAction SilentlyContinue $Out
 $kind, $version = $Group -split ":", 2
 switch ($kind) {

@@ -1,7 +1,7 @@
 /* conprobe: measures how the Windows pseudoconsole (ConPTY) behaves on the machine it runs on.
  *
  * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render render1 render1-noanswer
- *                            ops asuser ownerdeath stdio all)
+ *                            ops asuser quickexit ownerdeath stdio all)
  *
  * With the environment variable CONPROBE_DLL set to the path of a conpty.dll, the probes use
  * that DLL's Conpty* functions instead of kernel32's. The DLL starts the OpenConsole.exe beside
@@ -981,7 +981,7 @@ static void probe_ops(void)
     DWORD old[64], host_pid;
     HANDLE ready, th;
     double base;
-    COORD c100 = {100, 30}, c60 = {60, 20}, c0 = {0, 0}, c80 = {80, 25}, c90 = {90, 28};
+    COORD c100 = {100, 30}, c60 = {60, 20}, c0 = {0, 0}, c80 = {80, 25}, c81 = {81, 25}, c90 = {90, 28};
     int nold;
 
     temp_path(side, sizeof side, "ops");
@@ -1004,13 +1004,19 @@ static void probe_ops(void)
     OP("resize-60x20", p_resize, p_resize(s.pc, c60), "");
     OP("resize-0x0", p_resize, p_resize(s.pc, c0), "invalid size");
     OP("resize-80x25", p_resize, p_resize(s.pc, c80), "");
+    /* After each operation that is not a resize, a resize to 81x25 or 80x25 shows whether the
+     * host still handles signals at all. */
     OP("clear-keep-cursor-row", p_clear, p_clear(s.pc, TRUE), "");
+    OP("check-resize-81x25-after-clear-keep", p_resize, p_resize(s.pc, c81), "");
     OP("clear", p_clear, p_clear(s.pc, FALSE), "");
+    OP("check-resize-80x25-after-clear", p_resize, p_resize(s.pc, c80), "");
     OP("showhide-hide", p_showhide, p_showhide(s.pc, FALSE), "");
     OP("showhide-show", p_showhide, p_showhide(s.pc, TRUE), "");
+    OP("check-resize-81x25-after-showhide", p_resize, p_resize(s.pc, c81), "");
     snprintf(note, sizeof note, "window %p", (void *)owner_window);
     OP("reparent-window", p_reparent && owner_window, p_reparent(s.pc, owner_window), note);
     OP("reparent-null", p_reparent, p_reparent(s.pc, NULL), "");
+    OP("check-resize-80x25-after-reparent", p_resize, p_resize(s.pc, c80), "");
     {
         HANDLE hp = NULL;
         HRESULT hr = 0;
@@ -1058,6 +1064,7 @@ static void probe_ops(void)
         op_record(&s, "pack-then-resize-90x28", p_pack != NULL && layout_ok, hr, base, at, from, note);
         /* the packed HPCON is not closed: closing it would wait for the host to exit */
     }
+    OP("check-resize-80x25-after-pack", p_resize, p_resize(s.pc, c80), "");
     {
         double close_at = qpc_ms(), close_ms = pc_close(&s, 10000);
         long code = 0;
@@ -1077,6 +1084,55 @@ static void probe_ops(void)
     if (owner_window)
         PostMessageW(owner_window, WM_QUIT, 0, 0);
     WaitForSingleObject(th, 2000);
+}
+
+/* A child that writes a marker and exits after lingering N ms: does the marker reach the
+ * terminal, with and without ReleasePseudoConsole? */
+static void probe_quickexit(void)
+{
+    static const int lingers[] = {0, 10, 30, 100, 300};
+    size_t i;
+    int rel;
+
+    for (rel = 0; rel < 2; rel++) {
+        for (i = 0; i < sizeof lingers / sizeof *lingers; i++) {
+            session s;
+            char variant[48];
+            WCHAR args[32];
+            double exit_ms = 0;
+            long code = 0;
+            int exited, eof_early = 0;
+
+            snprintf(variant, sizeof variant, "linger-%d%s", lingers[i], rel ? "-release" : "");
+            if (rel && !p_release) {
+                rec_begin("quickexit", variant);
+                rec_str("skipped", "no ReleasePseudoConsole");
+                rec_end();
+                continue;
+            }
+            swprintf(args, 32, L"linger %d", lingers[i]);
+            if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE, 1)) {
+                rec_fail("quickexit", variant, "open or spawn failed", &s);
+                pc_cleanup(&s);
+                continue;
+            }
+            if (rel)
+                p_release(s.pc);
+            exited = wait_child(&s, 5000, &code, &exit_ms);
+            eof_early = wait_reader(&s, 1500);
+            pc_close(&s, 10000);
+            wait_reader(&s, 5000);
+            rec_begin("quickexit", variant);
+            rec_exit(exited, code, exit_ms - s.spawn_ms);
+            rec_bool("eof_before_close", eof_early);
+            EnterCriticalSection(&s.lock);
+            rec_bool("marker_seen", has_bytes(s.buf, s.len, "QUICK-MARKER"));
+            LeaveCriticalSection(&s.lock);
+            rec_session(&s, exit_ms);
+            rec_end();
+            pc_cleanup(&s);
+        }
+    }
 }
 
 /* CreatePseudoConsoleAsUser with this process's own token: does it start a working host? */
@@ -1389,6 +1445,8 @@ int main(int argc, char **argv)
         probe_ops();
     if (all || strcmp(probe, "asuser") == 0)
         probe_asuser();
+    if (all || strcmp(probe, "quickexit") == 0)
+        probe_quickexit();
     if (all || strcmp(probe, "render") == 0) {
         probe_render("plain", L"emit", 0, 0);
         probe_render("answer-requests", L"emit", 0, 1);

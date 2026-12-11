@@ -12,6 +12,7 @@
  *
  * Modes:
  *   short             write "x" and a newline, exit 0
+ *   linger N          write QUICK-MARKER and a newline, wait N ms, exit 0
  *   marker [LOG]      write ESCAPE-MARKER-42 and a newline to the standard output handle as
  *                     received, and log what the standard handles are; exit 0
  *   item N            write catalogue item N (1 to 17) between markers, exit 7
@@ -345,10 +346,16 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "";
 
     QueryPerformanceFrequency(&qpf);
-    if (argc > 2 && strcmp(mode, "item") != 0)
+    if (argc > 2 && strcmp(mode, "item") != 0 && strcmp(mode, "linger") != 0)
         side = CreateFileA(argv[2], FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     side_log("start pid=%lu mode=%s", (unsigned long)GetCurrentProcessId(), mode);
+    if (strcmp(mode, "linger") == 0 && argc > 2) {
+        out("QUICK-MARKER\r\n");
+        if (atoi(argv[2]) > 0)
+            Sleep((DWORD)atoi(argv[2]));
+        return 0;
+    }
     if (strcmp(mode, "short") == 0) {
         out("x\r\n");
         return 0;
