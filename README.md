@@ -23,7 +23,7 @@ The workflow lists every release on NuGet and runs, on each runner:
 | --- | --- |
 | `inbox` | the built-in pseudoconsole; every probe |
 | `matched:V` | release V's `conpty.dll` with release V's `OpenConsole.exe`; every probe |
-| `dll:V` | release V's `conpty.dll` with no `OpenConsole.exe`, then with every other release's; a shorter set (`env`, `eof`, `closeinput`, `ctrl`, `render1`, `ownerdeath`) |
+| `dll:V` | release V's `conpty.dll` with no `OpenConsole.exe`, then with every other release's; a shorter set (`env`, `eof`, `closeinput`, `ctrl`, `render1` with requests answered and unanswered, `ops`, `asuser`, `ownerdeath`), so that which half decides each behaviour shows |
 
 ## What each probe measures
 
@@ -34,6 +34,8 @@ The workflow lists every release on NuGet and runs, on each runner:
 | `closeinput` | What happens to a child blocked reading its console input (with `ReadFile` and with `ReadConsoleW`) when the host closes the input pipe: does the read end, fail, or does the child end? |
 | `ctrl` | Which console control events the child receives when the host types Ctrl+C (byte 0x03), and then when the host calls `ClosePseudoConsole` while the child is still running. |
 | `render` | The exact bytes the host writes for a fixed catalogue of child output (colours, titles set by OSC 0 and by `SetConsoleTitleW`, OSC 8 links, an unknown OSC, mode 2027, combining marks, emoji, CJK, a ZWJ sequence, BEL, a long line, CR, cursor moves, the alternate screen, focus-event mode). It covers three cases: requests left unanswered; cursor-position and device-attribute requests answered; and `PSEUDOCONSOLE_INHERIT_CURSOR`. It also records when the child's first output arrived, so a host that waits for a reply shows up as a delay. Each item also runs alone in its own session (`item-…` variants) on a 120×50 screen, since the host repaints its screen and a whole catalogue can overpaint earlier items. |
+| `ops` | Every pseudoconsole operation in turn on a running child: resize to 100×30, 60×20, 0×0 (invalid) and back; clear, keeping the cursor row and not; show/hide; reparent to a window of the host's and back to none; duplicating the host process handle; and, with a `conpty.dll`, packing a new handle from the three underneath and resizing through it. Each records whether the function exists, its result, and the bytes the host wrote; the child logs every change it sees in its window and buffer size, cursor, first rows, window visibility, owner and parent, and every input event (window-size, focus, key). |
+| `asuser` | `CreatePseudoConsoleAsUser` with the probe's own token: which host starts, and whether a child's output arrives. |
 | `ownerdeath` | When the process that owns a pseudoconsole is killed, whether its conhost and its child keep running, and which control events the child gets. |
 | `stdio` | With the host's own standard output redirected to a file, where a child writing to its standard output handle lands: in that file or in the pseudoconsole. Three ways of starting the child: as Microsoft's sample does (no standard handles given) with handle inheritance off and on, and with `STARTF_USESTDHANDLES` and NULL handles. |
 | `leak` | Whether each create-run-close cycle leaves a handle in the host process or a conhost running (20 cycles). |

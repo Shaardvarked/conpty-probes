@@ -23,6 +23,9 @@
  *                     3 on an error
  *   ctrl LOG          log READY, then wait 10 s for console control events; exit 5
  *   alive LOG         log READY, then log "tick" every 100 ms for 60 s; exit 6
+ *   watch LOG         write five lines, log READY, then for 20 s log every change of the window
+ *                     and buffer size, cursor, first two rows, console window visibility, owner
+ *                     and parent, and every console input event; exit 8
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -234,6 +237,96 @@ static int mode_ctrl(void)
     return 5;
 }
 
+static DWORD WINAPI watch_input(LPVOID unused)
+{
+    INPUT_RECORD rec[16];
+    DWORD n, i;
+
+    for (;;) {
+        if (!ReadConsoleInputW(con_in, rec, 16, &n)) {
+            side_log("input-error %lu", (unsigned long)GetLastError());
+            return 0;
+        }
+        for (i = 0; i < n; i++) {
+            switch (rec[i].EventType) {
+            case WINDOW_BUFFER_SIZE_EVENT:
+                side_log("event winsize %dx%d", rec[i].Event.WindowBufferSizeEvent.dwSize.X,
+                         rec[i].Event.WindowBufferSizeEvent.dwSize.Y);
+                break;
+            case FOCUS_EVENT:
+                side_log("event focus %d", rec[i].Event.FocusEvent.bSetFocus);
+                break;
+            case MENU_EVENT:
+                side_log("event menu %u", rec[i].Event.MenuEvent.dwCommandId);
+                break;
+            case KEY_EVENT:
+                side_log("event key down=%d vk=0x%x char=0x%x", rec[i].Event.KeyEvent.bKeyDown,
+                         rec[i].Event.KeyEvent.wVirtualKeyCode, rec[i].Event.KeyEvent.uChar.UnicodeChar);
+                break;
+            case MOUSE_EVENT:
+                side_log("event mouse");
+                break;
+            default:
+                side_log("event type=%u", rec[i].EventType);
+            }
+        }
+    }
+}
+
+static void row_text(SHORT row, char *out, size_t n)
+{
+    WCHAR w[41];
+    DWORD got = 0;
+    COORD at;
+    int i;
+
+    at.X = 0;
+    at.Y = row;
+    if (!ReadConsoleOutputCharacterW(con_out, w, 40, at, &got))
+        got = 0;
+    w[got] = 0;
+    for (i = (int)got - 1; i >= 0 && w[i] == L' '; i--)
+        w[i] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL);
+}
+
+static int mode_watch(void)
+{
+    char last[512] = "", now[512], r0[96], r1[96];
+    DWORD in_mode = 0;
+    int i;
+
+    GetConsoleMode(con_in, &in_mode);
+    SetConsoleMode(con_in, (in_mode | ENABLE_WINDOW_INPUT) & ~(DWORD)ENABLE_QUICK_EDIT_MODE);
+    for (i = 1; i <= 5; i++) {
+        char line[16];
+        snprintf(line, sizeof line, "line%d\r\n", i);
+        out(line);
+    }
+    CreateThread(NULL, 0, watch_input, NULL, 0, NULL);
+    side_log("READY");
+    for (i = 0; i < 800; i++) {
+        CONSOLE_SCREEN_BUFFER_INFO bi;
+        HWND w = GetConsoleWindow();
+
+        memset(&bi, 0, sizeof bi);
+        GetConsoleScreenBufferInfo(con_out, &bi);
+        row_text(0, r0, sizeof r0);
+        row_text(1, r1, sizeof r1);
+        snprintf(now, sizeof now,
+                 "state window=%dx%d buffer=%dx%d cursor=%d,%d hwnd=%p visible=%d owner=%p parent=%p row0='%s' row1='%s'",
+                 bi.srWindow.Right - bi.srWindow.Left + 1, bi.srWindow.Bottom - bi.srWindow.Top + 1, bi.dwSize.X,
+                 bi.dwSize.Y, bi.dwCursorPosition.X, bi.dwCursorPosition.Y, (void *)w, w ? IsWindowVisible(w) : -1,
+                 w ? (void *)GetWindow(w, GW_OWNER) : NULL, w ? (void *)GetAncestor(w, GA_PARENT) : NULL, r0, r1);
+        if (strcmp(now, last) != 0) {
+            side_log("%s", now);
+            strcpy(last, now);
+        }
+        Sleep(25);
+    }
+    return 8;
+}
+
 static int mode_alive(void)
 {
     int i;
@@ -280,6 +373,8 @@ int main(int argc, char **argv)
         return mode_ctrl();
     if (strcmp(mode, "alive") == 0)
         return mode_alive();
+    if (strcmp(mode, "watch") == 0)
+        return mode_watch();
     fprintf(stderr, "conchild: unknown mode '%s'\n", mode);
     return 2;
 }

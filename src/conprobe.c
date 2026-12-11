@@ -1,6 +1,7 @@
 /* conprobe: measures how the Windows pseudoconsole (ConPTY) behaves on the machine it runs on.
  *
- * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render render1 ownerdeath stdio all)
+ * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render render1 render1-noanswer
+ *                            ops asuser ownerdeath stdio all)
  *
  * With the environment variable CONPROBE_DLL set to the path of a conpty.dll, the probes use
  * that DLL's Conpty* functions instead of kernel32's. The DLL starts the OpenConsole.exe beside
@@ -33,10 +34,23 @@ typedef void *PCON;
 typedef HRESULT(WINAPI *create_fn)(COORD, HANDLE, HANDLE, DWORD, PCON *);
 typedef void(WINAPI *close_fn)(PCON);
 typedef HRESULT(WINAPI *release_fn)(PCON);
+typedef HRESULT(WINAPI *resize_fn)(PCON, COORD);
+typedef HRESULT(WINAPI *bool_fn)(PCON, BOOL);
+typedef HRESULT(WINAPI *reparent_fn)(PCON, HWND);
+typedef HRESULT(WINAPI *dup_fn)(PCON, DWORD, HANDLE *);
+typedef HRESULT(WINAPI *pack_fn)(HANDLE, HANDLE, HANDLE, PCON *);
+typedef HRESULT(WINAPI *asuser_fn)(HANDLE, COORD, HANDLE, HANDLE, DWORD, PCON *);
 
 static create_fn p_create;
 static close_fn p_close;
 static release_fn p_release;
+static resize_fn p_resize;
+static bool_fn p_clear, p_showhide;
+static reparent_fn p_reparent;
+static dup_fn p_dup;
+static pack_fn p_pack;
+static asuser_fn p_asuser;
+static HANDLE asuser_token; /* when set, pc_open creates with p_asuser */
 static LARGE_INTEGER qpf;
 static WCHAR child_exe[MAX_PATH];
 static WCHAR self_exe[MAX_PATH];
@@ -372,7 +386,8 @@ static int pc_open(session *s, DWORD flags, int answer)
         return 0;
     }
     s->opened_ms = qpc_ms();
-    s->hr = p_create(size, in_r, out_w, flags, &s->pc);
+    s->hr = asuser_token ? p_asuser(asuser_token, size, in_r, out_w, flags, &s->pc)
+                         : p_create(size, in_r, out_w, flags, &s->pc);
     CloseHandle(in_r);
     CloseHandle(out_w);
     if (FAILED(s->hr))
@@ -553,8 +568,14 @@ static void file_version(const WCHAR *path, char *out, size_t n)
 
 static void probe_env(void)
 {
-    static const char *exports[] = {"CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole",
-                                    "ReleasePseudoConsole"};
+    static const char *exports[] = {"CreatePseudoConsole",   "ResizePseudoConsole",   "ClosePseudoConsole",
+                                    "ReleasePseudoConsole",  "ClearPseudoConsole",    "ShowHidePseudoConsole",
+                                    "ReparentPseudoConsole", "CreatePseudoConsoleAsUser"};
+    static const char *conpty_exports[] = {
+        "ConptyCreatePseudoConsole",   "ConptyCreatePseudoConsoleAsUser", "ConptyResizePseudoConsole",
+        "ConptyClosePseudoConsole",    "ConptyClearPseudoConsole",        "ConptyShowHidePseudoConsole",
+        "ConptyReparentPseudoConsole", "ConptyReleasePseudoConsole",      "ConptyPackPseudoConsole",
+        "ConptyDuplicateHostProcessHandle"};
     HKEY k;
     char s[256], name[64];
     DWORD ubr = 0, n = sizeof ubr, session_id = 0;
@@ -611,7 +632,13 @@ static void probe_env(void)
         rec_str("dll_path", p8);
         file_version(dll_path, s, sizeof s);
         rec_str("dll_version", s);
-        rec_bool("dll_ConptyReleasePseudoConsole", p_release != NULL);
+        {
+            HMODULE dm = GetModuleHandleW(dll_path);
+            for (i = 0; i < sizeof conpty_exports / sizeof *conpty_exports; i++) {
+                snprintf(name, sizeof name, "dll_%s", conpty_exports[i]);
+                rec_bool(name, dm && GetProcAddress(dm, conpty_exports[i]) != NULL);
+            }
+        }
         wcscpy(oc, dll_path);
         slash = wcsrchr(oc, L'\\');
         wcscpy(slash ? slash + 1 : oc, L"OpenConsole.exe");
@@ -891,6 +918,228 @@ static void probe_render_items(void)
     }
 }
 
+/* A hidden top-level window on its own thread, which pumps its messages, so that a host
+ * that sends it messages is never blocked by this process. */
+static HWND owner_window;
+
+static DWORD WINAPI window_main(LPVOID ready)
+{
+    WNDCLASSW wc;
+    MSG msg;
+
+    memset(&wc, 0, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"conprobe-owner";
+    RegisterClassW(&wc);
+    owner_window = CreateWindowExW(0, L"conprobe-owner", L"conprobe owner", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100,
+                                   NULL, NULL, wc.hInstance, NULL);
+    SetEvent((HANDLE)ready);
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+        DispatchMessageW(&msg);
+    return 0;
+}
+
+/* One operation's record: whether the function exists, its result, and the bytes the host
+ * wrote in the 400 ms after the call. */
+static void op_record(session *s, const char *name, int available, HRESULT hr, double base, double at,
+                      size_t from, const char *note)
+{
+    rec_begin("ops", name);
+    rec_bool("available", available);
+    if (available)
+        rec_hex("hresult", (unsigned long)hr);
+    rec_num("at_ms", at - base);
+    if (note && *note)
+        rec_str("note", note);
+    EnterCriticalSection(&s->lock);
+    rec_bytes("output", s->buf ? s->buf + from : "", s->len - from);
+    LeaveCriticalSection(&s->lock);
+    rec_end();
+}
+
+#define OP(name, avail, call, note)                                                                                \
+    do {                                                                                                           \
+        double at_ = qpc_ms();                                                                                     \
+        size_t from_;                                                                                              \
+        HRESULT hr_ = 0;                                                                                           \
+        EnterCriticalSection(&s.lock);                                                                             \
+        from_ = s.len;                                                                                             \
+        LeaveCriticalSection(&s.lock);                                                                             \
+        if (avail)                                                                                                 \
+            hr_ = (call);                                                                                          \
+        Sleep(400);                                                                                                \
+        op_record(&s, name, (avail) != 0, hr_, base, at_, from_, note);                                            \
+    } while (0)
+
+/* Every pseudoconsole operation in turn, on a running child that logs what it sees. */
+static void probe_ops(void)
+{
+    session s;
+    char side[MAX_PATH], note[160];
+    WCHAR wside[MAX_PATH], args[MAX_PATH + 16];
+    DWORD old[64], host_pid;
+    HANDLE ready, th;
+    double base;
+    COORD c100 = {100, 30}, c60 = {60, 20}, c0 = {0, 0}, c80 = {80, 25}, c90 = {90, 28};
+    int nold;
+
+    temp_path(side, sizeof side, "ops");
+    to_wide(side, wside, MAX_PATH);
+    swprintf(args, MAX_PATH + 16, L"watch \"%ls\"", wside);
+    ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    th = CreateThread(NULL, 0, window_main, ready, 0, NULL);
+    WaitForSingleObject(ready, 5000);
+    nold = conhost_children(GetCurrentProcessId(), old, 64);
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE, 1)) {
+        rec_fail("ops", "-", "open or spawn failed", &s);
+        pc_cleanup(&s);
+        return;
+    }
+    host_pid = new_conhost(GetCurrentProcessId(), old, nold, 2000);
+    wait_side(side, "READY", 5000);
+    Sleep(500);
+    base = qpc_ms();
+    OP("resize-100x30", p_resize, p_resize(s.pc, c100), "");
+    OP("resize-60x20", p_resize, p_resize(s.pc, c60), "");
+    OP("resize-0x0", p_resize, p_resize(s.pc, c0), "invalid size");
+    OP("resize-80x25", p_resize, p_resize(s.pc, c80), "");
+    OP("clear-keep-cursor-row", p_clear, p_clear(s.pc, TRUE), "");
+    OP("clear", p_clear, p_clear(s.pc, FALSE), "");
+    OP("showhide-hide", p_showhide, p_showhide(s.pc, FALSE), "");
+    OP("showhide-show", p_showhide, p_showhide(s.pc, TRUE), "");
+    snprintf(note, sizeof note, "window %p", (void *)owner_window);
+    OP("reparent-window", p_reparent && owner_window, p_reparent(s.pc, owner_window), note);
+    OP("reparent-null", p_reparent, p_reparent(s.pc, NULL), "");
+    {
+        HANDLE hp = NULL;
+        HRESULT hr = 0;
+        double at = qpc_ms();
+        size_t from;
+
+        EnterCriticalSection(&s.lock);
+        from = s.len;
+        LeaveCriticalSection(&s.lock);
+        if (p_dup)
+            hr = p_dup(s.pc, PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, &hp);
+        snprintf(note, sizeof note, "host pid %lu, handle's pid %lu", (unsigned long)host_pid,
+                 (unsigned long)(hp ? GetProcessId(hp) : 0));
+        op_record(&s, "duplicate-host-handle", p_dup != NULL, hr, base, at, from, note);
+        if (hp)
+            CloseHandle(hp);
+    }
+    {
+        /* Pack: rebuild an HPCON from duplicates of the three handles in the DLL's private
+         * layout {signal, reference, process}, after checking the process handle is the host,
+         * then resize through the packed one. */
+        HANDLE *layout = (HANDLE *)s.pc, ds = NULL, dr = NULL, dp = NULL;
+        PCON packed = NULL;
+        int layout_ok = p_pack && layout && GetProcessId(layout[2]) == host_pid && host_pid != 0;
+        HRESULT hr = 0;
+        double at = qpc_ms();
+        size_t from;
+
+        EnterCriticalSection(&s.lock);
+        from = s.len;
+        LeaveCriticalSection(&s.lock);
+        if (layout_ok && DuplicateHandle(GetCurrentProcess(), layout[0], GetCurrentProcess(), &ds, 0, FALSE,
+                                         DUPLICATE_SAME_ACCESS) &&
+            DuplicateHandle(GetCurrentProcess(), layout[1], GetCurrentProcess(), &dr, 0, FALSE,
+                            DUPLICATE_SAME_ACCESS) &&
+            DuplicateHandle(GetCurrentProcess(), layout[2], GetCurrentProcess(), &dp, 0, FALSE,
+                            DUPLICATE_SAME_ACCESS)) {
+            hr = p_pack(dp, dr, ds, &packed);
+            if (SUCCEEDED(hr) && packed)
+                hr = p_resize(packed, c90);
+        }
+        Sleep(400);
+        snprintf(note, sizeof note, "%s; then resize to 90x28 through the packed handle",
+                 !p_pack ? "no pack function" : layout_ok ? "layout checked" : "layout did not match; not packed");
+        op_record(&s, "pack-then-resize-90x28", p_pack != NULL && layout_ok, hr, base, at, from, note);
+        /* the packed HPCON is not closed: closing it would wait for the host to exit */
+    }
+    {
+        double close_at = qpc_ms(), close_ms = pc_close(&s, 10000);
+        long code = 0;
+        double exit_ms = 0;
+        int exited = wait_child(&s, 5000, &code, &exit_ms);
+
+        wait_reader(&s, 5000);
+        rec_begin("ops", "close");
+        rec_num("at_ms", close_at - base);
+        rec_num("close_duration_ms", close_ms);
+        rec_exit(exited, code, exit_ms - close_at);
+        rec_side("child_log", side, base);
+        rec_end();
+    }
+    pc_cleanup(&s);
+    DeleteFileA(side);
+    if (owner_window)
+        PostMessageW(owner_window, WM_QUIT, 0, 0);
+    WaitForSingleObject(th, 2000);
+}
+
+/* CreatePseudoConsoleAsUser with this process's own token: does it start a working host? */
+static void probe_asuser(void)
+{
+    session s;
+    HANDLE tok = NULL;
+    DWORD old[64], host;
+    double exit_ms = 0;
+    long code = 0;
+    int exited, nold;
+    char img8[MAX_PATH * 2] = "";
+
+    if (!p_asuser) {
+        rec_begin("asuser", "own-token");
+        rec_str("skipped", "no CreatePseudoConsoleAsUser");
+        rec_end();
+        return;
+    }
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY, &tok)) {
+        rec_begin("asuser", "own-token");
+        rec_str("error", "OpenProcessToken failed");
+        rec_int("last_error", GetLastError());
+        rec_end();
+        return;
+    }
+    nold = conhost_children(GetCurrentProcessId(), old, 64);
+    asuser_token = tok;
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE, 1)) {
+        asuser_token = NULL;
+        rec_fail("asuser", "own-token", "open or spawn failed", &s);
+        pc_cleanup(&s);
+        CloseHandle(tok);
+        return;
+    }
+    asuser_token = NULL;
+    host = new_conhost(GetCurrentProcessId(), old, nold, 2000);
+    if (host) {
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, host);
+        WCHAR img[MAX_PATH];
+        DWORD len = MAX_PATH;
+        if (hp && QueryFullProcessImageNameW(hp, 0, img, &len))
+            WideCharToMultiByte(CP_UTF8, 0, img, -1, img8, sizeof img8, NULL, NULL);
+        if (hp)
+            CloseHandle(hp);
+    }
+    exited = wait_child(&s, 5000, &code, &exit_ms);
+    Sleep(300);
+    pc_close(&s, 10000);
+    wait_reader(&s, 5000);
+    rec_begin("asuser", "own-token");
+    rec_hex("hresult", (unsigned long)s.hr);
+    rec_str("host_image", host ? img8 : "none found");
+    rec_exit(exited, code, exit_ms - s.spawn_ms);
+    EnterCriticalSection(&s.lock);
+    rec_bool("child_output_seen", has_bytes(s.buf, s.len, "x"));
+    LeaveCriticalSection(&s.lock);
+    rec_session(&s, s.spawn_ms);
+    rec_end();
+    pc_cleanup(&s);
+    CloseHandle(tok);
+}
+
 /* The owner half of probe_ownerdeath: holds a pseudoconsole with a running child until it
  * is killed. */
 static int run_owner(const char *side)
@@ -1089,11 +1338,23 @@ int main(int argc, char **argv)
         p_create = (create_fn)(void *)GetProcAddress(dll, "ConptyCreatePseudoConsole");
         p_close = (close_fn)(void *)GetProcAddress(dll, "ConptyClosePseudoConsole");
         p_release = (release_fn)(void *)GetProcAddress(dll, "ConptyReleasePseudoConsole");
+        p_resize = (resize_fn)(void *)GetProcAddress(dll, "ConptyResizePseudoConsole");
+        p_clear = (bool_fn)(void *)GetProcAddress(dll, "ConptyClearPseudoConsole");
+        p_showhide = (bool_fn)(void *)GetProcAddress(dll, "ConptyShowHidePseudoConsole");
+        p_reparent = (reparent_fn)(void *)GetProcAddress(dll, "ConptyReparentPseudoConsole");
+        p_dup = (dup_fn)(void *)GetProcAddress(dll, "ConptyDuplicateHostProcessHandle");
+        p_pack = (pack_fn)(void *)GetProcAddress(dll, "ConptyPackPseudoConsole");
+        p_asuser = (asuser_fn)(void *)GetProcAddress(dll, "ConptyCreatePseudoConsoleAsUser");
     } else {
         dll_path[0] = 0;
         p_create = (create_fn)(void *)GetProcAddress(k32, "CreatePseudoConsole");
         p_close = (close_fn)(void *)GetProcAddress(k32, "ClosePseudoConsole");
         p_release = (release_fn)(void *)GetProcAddress(k32, "ReleasePseudoConsole");
+        p_resize = (resize_fn)(void *)GetProcAddress(k32, "ResizePseudoConsole");
+        p_clear = (bool_fn)(void *)GetProcAddress(k32, "ClearPseudoConsole");
+        p_showhide = (bool_fn)(void *)GetProcAddress(k32, "ShowHidePseudoConsole");
+        p_reparent = (reparent_fn)(void *)GetProcAddress(k32, "ReparentPseudoConsole");
+        p_asuser = (asuser_fn)(void *)GetProcAddress(k32, "CreatePseudoConsoleAsUser");
     }
 
     if (strcmp(probe, "owner") == 0)
@@ -1122,6 +1383,12 @@ int main(int argc, char **argv)
         probe_ctrl();
     if (strcmp(probe, "render1") == 0)
         probe_render("item-01-plain", L"item 1", 0, 1);
+    if (strcmp(probe, "render1-noanswer") == 0)
+        probe_render("item-01-unanswered", L"item 1", 0, 0);
+    if (all || strcmp(probe, "ops") == 0)
+        probe_ops();
+    if (all || strcmp(probe, "asuser") == 0)
+        probe_asuser();
     if (all || strcmp(probe, "render") == 0) {
         probe_render("plain", L"emit", 0, 0);
         probe_render("answer-requests", L"emit", 0, 1);
