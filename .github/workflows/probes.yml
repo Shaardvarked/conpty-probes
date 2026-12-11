@@ -53,3 +53,4 @@ jobs:
         with:
           name: results-${{ steps.name.outputs.name }}
           path: results-*.jsonl
+          retention-days: 1
