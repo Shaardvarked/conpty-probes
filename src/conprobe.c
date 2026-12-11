@@ -373,8 +373,10 @@ static int pc_open(session *s, DWORD flags, int answer)
     return 1;
 }
 
-/* Starts conchild.exe (or exe, when given) in the pseudoconsole. */
-static int pc_spawn(session *s, const WCHAR *exe, const WCHAR *args, BOOL inherit)
+/* Starts conchild.exe (or exe, when given) in the pseudoconsole. With null_std, the child is
+ * started with STARTF_USESTDHANDLES and NULL standard handles; without it, as Microsoft's
+ * sample does, with no standard handles given. */
+static int pc_spawn(session *s, const WCHAR *exe, const WCHAR *args, BOOL inherit, int null_std)
 {
     STARTUPINFOEXW si;
     SIZE_T size = 0;
@@ -383,6 +385,8 @@ static int pc_spawn(session *s, const WCHAR *exe, const WCHAR *args, BOOL inheri
 
     memset(&si, 0, sizeof si);
     si.StartupInfo.cb = sizeof si;
+    if (null_std)
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, size);
     if (!si.lpAttributeList || !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size) ||
@@ -603,7 +607,7 @@ static void probe_leak(void)
         GetProcessHandleCount(GetCurrentProcess(), &before);
         if (i == 0)
             first = before;
-        if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE)) {
+        if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE, 1)) {
             failed++;
             pc_cleanup(&s);
             continue;
@@ -653,7 +657,7 @@ static void probe_eof(int use_release)
         rec_end();
         return;
     }
-    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE)) {
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE, 1)) {
         rec_fail("eof", variant, "open or spawn failed", &s);
         pc_cleanup(&s);
         return;
@@ -692,7 +696,7 @@ static void probe_closeinput(int use_console)
     temp_path(side, sizeof side, "closeinput");
     to_wide(side, wside, MAX_PATH);
     swprintf(args, MAX_PATH + 32, L"stdin \"%ls\" %ls", wside, use_console ? L"readconsole" : L"readfile");
-    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE)) {
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE, 1)) {
         rec_fail("closeinput", variant, "open or spawn failed", &s);
         pc_cleanup(&s);
         return;
@@ -733,7 +737,7 @@ static void probe_ctrl(void)
     temp_path(side, sizeof side, "ctrl");
     to_wide(side, wside, MAX_PATH);
     swprintf(args, MAX_PATH + 16, L"ctrl \"%ls\"", wside);
-    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE)) {
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE, 1)) {
         rec_fail("ctrl", "ctrl-c-then-close", "open or spawn failed", &s);
         pc_cleanup(&s);
         return;
@@ -769,7 +773,7 @@ static void probe_render(const char *variant, DWORD flags, int answer)
     double exit_ms = 0, close_ms;
     long code;
 
-    if (!pc_open(&s, flags, answer) || !pc_spawn(&s, NULL, L"emit", FALSE)) {
+    if (!pc_open(&s, flags, answer) || !pc_spawn(&s, NULL, L"emit", FALSE, 1)) {
         rec_fail("render", variant, "open or spawn failed", &s);
         pc_cleanup(&s);
         return;
@@ -813,7 +817,7 @@ static int run_owner(const char *side)
 
     to_wide(side, wside, MAX_PATH);
     swprintf(args, MAX_PATH + 16, L"alive \"%ls\"", wside);
-    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE))
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE, 1))
         return 3;
     conhost = new_conhost(GetCurrentProcessId(), old, nold, 2000);
     snprintf(line, sizeof line, "%.3f OWNER child=%lu conhost=%lu\n", qpc_ms(), (unsigned long)s.pi.dwProcessId,
@@ -894,12 +898,15 @@ static void probe_ownerdeath(void)
 
 /* The inner half of probe_stdio: its standard output is a file. Exit 0 if the child's
  * marker reached the pseudoconsole output, 1 if not, 3 on failure. */
-static int run_stdio_inner(int inherit)
+static int run_stdio_inner(int inherit, int null_std, const char *side)
 {
     session s;
+    WCHAR wside[MAX_PATH], args[MAX_PATH + 16];
     int seen;
 
-    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"marker", inherit))
+    to_wide(side, wside, MAX_PATH);
+    swprintf(args, MAX_PATH + 16, L"marker \"%ls\"", wside);
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, inherit, null_std))
         return 3;
     wait_child(&s, 5000, NULL);
     Sleep(300);
@@ -915,11 +922,10 @@ static int run_stdio_inner(int inherit)
 }
 
 /* Does the child's output escape into the host's own redirected standard output? */
-static void probe_stdio(int inherit)
+static void probe_stdio(const char *variant)
 {
-    const char *variant = inherit ? "inherit-handles" : "no-inherit";
-    char path[MAX_PATH];
-    WCHAR cmd[2048];
+    char path[MAX_PATH], side[MAX_PATH];
+    WCHAR cmd[2048], wvar[64], wside[MAX_PATH];
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
@@ -927,8 +933,12 @@ static void probe_stdio(int inherit)
     DWORD code = 0;
     size_t n;
     char *text;
+    double started;
 
     temp_path(path, sizeof path, "stdio");
+    temp_path(side, sizeof side, "stdio-child");
+    to_wide(variant, wvar, 64);
+    to_wide(side, wside, MAX_PATH);
     f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
                     FILE_ATTRIBUTE_NORMAL, NULL);
     memset(&si, 0, sizeof si);
@@ -937,7 +947,8 @@ static void probe_stdio(int inherit)
     si.hStdInput = NULL;
     si.hStdOutput = f;
     si.hStdError = f;
-    swprintf(cmd, 2048, L"\"%ls\" stdio-inner %ls", self_exe, inherit ? L"inherit" : L"no-inherit");
+    swprintf(cmd, 2048, L"\"%ls\" stdio-inner %ls \"%ls\"", self_exe, wvar, wside);
+    started = qpc_ms();
     if (f == INVALID_HANDLE_VALUE || !CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
         rec_begin("stdio", variant);
         rec_str("error", "could not start the inner host");
@@ -959,9 +970,11 @@ static void probe_stdio(int inherit)
     rec_bool("marker_in_pseudoconsole_output", code == 0);
     rec_bool("marker_in_host_stdout", text && strstr(text, "ESCAPE-MARKER-42") != NULL);
     rec_bytes("host_stdout", text ? text : "", n);
+    rec_side("child_log", side, started);
     rec_end();
     free(text);
     DeleteFileA(path);
+    DeleteFileA(side);
 }
 
 int main(int argc, char **argv)
@@ -982,8 +995,9 @@ int main(int argc, char **argv)
 
     if (strcmp(probe, "owner") == 0)
         return argc > 2 ? run_owner(argv[2]) : 2;
-    if (strcmp(probe, "stdio-inner") == 0)
-        return run_stdio_inner(argc > 2 && strcmp(argv[2], "inherit") == 0);
+    if (strcmp(probe, "stdio-inner") == 0 && argc > 3)
+        return run_stdio_inner(strcmp(argv[2], "sample-inherit") == 0, strcmp(argv[2], "null-std-handles") == 0,
+                               argv[3]);
 
     if (all || strcmp(probe, "env") == 0)
         probe_env();
@@ -1011,8 +1025,9 @@ int main(int argc, char **argv)
     if (all || strcmp(probe, "ownerdeath") == 0)
         probe_ownerdeath();
     if (all || strcmp(probe, "stdio") == 0) {
-        probe_stdio(0);
-        probe_stdio(1);
+        probe_stdio("sample-no-inherit");
+        probe_stdio("sample-inherit");
+        probe_stdio("null-std-handles");
     }
     if (all || strcmp(probe, "leak") == 0)
         probe_leak();

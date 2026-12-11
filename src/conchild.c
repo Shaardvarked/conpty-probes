@@ -7,9 +7,13 @@
  * can put these events on its own timeline. The side log is a plain file, so it records
  * what the child saw even when the pseudoconsole's output never reaches the host.
  *
+ * Every mode but marker writes to and reads from its console: the standard handles when
+ * they are console handles, otherwise CONOUT$ and CONIN$ (logged as "using ...").
+ *
  * Modes:
  *   short             write "x" and a newline, exit 0
- *   marker            write ESCAPE-MARKER-42 and a newline, exit 0
+ *   marker [LOG]      write ESCAPE-MARKER-42 and a newline to the standard output handle as
+ *                     received, and log what the standard handles are; exit 0
  *   emit              write the escape-sequence catalogue twice (console mode as found,
  *                     then with virtual terminal processing on), exit 7
  *   stdin LOG [readconsole]
@@ -27,6 +31,8 @@
 
 static LARGE_INTEGER qpf;
 static HANDLE side = INVALID_HANDLE_VALUE;
+static HANDLE con_in, con_out;
+static const char *in_src = "std", *out_src = "std";
 
 static double qpc_ms(void)
 {
@@ -58,10 +64,31 @@ static BOOL WINAPI on_ctrl(DWORD type)
     return TRUE;
 }
 
+/* The console's input and output: the standard handles when they are console handles,
+ * otherwise CONIN$ and CONOUT$, so that the child reaches its console however it was
+ * started. Which was used is logged. */
+static void open_console(void)
+{
+    DWORD m;
+
+    con_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!GetConsoleMode(con_out, &m)) {
+        con_out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, 0, NULL);
+        out_src = "CONOUT$";
+    }
+    con_in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!GetConsoleMode(con_in, &m)) {
+        con_in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, 0, NULL);
+        in_src = "CONIN$";
+    }
+}
+
 static void out_bytes(const char *s, size_t n)
 {
     DWORD w;
-    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)n, &w, NULL);
+    WriteFile(con_out, s, (DWORD)n, &w, NULL);
 }
 
 static void out(const char *s)
@@ -69,14 +96,21 @@ static void out(const char *s)
     out_bytes(s, strlen(s));
 }
 
+/* Whether the standard handles are console handles, their types, and the console handles
+ * actually used with their modes. */
 static void log_modes(void)
 {
     DWORD in_mode = 0, out_mode = 0;
-    BOOL in_ok = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &in_mode);
-    BOOL out_ok = GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &out_mode);
+    HANDLE si = GetStdHandle(STD_INPUT_HANDLE), so = GetStdHandle(STD_OUTPUT_HANDLE);
+    BOOL in_ok = GetConsoleMode(si, &in_mode);
+    BOOL out_ok = GetConsoleMode(so, &out_mode);
 
-    side_log("modes in_ok=%d in=0x%lx out_ok=%d out=0x%lx", in_ok, (unsigned long)in_mode, out_ok,
-             (unsigned long)out_mode);
+    side_log("std in_console=%d in_type=%lu out_console=%d out_type=%lu", in_ok, (unsigned long)GetFileType(si),
+             out_ok, (unsigned long)GetFileType(so));
+    in_ok = GetConsoleMode(con_in, &in_mode);
+    out_ok = GetConsoleMode(con_out, &out_mode);
+    side_log("using in=%s ok=%d mode=0x%lx out=%s ok=%d mode=0x%lx", in_src, in_ok, (unsigned long)in_mode, out_src,
+             out_ok, (unsigned long)out_mode);
 }
 
 /* The catalogue. Each item starts with a plain-text marker so the host's capture can be
@@ -137,12 +171,13 @@ static int mode_emit(void)
 {
     char line[96];
     DWORD mode = 0;
-    HANDLE o = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE o = con_out;
     BOOL cp = SetConsoleOutputCP(65001);
     BOOL got = GetConsoleMode(o, &mode);
     BOOL set;
 
-    snprintf(line, sizeof line, "<<MODE cp_ok=%d mode_ok=%d out=0x%lx>>\r\n", cp, got, (unsigned long)mode);
+    snprintf(line, sizeof line, "<<MODE src=%s cp_ok=%d mode_ok=%d out=0x%lx>>\r\n", out_src, cp, got,
+             (unsigned long)mode);
     out(line);
     catalogue('A');
     set = SetConsoleMode(o, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
@@ -156,7 +191,7 @@ static int mode_emit(void)
 
 static int mode_stdin(int use_console)
 {
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE in = con_in;
     char buf[256];
     WCHAR wbuf[256];
     DWORD n = 0;
@@ -219,9 +254,15 @@ int main(int argc, char **argv)
         return 0;
     }
     if (strcmp(mode, "marker") == 0) {
-        out("ESCAPE-MARKER-42\r\n");
+        DWORD w;
+        /* Through the standard handle as the child received it: that is the test. */
+        con_in = GetStdHandle(STD_INPUT_HANDLE);
+        con_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        log_modes();
+        WriteFile(con_out, "ESCAPE-MARKER-42\r\n", 18, &w, NULL);
         return 0;
     }
+    open_console();
     if (strcmp(mode, "emit") == 0)
         return mode_emit();
     if (strcmp(mode, "stdin") == 0)

@@ -19,8 +19,12 @@ The workflow runs them on GitHub's Windows runners: `windows-2022` (Windows Serv
 | `ctrl` | Which console control events the child receives when the host types Ctrl+C (byte 0x03), and then when the host calls `ClosePseudoConsole` while the child is still running. |
 | `render` | The exact bytes the host writes for a fixed catalogue of child output (colours, titles set by OSC 0 and by `SetConsoleTitleW`, OSC 8 links, an unknown OSC, mode 2027, combining marks, emoji, CJK, a ZWJ sequence, BEL, a long line, CR, cursor moves, the alternate screen, focus-event mode). It covers three cases: requests left unanswered; cursor-position and device-attribute requests answered; and `PSEUDOCONSOLE_INHERIT_CURSOR`. It also records when the child's first output arrived, so a host that waits for a reply shows up as a delay. |
 | `ownerdeath` | When the process that owns a pseudoconsole is killed, whether its conhost and its child keep running, and which control events the child gets. |
-| `stdio` | With the host's own standard output redirected to a file, whether the child's output ever lands in that file instead of the pseudoconsole: with handle inheritance off and on. |
+| `stdio` | With the host's own standard output redirected to a file, where a child writing to its standard output handle lands: in that file or in the pseudoconsole. Three ways of starting the child: as Microsoft's sample does (no standard handles given) with handle inheritance off and on, and with `STARTF_USESTDHANDLES` and NULL handles. |
 | `leak` | Whether each create-run-close cycle leaves a handle in the host process or a conhost running (20 cycles). |
+
+Every other probe starts the child with `STARTF_USESTDHANDLES` and NULL handles, and the child
+talks to its console through `CONIN$` and `CONOUT$` whenever its standard handles are not console
+handles, so a redirected host does not change what they measure.
 
 The child, `conchild.exe`, writes what it observes (console modes, reads, control events, ticks) to
 a side log file with timestamps. conprobe puts those timestamps on its own timeline, so results
