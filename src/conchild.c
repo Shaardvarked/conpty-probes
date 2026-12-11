@@ -14,6 +14,7 @@
  *   short             write "x" and a newline, exit 0
  *   marker [LOG]      write ESCAPE-MARKER-42 and a newline to the standard output handle as
  *                     received, and log what the standard handles are; exit 0
+ *   item N            write catalogue item N (1 to 17) between markers, exit 7
  *   emit              write the escape-sequence catalogue twice (console mode as found,
  *                     then with virtual terminal processing on), exit 7
  *   stdin LOG [readconsole]
@@ -27,6 +28,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 static LARGE_INTEGER qpf;
@@ -113,58 +115,63 @@ static void log_modes(void)
              out_ok, (unsigned long)out_mode);
 }
 
-/* The catalogue. Each item starts with a plain-text marker so the host's capture can be
- * cut into items offline. */
-static void catalogue(char seg)
+/* The catalogue: item k (1 to 17) of the output whose rendering is measured. */
+static void item(int k)
 {
-    char m[32];
     int i;
 
-#define MARK(k) (snprintf(m, sizeof m, "<<%c%s>>", seg, k), out(m))
-    MARK("01-plain");
-    out("hello\r\n");
-    MARK("02-sgr");
-    out("\x1b[31mred\x1b[0m plain\r\n");
-    MARK("03-osc0-title");
-    out("\x1b]0;osc-title\x07");
-    out("after\r\n");
-    MARK("04-api-title");
-    SetConsoleTitleW(L"api-title");
-    out("after\r\n");
-    MARK("05-osc8-link");
-    out("\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\r\n");
-    MARK("06-unknown-osc");
-    out("\x1b]1337;probe=1\x07");
-    out("after\r\n");
-    MARK("07-mode-2027");
-    out("\x1b[?2027h");
-    out("after\r\n");
-    MARK("08-combining");
-    out("e\xcc\x81|\r\n");
-    MARK("09-emoji");
-    out("\xf0\x9f\x98\x80|\r\n");
-    MARK("10-cjk");
-    out("\xe4\xb8\xad|\r\n");
-    MARK("11-zwj");
-    out("\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7|\r\n");
-    MARK("12-bel");
-    out("\x07");
-    out("after\r\n");
-    MARK("13-long-line");
-    for (i = 0; i < 200; i++)
-        out("x");
-    out("\r\n");
-    MARK("14-cr");
-    out("abc\rX\r\n");
-    MARK("15-cup");
-    out("\x1b[5;5Hpos\r\n");
-    MARK("16-alt-screen");
-    out("\x1b[?1049hinalt\x1b[?1049l");
-    out("after\r\n");
-    MARK("17-focus-mode");
-    out("\x1b[?1004h");
-    out("after\r\n");
-#undef MARK
+    switch (k) {
+    case 1: out("hello\r\n"); break;
+    case 2: out("\x1b[31mred\x1b[0m plain\r\n"); break;
+    case 3: out("\x1b]0;osc-title\x07" "after\r\n"); break;
+    case 4: SetConsoleTitleW(L"api-title"); out("after\r\n"); break;
+    case 5: out("\x1b]8;;https://example.com/\x1b\\link\x1b]8;;\x1b\\\r\n"); break;
+    case 6: out("\x1b]1337;probe=1\x07" "after\r\n"); break;
+    case 7: out("\x1b[?2027hafter\r\n"); break;
+    case 8: out("e\xcc\x81|\r\n"); break;
+    case 9: out("\xf0\x9f\x98\x80|\r\n"); break;
+    case 10: out("\xe4\xb8\xad|\r\n"); break;
+    case 11: out("\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7|\r\n"); break;
+    case 12: out("\x07" "after\r\n"); break;
+    case 13: for (i = 0; i < 200; i++) out("x"); out("\r\n"); break;
+    case 14: out("abc\rX\r\n"); break;
+    case 15: out("\x1b[5;5Hpos\r\n"); break;
+    case 16: out("\x1b[?1049hinalt\x1b[?1049l" "after\r\n"); break;
+    case 17: out("\x1b[?1004hafter\r\n"); break;
+    }
+}
+
+/* The whole catalogue, each item after a plain-text marker. */
+static void catalogue(char seg)
+{
+    char m[16];
+    int k;
+
+    for (k = 1; k <= 17; k++) {
+        snprintf(m, sizeof m, "<<%c%02d>>", seg, k);
+        out(m);
+        item(k);
+    }
+}
+
+/* One item between markers, with UTF-8 output and virtual terminal processing on; exit 7. */
+static int mode_item(int k)
+{
+    char line[96];
+    DWORD mode = 0;
+    BOOL cp = SetConsoleOutputCP(65001);
+    BOOL got = GetConsoleMode(con_out, &mode);
+    BOOL set = SetConsoleMode(con_out, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+
+    snprintf(line, sizeof line, "<<MODE src=%s cp_ok=%d mode_ok=%d out=0x%lx vt_ok=%d>>\r\n", out_src, cp, got,
+             (unsigned long)mode, set);
+    out(line);
+    snprintf(line, sizeof line, "<<ITEM %02d>>", k);
+    out(line);
+    item(k);
+    out("<<END>>\r\n");
+    Sleep(200);
+    return 7;
 }
 
 static int mode_emit(void)
@@ -245,7 +252,7 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "";
 
     QueryPerformanceFrequency(&qpf);
-    if (argc > 2)
+    if (argc > 2 && strcmp(mode, "item") != 0)
         side = CreateFileA(argv[2], FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     side_log("start pid=%lu mode=%s", (unsigned long)GetCurrentProcessId(), mode);
@@ -265,6 +272,8 @@ int main(int argc, char **argv)
     open_console();
     if (strcmp(mode, "emit") == 0)
         return mode_emit();
+    if (strcmp(mode, "item") == 0 && argc > 2)
+        return mode_item(atoi(argv[2]));
     if (strcmp(mode, "stdin") == 0)
         return mode_stdin(argc > 3 && strcmp(argv[3], "readconsole") == 0);
     if (strcmp(mode, "ctrl") == 0)

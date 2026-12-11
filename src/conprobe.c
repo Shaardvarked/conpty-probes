@@ -351,10 +351,12 @@ static DWORD WINAPI reader_main(LPVOID p)
     }
 }
 
+static COORD pc_size = {80, 25};
+
 static int pc_open(session *s, DWORD flags, int answer)
 {
     HANDLE in_r = NULL, out_w = NULL;
-    COORD size = {80, 25};
+    COORD size = pc_size;
 
     memset(s, 0, sizeof *s);
     InitializeCriticalSection(&s->lock);
@@ -463,17 +465,29 @@ static void pc_cleanup(session *s)
     memset(s, 0, sizeof *s);
 }
 
-/* Waits for the child; returns its exit code, or -1 if it is still running. */
-static long wait_child(session *s, DWORD timeout_ms, double *exit_ms)
+/* Waits for the child. Returns 1 if it exited (its exit code in *code, the time in *exit_ms),
+ * 0 if it is still running. */
+static int wait_child(session *s, DWORD timeout_ms, long *code, double *exit_ms)
 {
-    DWORD code = 0;
+    DWORD c = 0;
 
     if (WaitForSingleObject(s->pi.hProcess, timeout_ms) != WAIT_OBJECT_0)
-        return -1;
+        return 0;
     if (exit_ms)
         *exit_ms = qpc_ms();
-    GetExitCodeProcess(s->pi.hProcess, &code);
-    return (long)code;
+    GetExitCodeProcess(s->pi.hProcess, &c);
+    if (code)
+        *code = (long)c;
+    return 1;
+}
+
+static void rec_exit(int exited, long code, double after_ms)
+{
+    rec_bool("child_exited", exited);
+    if (exited) {
+        rec_hex("child_exit_code", (unsigned long)code);
+        rec_num("child_exit_ms", after_ms);
+    }
 }
 
 static void rec_session(session *s, double base)
@@ -614,7 +628,7 @@ static void probe_leak(void)
         }
         conhost = new_conhost(GetCurrentProcessId(), old, nold, 2000);
         hc = open_proc(conhost);
-        wait_child(&s, 5000, NULL);
+        wait_child(&s, 5000, NULL, NULL);
         pc_close(&s, 10000);
         wait_reader(&s, 5000);
         pc_cleanup(&s);
@@ -647,8 +661,8 @@ static void probe_eof(int use_release)
     const char *variant = use_release ? "release-after-spawn" : "no-release";
     session s;
     double exit_ms = 0, close_ms;
-    long code;
-    int eof_before_close;
+    long code = 0;
+    int exited, eof_before_close;
     HRESULT rhr = 0;
 
     if (use_release && !p_release) {
@@ -664,16 +678,14 @@ static void probe_eof(int use_release)
     }
     if (use_release)
         rhr = p_release(s.pc);
-    code = wait_child(&s, 5000, &exit_ms);
+    exited = wait_child(&s, 5000, &code, &exit_ms);
     eof_before_close = wait_reader(&s, 3000);
     close_ms = pc_close(&s, 10000);
     wait_reader(&s, 5000);
     rec_begin("eof", variant);
     if (use_release)
         rec_hex("release_hresult", (unsigned long)rhr);
-    rec_int("child_exit_code", code);
-    if (code >= 0)
-        rec_num("child_exit_ms", exit_ms - s.spawn_ms);
+    rec_exit(exited, code, exit_ms - s.spawn_ms);
     rec_bool("eof_within_3s_of_exit_without_close", eof_before_close);
     rec_num("close_duration_ms", close_ms);
     rec_session(&s, s.spawn_ms);
@@ -690,8 +702,8 @@ static void probe_closeinput(int use_console)
     char side[MAX_PATH];
     WCHAR wside[MAX_PATH], args[MAX_PATH + 32];
     double close_at, exit_ms = 0, pc_close_ms;
-    int ready;
-    long code;
+    int ready, exited;
+    long code = 0;
 
     temp_path(side, sizeof side, "closeinput");
     to_wide(side, wside, MAX_PATH);
@@ -705,13 +717,10 @@ static void probe_closeinput(int use_console)
     Sleep(200);
     close_at = qpc_ms();
     close_input(&s);
-    code = wait_child(&s, 5000, &exit_ms);
+    exited = wait_child(&s, 5000, &code, &exit_ms);
     rec_begin("closeinput", variant);
     rec_bool("child_ready", ready);
-    rec_int("child_exit_code", code);
-    rec_bool("child_exited_within_5s", code >= 0);
-    if (code >= 0)
-        rec_num("child_exit_after_close_ms", exit_ms - close_at);
+    rec_exit(exited, code, exit_ms - close_at);
     pc_close_ms = pc_close(&s, 10000);
     wait_reader(&s, 5000);
     rec_num("close_duration_ms", pc_close_ms);
@@ -731,8 +740,8 @@ static void probe_ctrl(void)
     WCHAR wside[MAX_PATH], args[MAX_PATH + 16];
     double typed_at, close_at, exit_ms = 0, close_ms;
     DWORD w;
-    int ready;
-    long code;
+    int ready, exited;
+    long code = 0;
 
     temp_path(side, sizeof side, "ctrl");
     to_wide(side, wside, MAX_PATH);
@@ -749,15 +758,13 @@ static void probe_ctrl(void)
     Sleep(1000);
     close_at = qpc_ms();
     close_ms = pc_close(&s, 10000);
-    code = wait_child(&s, 5000, &exit_ms);
+    exited = wait_child(&s, 5000, &code, &exit_ms);
     wait_reader(&s, 5000);
     rec_begin("ctrl", "ctrl-c-then-close");
     rec_bool("child_ready", ready);
     rec_num("close_at_ms", close_at - typed_at);
     rec_num("close_duration_ms", close_ms);
-    rec_int("child_exit_code", code);
-    if (code >= 0)
-        rec_num("child_exit_after_close_ms", exit_ms - close_at);
+    rec_exit(exited, code, exit_ms - close_at);
     rec_session(&s, typed_at);
     rec_side("child_log", side, typed_at);
     rec_end();
@@ -765,29 +772,34 @@ static void probe_ctrl(void)
     DeleteFileA(side);
 }
 
-/* The bytes the host writes for a fixed catalogue of child output, from the moment the
- * pseudoconsole is created. */
-static void probe_render(const char *variant, DWORD flags, int answer)
+/* The bytes the host writes for child output, from the moment the pseudoconsole is created.
+ * child_args is "emit" (the whole catalogue) or "item N" (one item). The screen is 120x50,
+ * larger than any one item, so an item is not scrolled away. */
+static void probe_render(const char *variant, const WCHAR *child_args, DWORD flags, int answer)
 {
     session s;
     double exit_ms = 0, close_ms;
-    long code;
+    long code = 0;
+    int exited;
+    COORD saved = pc_size;
 
-    if (!pc_open(&s, flags, answer) || !pc_spawn(&s, NULL, L"emit", FALSE, 1)) {
+    pc_size.X = 120;
+    pc_size.Y = 50;
+    if (!pc_open(&s, flags, answer) || !pc_spawn(&s, NULL, child_args, FALSE, 1)) {
+        pc_size = saved;
         rec_fail("render", variant, "open or spawn failed", &s);
         pc_cleanup(&s);
         return;
     }
-    code = wait_child(&s, 15000, &exit_ms);
+    pc_size = saved;
+    exited = wait_child(&s, 15000, &code, &exit_ms);
     Sleep(500);
     close_ms = pc_close(&s, 10000);
     wait_reader(&s, 5000);
     rec_begin("render", variant);
     rec_hex("flags", flags);
     rec_bool("host_answers_requests", answer);
-    rec_int("child_exit_code", code);
-    if (code >= 0)
-        rec_num("child_exit_ms", exit_ms - s.opened_ms);
+    rec_exit(exited, code, exit_ms - s.opened_ms);
     rec_num("spawn_ms", s.spawn_ms - s.opened_ms);
     rec_num("close_duration_ms", close_ms);
     EnterCriticalSection(&s.lock);
@@ -801,6 +813,24 @@ static void probe_render(const char *variant, DWORD flags, int answer)
     LeaveCriticalSection(&s.lock);
     rec_end();
     pc_cleanup(&s);
+}
+
+/* One session per catalogue item (the names are conchild's). */
+static void probe_render_items(void)
+{
+    static const char *items[] = {"01-plain", "02-sgr", "03-osc0-title", "04-api-title", "05-osc8-link",
+                                  "06-unknown-osc", "07-mode-2027", "08-combining", "09-emoji", "10-cjk",
+                                  "11-zwj", "12-bel", "13-long-line", "14-cr", "15-cup", "16-alt-screen",
+                                  "17-focus-mode"};
+    size_t i;
+    char variant[64];
+    WCHAR args[32];
+
+    for (i = 0; i < sizeof items / sizeof *items; i++) {
+        snprintf(variant, sizeof variant, "item-%s", items[i]);
+        swprintf(args, 32, L"item %u", (unsigned)(i + 1));
+        probe_render(variant, args, 0, 1);
+    }
 }
 
 /* The owner half of probe_ownerdeath: holds a pseudoconsole with a running child until it
@@ -908,7 +938,7 @@ static int run_stdio_inner(int inherit, int null_std, const char *side)
     swprintf(args, MAX_PATH + 16, L"marker \"%ls\"", wside);
     if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, inherit, null_std))
         return 3;
-    wait_child(&s, 5000, NULL);
+    wait_child(&s, 5000, NULL, NULL);
     Sleep(300);
     pc_close(&s, 10000);
     wait_reader(&s, 5000);
@@ -1018,9 +1048,10 @@ int main(int argc, char **argv)
     if (all || strcmp(probe, "ctrl") == 0)
         probe_ctrl();
     if (all || strcmp(probe, "render") == 0) {
-        probe_render("plain", 0, 0);
-        probe_render("answer-requests", 0, 1);
-        probe_render("inherit-cursor", FLAG_INHERIT_CURSOR, 1);
+        probe_render("plain", L"emit", 0, 0);
+        probe_render("answer-requests", L"emit", 0, 1);
+        probe_render("inherit-cursor", L"emit", FLAG_INHERIT_CURSOR, 1);
+        probe_render_items();
     }
     if (all || strcmp(probe, "ownerdeath") == 0)
         probe_ownerdeath();
