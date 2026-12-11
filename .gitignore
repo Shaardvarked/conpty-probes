@@ -1,0 +1,5 @@
+bin/
+*.obj
+out-*.jsonl
+err-*.txt
+results*.jsonl

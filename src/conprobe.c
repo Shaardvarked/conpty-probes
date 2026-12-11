@@ -1,0 +1,1020 @@
+/* conprobe: measures how the Windows pseudoconsole (ConPTY) behaves on the machine it runs on.
+ *
+ * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render ownerdeath stdio all)
+ *
+ * Each probe prints one JSON object per line on standard output. Times are milliseconds.
+ * Byte captures are strings in which every byte outside printable ASCII is written as \xNN.
+ * conchild.exe, which runs inside the pseudoconsole, must sit next to conprobe.exe.
+ *
+ * Only documented kernel32 entry points are used, looked up at run time so that one binary
+ * runs on every build (ReleasePseudoConsole exists only on newer builds).
+ */
+#define WIN32_LEAN_AND_MEAN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
+#define FLAG_INHERIT_CURSOR 0x1
+
+typedef void *PCON;
+typedef HRESULT(WINAPI *create_fn)(COORD, HANDLE, HANDLE, DWORD, PCON *);
+typedef void(WINAPI *close_fn)(PCON);
+typedef HRESULT(WINAPI *release_fn)(PCON);
+
+static create_fn p_create;
+static close_fn p_close;
+static release_fn p_release;
+static LARGE_INTEGER qpf;
+static WCHAR child_exe[MAX_PATH];
+static WCHAR self_exe[MAX_PATH];
+static unsigned temp_counter;
+
+/* ---------- time and output ---------- */
+
+static double qpc_ms(void)
+{
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)qpf.QuadPart;
+}
+
+static void put_str(const char *s, size_t n)
+{
+    size_t i;
+
+    putchar('"');
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\')
+            printf("\\%c", c);
+        else if (c < 0x20 || c >= 0x7f)
+            printf("\\\\x%02x", c);
+        else
+            putchar(c);
+    }
+    putchar('"');
+}
+
+static void rec_begin(const char *probe, const char *variant)
+{
+    printf("{\"probe\":\"%s\",\"variant\":\"%s\"", probe, variant);
+}
+static void rec_num(const char *k, double v) { printf(",\"%s\":%.3f", k, v); }
+static void rec_int(const char *k, long long v) { printf(",\"%s\":%lld", k, v); }
+static void rec_hex(const char *k, unsigned long v) { printf(",\"%s\":\"0x%08lx\"", k, v); }
+static void rec_bool(const char *k, int v) { printf(",\"%s\":%s", k, v ? "true" : "false"); }
+static void rec_str(const char *k, const char *s)
+{
+    printf(",\"%s\":", k);
+    put_str(s, strlen(s));
+}
+static void rec_bytes(const char *k, const char *s, size_t n)
+{
+    printf(",\"%s\":", k);
+    put_str(s, n);
+}
+static void rec_end(void)
+{
+    printf("}\n");
+    fflush(stdout);
+}
+
+/* ---------- temp files and the child's side log ---------- */
+
+static void temp_path(char *out, size_t n, const char *tag)
+{
+    char dir[MAX_PATH];
+
+    GetTempPathA(sizeof dir, dir);
+    snprintf(out, n, "%sconprobe-%lu-%u-%s.log", dir, (unsigned long)GetCurrentProcessId(), ++temp_counter, tag);
+    DeleteFileA(out);
+}
+
+static char *read_file(const char *path, size_t *len)
+{
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    char *buf;
+    DWORD size, got = 0;
+
+    *len = 0;
+    if (h == INVALID_HANDLE_VALUE)
+        return NULL;
+    size = GetFileSize(h, NULL);
+    buf = malloc((size_t)size + 1);
+    if (buf && ReadFile(h, buf, size, &got, NULL))
+        buf[got] = 0;
+    else if (buf)
+        buf[0] = 0;
+    CloseHandle(h);
+    *len = got;
+    return buf;
+}
+
+static int side_has(const char *path, const char *word)
+{
+    size_t n;
+    char *s = read_file(path, &n);
+    int found = s && strstr(s, word) != NULL;
+
+    free(s);
+    return found;
+}
+
+static int wait_side(const char *path, const char *word, DWORD timeout_ms)
+{
+    double end = qpc_ms() + timeout_ms;
+
+    while (qpc_ms() < end) {
+        if (side_has(path, word))
+            return 1;
+        Sleep(10);
+    }
+    return 0;
+}
+
+/* The side log as a JSON array of {"t": ms relative to base, "e": event}. */
+static void rec_side(const char *k, const char *path, double base)
+{
+    size_t n;
+    char *s = read_file(path, &n);
+    char *line, *next;
+    int first = 1;
+
+    printf(",\"%s\":[", k);
+    for (line = s; line && *line; line = next) {
+        double t;
+        char *sp;
+        next = strchr(line, '\n');
+        if (next)
+            *next++ = 0;
+        else
+            next = line + strlen(line);
+        t = strtod(line, &sp);
+        if (sp == line)
+            continue;
+        if (*sp == ' ')
+            sp++;
+        printf("%s{\"t\":%.3f,\"e\":", first ? "" : ",", t - base);
+        put_str(sp, strlen(sp));
+        putchar('}');
+        first = 0;
+    }
+    putchar(']');
+    free(s);
+}
+
+/* ---------- processes ---------- */
+
+static int conhost_children(DWORD parent, DWORD *pids, int max)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe;
+    int n = 0;
+
+    if (snap == INVALID_HANDLE_VALUE)
+        return 0;
+    pe.dwSize = sizeof pe;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ParentProcessID == parent && _wcsicmp(pe.szExeFile, L"conhost.exe") == 0 && n < max)
+                pids[n++] = pe.th32ProcessID;
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return n;
+}
+
+/* The conhost child of parent that is not in old[]; 0 if none appears within timeout_ms. */
+static DWORD new_conhost(DWORD parent, const DWORD *old, int nold, DWORD timeout_ms)
+{
+    double end = qpc_ms() + timeout_ms;
+    DWORD now[64];
+    int n, i, j;
+
+    do {
+        n = conhost_children(parent, now, 64);
+        for (i = 0; i < n; i++) {
+            for (j = 0; j < nold && old[j] != now[i]; j++)
+                ;
+            if (j == nold)
+                return now[i];
+        }
+        Sleep(10);
+    } while (qpc_ms() < end);
+    return 0;
+}
+
+static int has_bytes(const char *buf, size_t len, const char *needle)
+{
+    size_t n = strlen(needle), i;
+
+    if (!buf || len < n)
+        return 0;
+    for (i = 0; i + n <= len; i++)
+        if (memcmp(buf + i, needle, n) == 0)
+            return 1;
+    return 0;
+}
+
+static int alive(HANDLE h) { return h && WaitForSingleObject(h, 0) == WAIT_TIMEOUT; }
+
+static HANDLE open_proc(DWORD pid)
+{
+    return pid ? OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, FALSE, pid) : NULL;
+}
+
+static void to_wide(const char *s, WCHAR *w, int n) { MultiByteToWideChar(CP_ACP, 0, s, -1, w, n); }
+
+/* ---------- a pseudoconsole session ---------- */
+
+typedef struct {
+    PCON pc;
+    HRESULT hr;
+    HANDLE in_w, out_r, reader;
+    PROCESS_INFORMATION pi;
+    CRITICAL_SECTION lock;
+    char *buf;
+    size_t len, cap, scanned;
+    int eof, answer;
+    DWORD eof_err;
+    double opened_ms, spawn_ms, first_byte_ms, eof_ms, cpr_ms, da1_ms, mark_ms;
+    int mark_seen;
+    int cpr_requests, da1_requests;
+} session;
+
+static void respond(session *s, const char *reply)
+{
+    DWORD w;
+    if (s->in_w)
+        WriteFile(s->in_w, reply, (DWORD)strlen(reply), &w, NULL);
+}
+
+/* Answers cursor-position (ESC[6n) and primary device attribute (ESC[c, ESC[0c) requests
+ * when s->answer is set, and counts them either way. A request cut off at the end of the
+ * data so far is decided on the next read. Called with the lock held. */
+static void scan_requests(session *s, double t)
+{
+    size_t i = s->scanned;
+
+    while (i < s->len) {
+        size_t left = s->len - i;
+        char c2;
+
+        if (s->buf[i] != 0x1b) {
+            i++;
+            continue;
+        }
+        if (left < 3)
+            break;
+        if (s->buf[i + 1] != '[') {
+            i++;
+            continue;
+        }
+        c2 = s->buf[i + 2];
+        if (c2 == 'c') {
+            if (!s->da1_requests++)
+                s->da1_ms = t;
+            if (s->answer)
+                respond(s, "\x1b[?1;0c");
+            i += 3;
+            continue;
+        }
+        if (c2 == '6' || c2 == '0') {
+            if (left < 4)
+                break;
+            if (c2 == '6' && s->buf[i + 3] == 'n') {
+                if (!s->cpr_requests++)
+                    s->cpr_ms = t;
+                if (s->answer)
+                    respond(s, "\x1b[1;1R");
+                i += 4;
+                continue;
+            }
+            if (c2 == '0' && s->buf[i + 3] == 'c') {
+                if (!s->da1_requests++)
+                    s->da1_ms = t;
+                if (s->answer)
+                    respond(s, "\x1b[?1;0c");
+                i += 4;
+                continue;
+            }
+        }
+        i++;
+    }
+    s->scanned = i;
+}
+
+static DWORD WINAPI reader_main(LPVOID p)
+{
+    session *s = p;
+    char tmp[4096];
+    DWORD n = 0;
+
+    for (;;) {
+        BOOL ok = ReadFile(s->out_r, tmp, sizeof tmp, &n, NULL);
+        double t = qpc_ms();
+        EnterCriticalSection(&s->lock);
+        if (!ok || n == 0) {
+            s->eof = 1;
+            s->eof_ms = t;
+            s->eof_err = ok ? 0 : GetLastError();
+            LeaveCriticalSection(&s->lock);
+            return 0;
+        }
+        if (s->len == 0)
+            s->first_byte_ms = t;
+        if (s->len + n > s->cap) {
+            s->cap = (s->len + n) * 2;
+            s->buf = realloc(s->buf, s->cap);
+        }
+        memcpy(s->buf + s->len, tmp, n);
+        s->len += n;
+        if (!s->mark_seen) {
+            size_t from = s->len - n > 8 ? s->len - n - 8 : 0;
+            if (has_bytes(s->buf + from, s->len - from, "<<MODE")) {
+                s->mark_seen = 1;
+                s->mark_ms = t;
+            }
+        }
+        scan_requests(s, t);
+        LeaveCriticalSection(&s->lock);
+    }
+}
+
+static int pc_open(session *s, DWORD flags, int answer)
+{
+    HANDLE in_r = NULL, out_w = NULL;
+    COORD size = {80, 25};
+
+    memset(s, 0, sizeof *s);
+    InitializeCriticalSection(&s->lock);
+    s->answer = answer;
+    if (!CreatePipe(&in_r, &s->in_w, NULL, 0) || !CreatePipe(&s->out_r, &out_w, NULL, 0)) {
+        s->hr = HRESULT_FROM_WIN32(GetLastError());
+        return 0;
+    }
+    s->opened_ms = qpc_ms();
+    s->hr = p_create(size, in_r, out_w, flags, &s->pc);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    if (FAILED(s->hr))
+        return 0;
+    s->reader = CreateThread(NULL, 0, reader_main, s, 0, NULL);
+    return 1;
+}
+
+/* Starts conchild.exe (or exe, when given) in the pseudoconsole. */
+static int pc_spawn(session *s, const WCHAR *exe, const WCHAR *args, BOOL inherit)
+{
+    STARTUPINFOEXW si;
+    SIZE_T size = 0;
+    WCHAR cmd[2048];
+    BOOL ok;
+
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, size);
+    if (!si.lpAttributeList || !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size) ||
+        !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, s->pc, sizeof s->pc,
+                                   NULL, NULL))
+        return 0;
+    swprintf(cmd, 2048, L"\"%ls\" %ls", exe ? exe : child_exe, args);
+    ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo,
+                        &s->pi);
+    s->spawn_ms = qpc_ms();
+    DeleteProcThreadAttributeList(si.lpAttributeList);
+    HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
+    return ok;
+}
+
+static DWORD WINAPI closer_main(LPVOID p)
+{
+    p_close((PCON)p);
+    return 0;
+}
+
+/* ClosePseudoConsole on its own thread, since on some builds it blocks. Returns the time it
+ * took, or -1 if it had not returned after timeout_ms. */
+static double pc_close(session *s, DWORD timeout_ms)
+{
+    double start = qpc_ms();
+    HANDLE th;
+    DWORD w;
+
+    if (!s->pc)
+        return 0;
+    th = CreateThread(NULL, 0, closer_main, s->pc, 0, NULL);
+    w = WaitForSingleObject(th, timeout_ms);
+    CloseHandle(th);
+    s->pc = NULL;
+    return w == WAIT_OBJECT_0 ? qpc_ms() - start : -1;
+}
+
+static void close_input(session *s)
+{
+    EnterCriticalSection(&s->lock);
+    if (s->in_w)
+        CloseHandle(s->in_w);
+    s->in_w = NULL;
+    LeaveCriticalSection(&s->lock);
+}
+
+static int wait_reader(session *s, DWORD timeout_ms)
+{
+    return s->reader && WaitForSingleObject(s->reader, timeout_ms) == WAIT_OBJECT_0;
+}
+
+static void pc_cleanup(session *s)
+{
+    if (s->pi.hProcess && alive(s->pi.hProcess))
+        TerminateProcess(s->pi.hProcess, 99);
+    if (s->pc)
+        pc_close(s, 5000);
+    close_input(s);
+    if (s->reader && !wait_reader(s, 2000))
+        CancelSynchronousIo(s->reader);
+    if (s->reader) {
+        WaitForSingleObject(s->reader, 2000);
+        CloseHandle(s->reader);
+    }
+    if (s->out_r)
+        CloseHandle(s->out_r);
+    if (s->pi.hProcess)
+        CloseHandle(s->pi.hProcess);
+    if (s->pi.hThread)
+        CloseHandle(s->pi.hThread);
+    free(s->buf);
+    DeleteCriticalSection(&s->lock);
+    memset(s, 0, sizeof *s);
+}
+
+/* Waits for the child; returns its exit code, or -1 if it is still running. */
+static long wait_child(session *s, DWORD timeout_ms, double *exit_ms)
+{
+    DWORD code = 0;
+
+    if (WaitForSingleObject(s->pi.hProcess, timeout_ms) != WAIT_OBJECT_0)
+        return -1;
+    if (exit_ms)
+        *exit_ms = qpc_ms();
+    GetExitCodeProcess(s->pi.hProcess, &code);
+    return (long)code;
+}
+
+static void rec_session(session *s, double base)
+{
+    EnterCriticalSection(&s->lock);
+    rec_int("output_bytes", (long long)s->len);
+    if (s->len)
+        rec_num("first_byte_ms", s->first_byte_ms - base);
+    rec_bool("output_eof", s->eof);
+    if (s->eof) {
+        rec_num("eof_ms", s->eof_ms - base);
+        rec_int("eof_error", s->eof_err);
+    }
+    rec_int("cpr_requests", s->cpr_requests);
+    if (s->cpr_requests)
+        rec_num("first_cpr_ms", s->cpr_ms - base);
+    rec_int("da1_requests", s->da1_requests);
+    if (s->da1_requests)
+        rec_num("first_da1_ms", s->da1_ms - base);
+    LeaveCriticalSection(&s->lock);
+}
+
+static void rec_fail(const char *probe, const char *variant, const char *what, session *s)
+{
+    rec_begin(probe, variant);
+    rec_str("error", what);
+    rec_hex("hresult", (unsigned long)s->hr);
+    rec_int("last_error", GetLastError());
+    rec_end();
+}
+
+/* ---------- probes ---------- */
+
+static void reg_str(HKEY k, const char *name, char *out, DWORD n)
+{
+    DWORD type = 0;
+    out[0] = 0;
+    if (RegQueryValueExA(k, name, NULL, &type, (BYTE *)out, &n) != ERROR_SUCCESS || type != REG_SZ)
+        out[0] = 0;
+}
+
+static void file_version(const WCHAR *path, char *out, size_t n)
+{
+    DWORD dummy = 0, size = GetFileVersionInfoSizeW(path, &dummy);
+    void *data;
+    VS_FIXEDFILEINFO *fi = NULL;
+    UINT fl = 0;
+
+    snprintf(out, n, "unknown");
+    if (!size || !(data = malloc(size)))
+        return;
+    if (GetFileVersionInfoW(path, 0, size, data) && VerQueryValueW(data, L"\\", (void **)&fi, &fl) && fi)
+        snprintf(out, n, "%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                 HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+    free(data);
+}
+
+static void probe_env(void)
+{
+    static const char *exports[] = {"CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole",
+                                    "ReleasePseudoConsole"};
+    HKEY k;
+    char s[256], name[64];
+    DWORD ubr = 0, n = sizeof ubr, session_id = 0;
+    SYSTEM_INFO si;
+    WCHAR sys[MAX_PATH], path[MAX_PATH];
+    USHORT pm = 0, nm = 0;
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll"), kb = GetModuleHandleW(L"kernelbase.dll");
+    typedef BOOL(WINAPI * wow2_fn)(HANDLE, USHORT *, USHORT *);
+    wow2_fn wow2 = (wow2_fn)(void *)GetProcAddress(k32, "IsWow64Process2");
+    size_t i;
+
+    rec_begin("env", "-");
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &k) ==
+        ERROR_SUCCESS) {
+        reg_str(k, "ProductName", s, sizeof s);
+        rec_str("product", s);
+        reg_str(k, "DisplayVersion", s, sizeof s);
+        rec_str("display_version", s);
+        reg_str(k, "EditionID", s, sizeof s);
+        rec_str("edition", s);
+        reg_str(k, "InstallationType", s, sizeof s);
+        rec_str("installation_type", s);
+        reg_str(k, "CurrentBuild", s, sizeof s);
+        rec_str("build", s);
+        if (RegQueryValueExA(k, "UBR", NULL, NULL, (BYTE *)&ubr, &n) == ERROR_SUCCESS)
+            rec_int("ubr", ubr);
+        RegCloseKey(k);
+    }
+    GetNativeSystemInfo(&si);
+    rec_int("native_arch", si.wProcessorArchitecture);
+    if (wow2 && wow2(GetCurrentProcess(), &pm, &nm)) {
+        rec_hex("process_machine", pm);
+        rec_hex("native_machine", nm);
+    }
+    GetSystemDirectoryW(sys, MAX_PATH);
+    swprintf(path, MAX_PATH, L"%ls\\conhost.exe", sys);
+    file_version(path, s, sizeof s);
+    rec_str("conhost_version", s);
+    swprintf(path, MAX_PATH, L"%ls\\kernelbase.dll", sys);
+    file_version(path, s, sizeof s);
+    rec_str("kernelbase_version", s);
+    for (i = 0; i < sizeof exports / sizeof *exports; i++) {
+        snprintf(name, sizeof name, "kernel32_%s", exports[i]);
+        rec_bool(name, GetProcAddress(k32, exports[i]) != NULL);
+        snprintf(name, sizeof name, "kernelbase_%s", exports[i]);
+        rec_bool(name, kb && GetProcAddress(kb, exports[i]) != NULL);
+    }
+    ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
+    rec_int("session_id", session_id);
+    rec_bool("has_console_window", GetConsoleWindow() != NULL);
+    rec_int("stdout_file_type", GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)));
+    rec_end();
+}
+
+/* Does ClosePseudoConsole leave a handle behind, or a conhost running? */
+static void probe_leak(void)
+{
+    enum { N = 20 };
+    DWORD old[64];
+    long long delta[N];
+    int i, lingering = 0, failed = 0;
+    DWORD first = 0, last = 0;
+
+    for (i = 0; i < N; i++) {
+        session s;
+        DWORD before = 0, after = 0, conhost;
+        HANDLE hc;
+        int nold = conhost_children(GetCurrentProcessId(), old, 64);
+
+        GetProcessHandleCount(GetCurrentProcess(), &before);
+        if (i == 0)
+            first = before;
+        if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE)) {
+            failed++;
+            pc_cleanup(&s);
+            continue;
+        }
+        conhost = new_conhost(GetCurrentProcessId(), old, nold, 2000);
+        hc = open_proc(conhost);
+        wait_child(&s, 5000, NULL);
+        pc_close(&s, 10000);
+        wait_reader(&s, 5000);
+        pc_cleanup(&s);
+        if (hc) {
+            if (WaitForSingleObject(hc, 2000) != WAIT_OBJECT_0)
+                lingering++;
+            CloseHandle(hc);
+        }
+        GetProcessHandleCount(GetCurrentProcess(), &after);
+        delta[i] = (long long)after - (long long)before;
+        last = after;
+    }
+    rec_begin("leak", "close-after-exit");
+    rec_int("iterations", N);
+    rec_int("failed", failed);
+    rec_int("handle_count_first", first);
+    rec_int("handle_count_last", last);
+    rec_int("conhost_still_running_2s_after_close", lingering);
+    printf(",\"handle_delta_per_iteration\":[");
+    for (i = 0; i < N; i++)
+        printf("%s%lld", i ? "," : "", delta[i]);
+    printf("]");
+    rec_end();
+}
+
+/* When does the output pipe end: at the child's exit, at ReleasePseudoConsole, or only at
+ * ClosePseudoConsole? */
+static void probe_eof(int use_release)
+{
+    const char *variant = use_release ? "release-after-spawn" : "no-release";
+    session s;
+    double exit_ms = 0, close_ms;
+    long code;
+    int eof_before_close;
+    HRESULT rhr = 0;
+
+    if (use_release && !p_release) {
+        rec_begin("eof", variant);
+        rec_str("skipped", "ReleasePseudoConsole is not exported by kernel32");
+        rec_end();
+        return;
+    }
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"short", FALSE)) {
+        rec_fail("eof", variant, "open or spawn failed", &s);
+        pc_cleanup(&s);
+        return;
+    }
+    if (use_release)
+        rhr = p_release(s.pc);
+    code = wait_child(&s, 5000, &exit_ms);
+    eof_before_close = wait_reader(&s, 3000);
+    close_ms = pc_close(&s, 10000);
+    wait_reader(&s, 5000);
+    rec_begin("eof", variant);
+    if (use_release)
+        rec_hex("release_hresult", (unsigned long)rhr);
+    rec_int("child_exit_code", code);
+    if (code >= 0)
+        rec_num("child_exit_ms", exit_ms - s.spawn_ms);
+    rec_bool("eof_within_3s_of_exit_without_close", eof_before_close);
+    rec_num("close_duration_ms", close_ms);
+    rec_session(&s, s.spawn_ms);
+    rec_end();
+    pc_cleanup(&s);
+}
+
+/* What happens to a child blocked reading its console input when the host closes the
+ * input pipe? */
+static void probe_closeinput(int use_console)
+{
+    const char *variant = use_console ? "readconsole" : "readfile";
+    session s;
+    char side[MAX_PATH];
+    WCHAR wside[MAX_PATH], args[MAX_PATH + 32];
+    double close_at, exit_ms = 0, pc_close_ms;
+    int ready;
+    long code;
+
+    temp_path(side, sizeof side, "closeinput");
+    to_wide(side, wside, MAX_PATH);
+    swprintf(args, MAX_PATH + 32, L"stdin \"%ls\" %ls", wside, use_console ? L"readconsole" : L"readfile");
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE)) {
+        rec_fail("closeinput", variant, "open or spawn failed", &s);
+        pc_cleanup(&s);
+        return;
+    }
+    ready = wait_side(side, "READY", 5000);
+    Sleep(200);
+    close_at = qpc_ms();
+    close_input(&s);
+    code = wait_child(&s, 5000, &exit_ms);
+    rec_begin("closeinput", variant);
+    rec_bool("child_ready", ready);
+    rec_int("child_exit_code", code);
+    rec_bool("child_exited_within_5s", code >= 0);
+    if (code >= 0)
+        rec_num("child_exit_after_close_ms", exit_ms - close_at);
+    pc_close_ms = pc_close(&s, 10000);
+    wait_reader(&s, 5000);
+    rec_num("close_duration_ms", pc_close_ms);
+    rec_session(&s, close_at);
+    rec_side("child_log", side, close_at);
+    rec_end();
+    pc_cleanup(&s);
+    DeleteFileA(side);
+}
+
+/* Which console control events reach the child: Ctrl+C typed as 0x03, then
+ * ClosePseudoConsole while the child is still running. */
+static void probe_ctrl(void)
+{
+    session s;
+    char side[MAX_PATH];
+    WCHAR wside[MAX_PATH], args[MAX_PATH + 16];
+    double typed_at, close_at, exit_ms = 0, close_ms;
+    DWORD w;
+    int ready;
+    long code;
+
+    temp_path(side, sizeof side, "ctrl");
+    to_wide(side, wside, MAX_PATH);
+    swprintf(args, MAX_PATH + 16, L"ctrl \"%ls\"", wside);
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE)) {
+        rec_fail("ctrl", "ctrl-c-then-close", "open or spawn failed", &s);
+        pc_cleanup(&s);
+        return;
+    }
+    ready = wait_side(side, "READY", 5000);
+    Sleep(200);
+    typed_at = qpc_ms();
+    WriteFile(s.in_w, "\x03", 1, &w, NULL);
+    Sleep(1000);
+    close_at = qpc_ms();
+    close_ms = pc_close(&s, 10000);
+    code = wait_child(&s, 5000, &exit_ms);
+    wait_reader(&s, 5000);
+    rec_begin("ctrl", "ctrl-c-then-close");
+    rec_bool("child_ready", ready);
+    rec_num("close_at_ms", close_at - typed_at);
+    rec_num("close_duration_ms", close_ms);
+    rec_int("child_exit_code", code);
+    if (code >= 0)
+        rec_num("child_exit_after_close_ms", exit_ms - close_at);
+    rec_session(&s, typed_at);
+    rec_side("child_log", side, typed_at);
+    rec_end();
+    pc_cleanup(&s);
+    DeleteFileA(side);
+}
+
+/* The bytes the host writes for a fixed catalogue of child output, from the moment the
+ * pseudoconsole is created. */
+static void probe_render(const char *variant, DWORD flags, int answer)
+{
+    session s;
+    double exit_ms = 0, close_ms;
+    long code;
+
+    if (!pc_open(&s, flags, answer) || !pc_spawn(&s, NULL, L"emit", FALSE)) {
+        rec_fail("render", variant, "open or spawn failed", &s);
+        pc_cleanup(&s);
+        return;
+    }
+    code = wait_child(&s, 15000, &exit_ms);
+    Sleep(500);
+    close_ms = pc_close(&s, 10000);
+    wait_reader(&s, 5000);
+    rec_begin("render", variant);
+    rec_hex("flags", flags);
+    rec_bool("host_answers_requests", answer);
+    rec_int("child_exit_code", code);
+    if (code >= 0)
+        rec_num("child_exit_ms", exit_ms - s.opened_ms);
+    rec_num("spawn_ms", s.spawn_ms - s.opened_ms);
+    rec_num("close_duration_ms", close_ms);
+    EnterCriticalSection(&s.lock);
+    rec_bool("child_output_seen", s.mark_seen);
+    if (s.mark_seen)
+        rec_num("child_output_ms", s.mark_ms - s.opened_ms);
+    LeaveCriticalSection(&s.lock);
+    rec_session(&s, s.opened_ms);
+    EnterCriticalSection(&s.lock);
+    rec_bytes("output", s.buf ? s.buf : "", s.len);
+    LeaveCriticalSection(&s.lock);
+    rec_end();
+    pc_cleanup(&s);
+}
+
+/* The owner half of probe_ownerdeath: holds a pseudoconsole with a running child until it
+ * is killed. */
+static int run_owner(const char *side)
+{
+    session s;
+    DWORD old[64], conhost;
+    WCHAR wside[MAX_PATH], args[MAX_PATH + 16];
+    char line[128];
+    HANDLE h;
+    DWORD w;
+    int nold = conhost_children(GetCurrentProcessId(), old, 64);
+
+    to_wide(side, wside, MAX_PATH);
+    swprintf(args, MAX_PATH + 16, L"alive \"%ls\"", wside);
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, args, FALSE))
+        return 3;
+    conhost = new_conhost(GetCurrentProcessId(), old, nold, 2000);
+    snprintf(line, sizeof line, "%.3f OWNER child=%lu conhost=%lu\n", qpc_ms(), (unsigned long)s.pi.dwProcessId,
+             (unsigned long)conhost);
+    h = CreateFileA(side, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    WriteFile(h, line, (DWORD)strlen(line), &w, NULL);
+    CloseHandle(h);
+    Sleep(INFINITE);
+    return 0;
+}
+
+/* If the process that owns a pseudoconsole is killed, do its conhost and child live on? */
+static void probe_ownerdeath(void)
+{
+    char side[MAX_PATH];
+    WCHAR wside[MAX_PATH], cmd[2048];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    unsigned long child = 0, conhost = 0;
+    HANDLE hchild = NULL, hconhost = NULL;
+    double killed_at;
+    static const DWORD checks[] = {100, 1000, 3000};
+    int i, got;
+    size_t n;
+    char *log, *at;
+
+    temp_path(side, sizeof side, "owner");
+    to_wide(side, wside, MAX_PATH);
+    swprintf(cmd, 2048, L"\"%ls\" owner \"%ls\"", self_exe, wside);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        rec_begin("ownerdeath", "terminate-owner");
+        rec_str("error", "could not start the owner");
+        rec_int("last_error", GetLastError());
+        rec_end();
+        return;
+    }
+    got = wait_side(side, "OWNER", 10000) && wait_side(side, "READY", 5000);
+    log = read_file(side, &n);
+    at = log ? strstr(log, "OWNER child=") : NULL;
+    if (at)
+        sscanf(at, "OWNER child=%lu conhost=%lu", &child, &conhost);
+    free(log);
+    hchild = open_proc(child);
+    hconhost = open_proc(conhost);
+    Sleep(300);
+    killed_at = qpc_ms();
+    TerminateProcess(pi.hProcess, 9);
+    WaitForSingleObject(pi.hProcess, 5000);
+    rec_begin("ownerdeath", "terminate-owner");
+    rec_bool("owner_ready", got);
+    rec_bool("conhost_found", conhost != 0);
+    for (i = 0; i < 3; i++) {
+        char k[64];
+        while (qpc_ms() - killed_at < checks[i])
+            Sleep(10);
+        snprintf(k, sizeof k, "child_alive_%lums", (unsigned long)checks[i]);
+        rec_bool(k, alive(hchild));
+        snprintf(k, sizeof k, "conhost_alive_%lums", (unsigned long)checks[i]);
+        rec_bool(k, alive(hconhost));
+    }
+    rec_side("child_log", side, killed_at);
+    rec_end();
+    if (alive(hchild))
+        TerminateProcess(hchild, 99);
+    if (alive(hconhost))
+        TerminateProcess(hconhost, 99);
+    if (hchild)
+        CloseHandle(hchild);
+    if (hconhost)
+        CloseHandle(hconhost);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    DeleteFileA(side);
+}
+
+/* The inner half of probe_stdio: its standard output is a file. Exit 0 if the child's
+ * marker reached the pseudoconsole output, 1 if not, 3 on failure. */
+static int run_stdio_inner(int inherit)
+{
+    session s;
+    int seen;
+
+    if (!pc_open(&s, 0, 1) || !pc_spawn(&s, NULL, L"marker", inherit))
+        return 3;
+    wait_child(&s, 5000, NULL);
+    Sleep(300);
+    pc_close(&s, 10000);
+    wait_reader(&s, 5000);
+    EnterCriticalSection(&s.lock);
+    seen = has_bytes(s.buf, s.len, "ESCAPE-MARKER-42");
+    LeaveCriticalSection(&s.lock);
+    printf("inner done\n");
+    fflush(stdout);
+    pc_cleanup(&s);
+    return seen ? 0 : 1;
+}
+
+/* Does the child's output escape into the host's own redirected standard output? */
+static void probe_stdio(int inherit)
+{
+    const char *variant = inherit ? "inherit-handles" : "no-inherit";
+    char path[MAX_PATH];
+    WCHAR cmd[2048];
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    HANDLE f;
+    DWORD code = 0;
+    size_t n;
+    char *text;
+
+    temp_path(path, sizeof path, "stdio");
+    f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = NULL;
+    si.hStdOutput = f;
+    si.hStdError = f;
+    swprintf(cmd, 2048, L"\"%ls\" stdio-inner %ls", self_exe, inherit ? L"inherit" : L"no-inherit");
+    if (f == INVALID_HANDLE_VALUE || !CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        rec_begin("stdio", variant);
+        rec_str("error", "could not start the inner host");
+        rec_int("last_error", GetLastError());
+        rec_end();
+        if (f != INVALID_HANDLE_VALUE)
+            CloseHandle(f);
+        return;
+    }
+    CloseHandle(f);
+    if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0)
+        TerminateProcess(pi.hProcess, 98);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    text = read_file(path, &n);
+    rec_begin("stdio", variant);
+    rec_int("inner_exit_code", code);
+    rec_bool("marker_in_pseudoconsole_output", code == 0);
+    rec_bool("marker_in_host_stdout", text && strstr(text, "ESCAPE-MARKER-42") != NULL);
+    rec_bytes("host_stdout", text ? text : "", n);
+    rec_end();
+    free(text);
+    DeleteFileA(path);
+}
+
+int main(int argc, char **argv)
+{
+    const char *probe = argc > 1 ? argv[1] : "all";
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    WCHAR *slash;
+    int all = strcmp(probe, "all") == 0;
+
+    QueryPerformanceFrequency(&qpf);
+    GetModuleFileNameW(NULL, self_exe, MAX_PATH);
+    wcscpy(child_exe, self_exe);
+    slash = wcsrchr(child_exe, L'\\');
+    wcscpy(slash ? slash + 1 : child_exe, L"conchild.exe");
+    p_create = (create_fn)(void *)GetProcAddress(k32, "CreatePseudoConsole");
+    p_close = (close_fn)(void *)GetProcAddress(k32, "ClosePseudoConsole");
+    p_release = (release_fn)(void *)GetProcAddress(k32, "ReleasePseudoConsole");
+
+    if (strcmp(probe, "owner") == 0)
+        return argc > 2 ? run_owner(argv[2]) : 2;
+    if (strcmp(probe, "stdio-inner") == 0)
+        return run_stdio_inner(argc > 2 && strcmp(argv[2], "inherit") == 0);
+
+    if (all || strcmp(probe, "env") == 0)
+        probe_env();
+    if (!p_create || !p_close) {
+        rec_begin("error", "-");
+        rec_str("error", "CreatePseudoConsole or ClosePseudoConsole is not exported");
+        rec_end();
+        return 1;
+    }
+    if (all || strcmp(probe, "eof") == 0) {
+        probe_eof(0);
+        probe_eof(1);
+    }
+    if (all || strcmp(probe, "closeinput") == 0) {
+        probe_closeinput(0);
+        probe_closeinput(1);
+    }
+    if (all || strcmp(probe, "ctrl") == 0)
+        probe_ctrl();
+    if (all || strcmp(probe, "render") == 0) {
+        probe_render("plain", 0, 0);
+        probe_render("answer-requests", 0, 1);
+        probe_render("inherit-cursor", FLAG_INHERIT_CURSOR, 1);
+    }
+    if (all || strcmp(probe, "ownerdeath") == 0)
+        probe_ownerdeath();
+    if (all || strcmp(probe, "stdio") == 0) {
+        probe_stdio(0);
+        probe_stdio(1);
+    }
+    if (all || strcmp(probe, "leak") == 0)
+        probe_leak();
+    return 0;
+}
