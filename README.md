@@ -7,7 +7,23 @@ kernel32 functions, looked up at run time, so one binary runs on every build fro
 
 The workflow runs them on GitHub's Windows runners: `windows-2022` (Windows Server 2022, build
 20348, x64), `windows-2025` (Windows Server 2025, build 26100, x64) and `windows-11-arm`
-(Windows 11, arm64). Each job uploads `results-<runner>.jsonl`.
+(Windows 11, arm64). Each job uploads `results-<runner>--<group>.jsonl`; every line carries a `combo` field (`inbox`, or `<dll release>--<OpenConsole release or none>`).
+
+## Host combinations
+
+Besides the pseudoconsole built into Windows (kernel32 and the inbox `conhost.exe`), applications
+ship Microsoft's open-source host: a `conpty.dll` and the `OpenConsole.exe` it starts, published as
+the NuGet package `Microsoft.Windows.Console.ConPTY`. The DLL starts the `OpenConsole.exe` beside it,
+and the inbox `conhost.exe` when there is none. With `CONPROBE_DLL` set to a `conpty.dll`, conprobe
+uses that DLL's `Conpty*` functions, and `env` records which host process actually started.
+
+The workflow lists every release on NuGet and runs, on each runner:
+
+| Group | Combinations |
+| --- | --- |
+| `inbox` | the built-in pseudoconsole; every probe |
+| `matched:V` | release V's `conpty.dll` with release V's `OpenConsole.exe`; every probe |
+| `dll:V` | release V's `conpty.dll` with no `OpenConsole.exe`, then with every other release's; a shorter set (`env`, `eof`, `closeinput`, `ctrl`, `render1`, `ownerdeath`) |
 
 ## What each probe measures
 

@@ -1,13 +1,17 @@
 /* conprobe: measures how the Windows pseudoconsole (ConPTY) behaves on the machine it runs on.
  *
- * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render ownerdeath stdio all)
+ * Usage: conprobe PROBE     (one of: env leak eof closeinput ctrl render render1 ownerdeath stdio all)
+ *
+ * With the environment variable CONPROBE_DLL set to the path of a conpty.dll, the probes use
+ * that DLL's Conpty* functions instead of kernel32's. The DLL starts the OpenConsole.exe beside
+ * it (or in an x64/arm64 subfolder), and the inbox conhost.exe when there is none.
  *
  * Each probe prints one JSON object per line on standard output. Times are milliseconds.
  * Byte captures are strings in which every byte outside printable ASCII is written as \xNN.
  * conchild.exe, which runs inside the pseudoconsole, must sit next to conprobe.exe.
  *
- * Only documented kernel32 entry points are used, looked up at run time so that one binary
- * runs on every build (ReleasePseudoConsole exists only on newer builds).
+ * Entry points are looked up at run time, so that one binary runs on every build
+ * (kernel32's ReleasePseudoConsole exists only on newer builds).
  */
 #define WIN32_LEAN_AND_MEAN
 #ifndef _WIN32_WINNT
@@ -36,6 +40,7 @@ static release_fn p_release;
 static LARGE_INTEGER qpf;
 static WCHAR child_exe[MAX_PATH];
 static WCHAR self_exe[MAX_PATH];
+static WCHAR dll_path[MAX_PATH];
 static unsigned temp_counter;
 
 /* ---------- time and output ---------- */
@@ -186,7 +191,8 @@ static int conhost_children(DWORD parent, DWORD *pids, int max)
     pe.dwSize = sizeof pe;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (pe.th32ParentProcessID == parent && _wcsicmp(pe.szExeFile, L"conhost.exe") == 0 && n < max)
+            if (pe.th32ParentProcessID == parent && n < max &&
+                (_wcsicmp(pe.szExeFile, L"conhost.exe") == 0 || _wcsicmp(pe.szExeFile, L"OpenConsole.exe") == 0))
                 pids[n++] = pe.th32ProcessID;
         } while (Process32NextW(snap, &pe));
     }
@@ -596,6 +602,57 @@ static void probe_env(void)
         snprintf(name, sizeof name, "kernelbase_%s", exports[i]);
         rec_bool(name, kb && GetProcAddress(kb, exports[i]) != NULL);
     }
+    rec_str("api", dll_path[0] ? "conpty.dll" : "kernel32");
+    if (dll_path[0]) {
+        WCHAR oc[MAX_PATH], *slash;
+        char p8[MAX_PATH * 2];
+
+        WideCharToMultiByte(CP_UTF8, 0, dll_path, -1, p8, sizeof p8, NULL, NULL);
+        rec_str("dll_path", p8);
+        file_version(dll_path, s, sizeof s);
+        rec_str("dll_version", s);
+        rec_bool("dll_ConptyReleasePseudoConsole", p_release != NULL);
+        wcscpy(oc, dll_path);
+        slash = wcsrchr(oc, L'\\');
+        wcscpy(slash ? slash + 1 : oc, L"OpenConsole.exe");
+        rec_bool("openconsole_beside_dll", GetFileAttributesW(oc) != INVALID_FILE_ATTRIBUTES);
+        if (GetFileAttributesW(oc) != INVALID_FILE_ATTRIBUTES) {
+            file_version(oc, s, sizeof s);
+            rec_str("openconsole_version", s);
+        }
+    }
+    if (p_create && p_close) {
+        session ps;
+        DWORD old[64], host;
+        int nold = conhost_children(GetCurrentProcessId(), old, 64);
+
+        if (pc_open(&ps, 0, 1) && pc_spawn(&ps, NULL, L"short", FALSE, 1)) {
+            host = new_conhost(GetCurrentProcessId(), old, nold, 2000);
+            if (host) {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, host);
+                WCHAR img[MAX_PATH];
+                DWORD len = MAX_PATH;
+                char img8[MAX_PATH * 2];
+
+                if (hp && QueryFullProcessImageNameW(hp, 0, img, &len)) {
+                    WideCharToMultiByte(CP_UTF8, 0, img, -1, img8, sizeof img8, NULL, NULL);
+                    rec_str("host_image", img8);
+                    file_version(img, s, sizeof s);
+                    rec_str("host_version", s);
+                }
+                if (hp)
+                    CloseHandle(hp);
+            } else {
+                rec_str("host_image", "none found");
+            }
+            wait_child(&ps, 5000, NULL, NULL);
+            pc_close(&ps, 10000);
+            wait_reader(&ps, 5000);
+        } else {
+            rec_hex("host_check_hresult", (unsigned long)ps.hr);
+        }
+        pc_cleanup(&ps);
+    }
     ProcessIdToSessionId(GetCurrentProcessId(), &session_id);
     rec_int("session_id", session_id);
     rec_bool("has_console_window", GetConsoleWindow() != NULL);
@@ -667,7 +724,8 @@ static void probe_eof(int use_release)
 
     if (use_release && !p_release) {
         rec_begin("eof", variant);
-        rec_str("skipped", "ReleasePseudoConsole is not exported by kernel32");
+        rec_str("skipped", dll_path[0] ? "conpty.dll has no ConptyReleasePseudoConsole"
+                                       : "ReleasePseudoConsole is not exported by kernel32");
         rec_end();
         return;
     }
@@ -1019,9 +1077,24 @@ int main(int argc, char **argv)
     wcscpy(child_exe, self_exe);
     slash = wcsrchr(child_exe, L'\\');
     wcscpy(slash ? slash + 1 : child_exe, L"conchild.exe");
-    p_create = (create_fn)(void *)GetProcAddress(k32, "CreatePseudoConsole");
-    p_close = (close_fn)(void *)GetProcAddress(k32, "ClosePseudoConsole");
-    p_release = (release_fn)(void *)GetProcAddress(k32, "ReleasePseudoConsole");
+    if (GetEnvironmentVariableW(L"CONPROBE_DLL", dll_path, MAX_PATH) && dll_path[0]) {
+        HMODULE dll = LoadLibraryExW(dll_path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!dll) {
+            rec_begin("error", "-");
+            rec_str("error", "CONPROBE_DLL could not be loaded");
+            rec_int("last_error", GetLastError());
+            rec_end();
+            return 1;
+        }
+        p_create = (create_fn)(void *)GetProcAddress(dll, "ConptyCreatePseudoConsole");
+        p_close = (close_fn)(void *)GetProcAddress(dll, "ConptyClosePseudoConsole");
+        p_release = (release_fn)(void *)GetProcAddress(dll, "ConptyReleasePseudoConsole");
+    } else {
+        dll_path[0] = 0;
+        p_create = (create_fn)(void *)GetProcAddress(k32, "CreatePseudoConsole");
+        p_close = (close_fn)(void *)GetProcAddress(k32, "ClosePseudoConsole");
+        p_release = (release_fn)(void *)GetProcAddress(k32, "ReleasePseudoConsole");
+    }
 
     if (strcmp(probe, "owner") == 0)
         return argc > 2 ? run_owner(argv[2]) : 2;
@@ -1047,6 +1120,8 @@ int main(int argc, char **argv)
     }
     if (all || strcmp(probe, "ctrl") == 0)
         probe_ctrl();
+    if (strcmp(probe, "render1") == 0)
+        probe_render("item-01-plain", L"item 1", 0, 1);
     if (all || strcmp(probe, "render") == 0) {
         probe_render("plain", L"emit", 0, 0);
         probe_render("answer-requests", L"emit", 0, 1);

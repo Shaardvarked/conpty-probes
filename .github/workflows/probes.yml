@@ -9,13 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.v.outputs.groups }}
+      versions: ${{ steps.v.outputs.versions }}
+    steps:
+      - id: v
+        name: List the releases of Microsoft.Windows.Console.ConPTY
+        run: |
+          v=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json | jq -c '.versions')
+          echo "versions=$(echo "$v" | jq -r 'join(",")')" >> "$GITHUB_OUTPUT"
+          echo "groups=$(echo "$v" | jq -c '["inbox"] + map("matched:" + .) + map("dll:" + .)')" >> "$GITHUB_OUTPUT"
+
   probe:
+    needs: versions
     strategy:
       fail-fast: false
       matrix:
         runner: [windows-2022, windows-2025, windows-11-arm]
+        group: ${{ fromJSON(needs.versions.outputs.groups) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - name: Build
@@ -23,10 +38,18 @@ jobs:
         run: build.cmd
       - name: Run the probes
         shell: pwsh
-        run: ./run.ps1 -Out "results-${{ matrix.runner }}.jsonl"
+        run: ./run.ps1 -Group "${{ matrix.group }}" -Versions "${{ needs.versions.outputs.versions }}" -Out results.jsonl
+      - name: Name the results
+        id: name
+        if: always()
+        shell: pwsh
+        run: |
+          $n = "${{ matrix.runner }}--${{ matrix.group }}" -replace ':', '-'
+          "name=$n" >> $env:GITHUB_OUTPUT
+          if (Test-Path results.jsonl) { Rename-Item results.jsonl "results-$n.jsonl" }
       - name: Upload the results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: results-${{ matrix.runner }}
+          name: results-${{ steps.name.outputs.name }}
           path: results-*.jsonl

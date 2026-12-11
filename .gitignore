@@ -3,3 +3,5 @@ bin/
 out-*.jsonl
 err-*.txt
 results*.jsonl
+packages/
+combos/
