@@ -351,7 +351,7 @@ int probe_input(const char *arm)
     apin = strcmp(api, "rf") == 0 ? "readfile" : strcmp(api, "rc") == 0 ? "readconsole" : "readinput";
     big = strncmp(group, "big-", 4) == 0;
     snprintf(args, sizeof args, "read api=%s mode=%s regime=%s%s", apin, mode, regime,
-             !big ? "" : strcmp(api, "ri") == 0 ? " cap=512" : " cap=4096");
+             !big ? "" : strcmp(api, "ri") == 0 ? " cap=512 detail=300 quiet=64" : " cap=4096 detail=300 quiet=64");
     sess_default_opts(&o);
     if (!arm_start(&a, &o, args, 1, FALSE)) {
         arm_finish(&a);

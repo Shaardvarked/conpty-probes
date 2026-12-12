@@ -435,7 +435,7 @@
         "rc.cooked-queue-lines"
       ],
       "repeats": 1,
-      "est_s": 8,
+      "est_s": 9,
       "claim": "behaviour",
       "about": "What a read returns for one input of each kind (printable, UTF-8 of 2, 3 and 4 bytes, Enter, Escape alone, an arrow, a win32-input-mode key, an SGR mouse press and release), by read API (ReadFile, ReadConsoleW, ReadConsoleInputW) and console mode, with the read pending or the input queued first; cooked line input separately."
     },
@@ -543,7 +543,7 @@
         "ri.rec-queue-m-ctrls-ctrlq"
       ],
       "repeats": 1,
-      "est_s": 4,
+      "est_s": 3,
       "claim": "behaviour",
       "about": "Mechanism items each in a fresh session followed by a plain key: Ctrl+Z alone, leading and embedded; Ctrl+C; Ctrl+S, and Ctrl+S then Ctrl+Q; in the modes where each matters, read pending or queued."
     },
@@ -562,10 +562,10 @@
         "ri.recvt-pend-cat"
       ],
       "repeats": 1,
-      "est_s": 70,
+      "est_s": 120,
       "claim": "behaviour",
       "about": "The input catalogue (control keys, cursor and function keys in their common forms, modified keys, win32-input-mode, SGR, X10 and urxvt mouse, focus, bracketed paste, kitty and modifyOtherKeys reports, malformed UTF-8 and stray sequences) through every read API and mode, one session per cell.",
-      "watchdog_s": 300
+      "watchdog_s": 400
     },
     "input-big": {
       "probe": "input",
@@ -583,7 +583,7 @@
         "ri.recvt-pend-big-burst1m"
       ],
       "repeats": 1,
-      "est_s": 30,
+      "est_s": 6,
       "watchdog_s": 300,
       "claim": "behaviour",
       "about": "A 64 KiB bracketed paste and a 1 MiB burst, each in a fresh session: totals, hashes and read sizes."
@@ -592,7 +592,7 @@
       "probe": "input",
       "set": "core+mixed2",
       "repeats": 1,
-      "est_s": 6,
+      "est_s": 8,
       "claim": "behaviour",
       "arms": [
         "rf.raw-pend-cancelseq",

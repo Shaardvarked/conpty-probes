@@ -643,6 +643,8 @@ typedef struct {
     unsigned long hash;      /* running FNV-1a over everything read */
     unsigned long long total; /* units read */
     volatile LONG detail;     /* records left for data detail (rx, ev) */
+    int quiet;                /* after this many reads, record only every 64th (0: all) */
+    volatile LONG nreads;
 } reader_t;
 
 static unsigned long fnv(unsigned long h, const void *p, size_t n)
@@ -738,6 +740,9 @@ static void emit_read(reader_t *r, int k, BOOL ok, DWORD n, DWORD err, LONG64 t0
         }
         r->total += n;
     }
+    InterlockedIncrement(&r->nreads);
+    if (r->quiet && k > r->quiet && k % 64)
+        return;
     first = nbytes < 64 ? nbytes : 64;
     hexs(hx, sizeof hx, r->buf, first);
     emit(1, "rd k=%d ok=%d n=%lu err=%lu t0=%lld t1=%lld h=%08lx H=%08lx tot=%llu x=%s", k, ok, (unsigned long)n,
@@ -828,13 +833,14 @@ static void emit_cursor(const char *what)
 }
 
 /* read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt
- *      [regime=pend|queue] [cp=65001|keep] [cap=N] [vtout=1] [qhex=HEX]
+ *      [regime=pend|queue] [cp=65001|keep] [cap=N] [vtout=1] [qhex=HEX] [detail=N] [quiet=N]
  * A reader thread records every read (rd, with rx or ev detail). In regime pend it re-enters the
  * read as soon as one returns, so a read is always pending when the host writes; in regime queue
  * it does one read per BASE-go. BASE-challenge cancels the pending read with CancelSynchronousIo
  * (only the cancellation arms use it); BASE-stop records the totals and exits. vtout=1 sets UTF-8
  * output with VT processing. On each BASE-snapshot the child records its cursor, writes the qhex
- * bytes (if any) to its output, checks the write and records the cursor again. */
+ * bytes (if any) to its output, checks the write and records the cursor again. detail limits the
+ * rx and ev records; after quiet reads only every 64th read is recorded (the totals stay exact). */
 static int mode_read(void)
 {
     const char *apis = arg("api", "readfile"), *mode = arg("mode", "raw"), *regime = arg("regime", "pend");
@@ -856,7 +862,8 @@ static int mode_read(void)
     r.cap = (DWORD)atoi(arg("cap", r.api == API_READINPUT ? "64" : "256"));
     r.buf = calloc(r.cap ? r.cap : 1, r.unit);
     r.hash = 2166136261UL;
-    r.detail = 6000;
+    r.detail = atoi(arg("detail", "6000"));
+    r.quiet = atoi(arg("quiet", "0"));
     r.go = open_ev("go");
     if (strcmp(cps, "keep") != 0)
         cpset = SetConsoleCP((UINT)atoi(cps));
@@ -917,7 +924,8 @@ static int mode_read(void)
             emit(1, "cancel ok=%d err=%lu t=%lld", c, (unsigned long)(c ? 0 : GetLastError()), t.QuadPart);
             continue;
         }
-        emit(1, "%s total=%llu H=%08lx", w == WAIT_OBJECT_0 ? "stop" : "timeout", r.total, r.hash);
+        emit(1, "%s total=%llu H=%08lx reads=%ld", w == WAIT_OBJECT_0 ? "stop" : "timeout", r.total, r.hash,
+             (long)r.nreads);
         ExitProcess(w == WAIT_OBJECT_0 ? 0 : 12);
     }
 }
