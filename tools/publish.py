@@ -149,10 +149,18 @@ class Publisher:
 def publish(raw, out, env=None):
     p = Publisher(env)
     files = {}
+    unparsed = []
     for f in sorted(raw.glob("*.jsonl")):
         lines = []
-        for i, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
-            lines.append(json.dumps(p.record(json.loads(line), f"{f.name}:{i}"), separators=(",", ":")))
+        for i, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                # a line that is not JSON cannot be scanned, so it is never published; the row stays
+                # invalid (validate.py reports it) and the rest of the job is still published
+                unparsed.append(f"{f.name}:{i}")
+                continue
+            lines.append(json.dumps(p.record(rec, f"{f.name}:{i}"), separators=(",", ":")))
         files[f.name] = "\n".join(lines) + "\n" if lines else ""
     job = p.job(json.loads((raw / "job.json").read_text())) if (raw / "job.json").exists() else None
     summary = (raw / "summary.json").read_text() if (raw / "summary.json").exists() else None
@@ -164,6 +172,8 @@ def publish(raw, out, env=None):
         "normalised": dict(p.normalised),
         "pid_tokens": len(p.pids),
         "files": len(files),
+        "unparsed_lines": unparsed[:200],
+        "unparsed_count": len(unparsed),
     }
     out.mkdir(parents=True, exist_ok=True)
     if not p.hits:
@@ -185,7 +195,7 @@ def main():
     r = publish(Path(a.raw), Path(a.out))
     print(f"publish: {r['files']} files; blocked={r['blocked']} ({r['hit_count']} hits); "
           f"{sum(r['dropped_keys'].values())} keys dropped {sorted(r['dropped_keys'])[:10]}; "
-          f"{r['pid_tokens']} pid tokens")
+          f"{r['pid_tokens']} pid tokens; {r['unparsed_count']} unparsed lines withheld")
     for h in r["hits"][:20]:
         print("  " + h)
     return 1 if r["blocked"] else 0

@@ -102,6 +102,19 @@ check(r["blocked"], "environment token not blocked")
 r, _, _ = run([rec(1, "output", bytes_b64="!!notbase64")])
 check(r["blocked"], "malformed base64 not blocked")
 
+# a line that is not JSON is withheld and counted; the rest of the job is still published
+with tempfile.TemporaryDirectory() as t:
+    raw, out = Path(t) / "raw", Path(t) / "out"
+    raw.mkdir()
+    write(raw, "r1.jsonl", [rec(1, "arm-start", t=1)])
+    (raw / "r2.jsonl").write_text(json.dumps(rec(1, "arm-start", t=1)) + "\n{\"schema\":2,\"rec\":\"ready\"\n",
+                                  encoding="utf-8")
+    r = publish.publish(raw, out, ENV)
+    check(not r["blocked"] and r["unparsed_count"] == 1 and r["unparsed_lines"] == ["r2.jsonl:2"],
+          "unparsed line not withheld and counted")
+    check((out / "r1.jsonl").exists() and (out / "r2.jsonl").read_text().count("\n") == 1,
+          "the job's parseable lines were not published")
+
 # job.json: unknown keys dropped, paths normalised, secrets blocked
 r, _, jtext = run([rec(1, "arm-start")], job={"job": "j1", "runner_name": "SYNTH-HOST-9",
                                             "staged": {"x": r"C:\cp\combos\a\conpty.dll"}})
