@@ -1,6 +1,13 @@
 # Runs one job of the manifest on this runner and leaves its public results in $Out\public.
 #
-#   ./run.ps1 -Manifest manifest.json -Job j003 -Runner windows-2022 [-Out out]
+#   ./run.ps1 -Manifest manifest.json -Job j003 -Runner windows-2022 [-Kind normal] [-Out out]
+#
+# Kind: normal runs the batch here; session0 runs it as SYSTEM in session 0 through a scheduled
+# task (registered, started, its completion record and result checked, then removed, and any
+# leftover process killed); container runs a kernel32-only smoke test and a loader check in
+# nanoserver, the smoke test in servercore, then the batch inside a process-isolated servercore
+# container with C:\cp mounted at the same path. Environment facts (the job's own identity, the
+# task, images, imports, smoke stages, cleanup) go to raw\environment.jsonl.
 #
 # Steps: stage every host combination the job's rows need under C:\cp (a fixed path, so console
 # titles and paths are the same on every runner); read each package's conpty.h for the ShowHide
@@ -12,6 +19,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Manifest,
     [Parameter(Mandatory = $true)][string]$Job,
     [Parameter(Mandatory = $true)][string]$Runner,
+    [string]$Kind = "normal",
     [string]$Out = "out"
 )
 $ErrorActionPreference = "Stop"
@@ -29,7 +37,36 @@ if ($entry.runner -ne $Runner) { throw "job $Job belongs to $($entry.runner), no
 if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 foreach ($d in "bin", "packages", "combos", "raw") { New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null }
 Copy-Item "bin\conprobe.exe", "bin\conchild.exe" (Join-Path $root "bin")
+if (Test-Path "bin\consmoke.exe") { Copy-Item "bin\consmoke.exe" (Join-Path $root "bin") }
+# an AppContainer client (probe restrict) must be able to read and run the binaries
+icacls (Join-Path $root "bin") /grant "*S-1-15-2-1:(OI)(CI)RX" /T *> $null
 $raw = Join-Path $root "raw"
+
+# ---------- environment records ----------
+
+$envFile = Join-Path $raw "environment.jsonl"
+$script:envN = 0
+function Add-Env([System.Collections.IDictionary]$fields) {
+    $script:envN++
+    $r = [ordered]@{ schema = 2; rec = "environment"; row = "-"; probe = "environment"; arm = $Kind; n = $script:envN }
+    foreach ($k in $fields.Keys) { $r[$k] = $fields[$k] }
+    Add-Content -Path $envFile -Value ($r | ConvertTo-Json -Compress -Depth 4) -Encoding utf8
+}
+function Get-UserKind([string]$sid) {
+    if ($sid -eq "S-1-5-18") { return "system" }
+    if ($sid -match "^S-1-5-21-.*-(\d+)$") { return "user-rid-$($Matches[1])" }
+    return "other"
+}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$ilSid = (whoami /groups /fo csv | ConvertFrom-Csv | Where-Object { $_.SID -like "S-1-16-*" } | Select-Object -First 1).SID
+Add-Env ([ordered]@{
+        what          = "creator"
+        user_kind     = Get-UserKind $me.User.Value
+        integrity_rid = if ($ilSid) { "0x{0:x8}" -f [int]($ilSid -split "-")[-1] } else { $null }
+        session       = (Get-Process -Id $PID).SessionId
+        process_arch  = $env:PROCESSOR_ARCHITECTURE
+        image_file    = (Get-Process -Id $PID).Path
+    })
 
 # ---------- packages, declarations, combinations ----------
 
@@ -108,9 +145,98 @@ $rows = foreach ($r in $entry.rows) {
 $rowsFile = Join-Path $root "rows.txt"
 Set-Content -Path $rowsFile -Value $rows -Encoding ascii
 $log = Join-Path $raw "batch.log"
+$exe = Join-Path $root "bin\conprobe.exe"
 $t0 = Get-Date
-& (Join-Path $root "bin\conprobe.exe") batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
-$batchExit = $LASTEXITCODE
+if ($Kind -eq "session0") {
+    $tok = [guid]::NewGuid().ToString("N").Substring(0, 12)
+    $tn = "conprobe-s0-$tok"
+    $done = Join-Path $raw "task-done.txt"
+    $argline = "/c `"$exe batch rows=$rowsFile outdir=$raw watchdog=$($m.watchdog_s) > $log 2>&1 & echo $tok> $done`""
+    $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument $argline -WorkingDirectory $root
+    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    $reg = $null; $started = $false; $hr = 0
+    try { $reg = Register-ScheduledTask -TaskName $tn -Action $action -Principal $principal -Settings $settings -ErrorAction Stop }
+    catch { $hr = $_.Exception.HResult }
+    if ($reg) {
+        try { Start-ScheduledTask -TaskName $tn -ErrorAction Stop; $started = $true } catch { $hr = $_.Exception.HResult }
+    }
+    $deadline = (Get-Date).AddSeconds([int]$entry.est_s + 900)
+    while ($started -and -not (Test-Path $done) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
+    $info = if ($reg) { Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue } else { $null }
+    $doneOk = (Test-Path $done) -and ((Get-Content $done -Raw).Trim() -eq $tok)
+    if ($reg) {
+        Stop-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    $removed = -not (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue)
+    $left = @(Get-Process -Name conprobe, conchild, OpenConsole -ErrorAction SilentlyContinue)
+    $left | Stop-Process -Force -ErrorAction SilentlyContinue
+    Add-Env ([ordered]@{
+            what               = "session0-task"
+            registered         = [bool]$reg
+            started            = $started
+            error_hresult      = "0x{0:x8}" -f [int]$hr
+            completion_record  = $doneOk
+            last_task_result   = if ($info) { "0x{0:x8}" -f [int]$info.LastTaskResult } else { $null }
+            task_removed       = $removed
+            leftover_processes = $left.Count
+        })
+    $batchExit = if ($doneOk) { 0 } else { 1 }
+} elseif ($Kind -eq "container") {
+    $ErrorActionPreference = "Continue"
+    $build = [int](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").CurrentBuild
+    $tag = if ($build -ge 26100) { "ltsc2025" } else { "ltsc2022" }
+    $svc = Get-Service docker -ErrorAction SilentlyContinue
+    if ($svc -and $svc.Status -ne "Running") { Start-Service docker -ErrorAction SilentlyContinue }
+    $images = [ordered]@{ nanoserver = "mcr.microsoft.com/windows/nanoserver:$tag"; servercore = "mcr.microsoft.com/windows/servercore:$tag" }
+    foreach ($name in $images.Keys) {
+        $t = Measure-Command { docker pull -q $images[$name] *> $null }
+        $ok = $LASTEXITCODE -eq 0
+        $ver = if ($ok) { docker run --rm --isolation=process $images[$name] cmd /c ver 2>&1 } else { "" }
+        Add-Env ([ordered]@{
+                what = "image"; image = $name; tag = $tag; pull_ok = $ok; pull_s = [math]::Round($t.TotalSeconds, 1)
+                container_build = if ("$ver" -match "\[Version ([0-9.]+)\]") { $Matches[1] } else { $null }
+                host_build = "$build"
+            })
+    }
+    foreach ($b in "consmoke", "conprobe", "conchild") {
+        $f = Join-Path $repo "bin\$b.imports.txt"
+        $dlls = if (Test-Path $f) { @(Get-Content $f | Where-Object { $_ -match "^\s+(\S+\.dll)\s*$" } | ForEach-Object { $Matches[1].ToLower() } | Sort-Object -Unique) } else { @() }
+        Add-Env ([ordered]@{ what = "imports"; binary = $b; dlls = ($dlls -join ",") })
+    }
+    function Invoke-In([string]$image, [string[]]$cmd) {
+        docker run --rm --isolation=process -v "${root}:${root}" $image @cmd *> $null
+        return $LASTEXITCODE
+    }
+    foreach ($name in $images.Keys) {
+        $sf = Join-Path $raw "smoke-$name.txt"
+        $code = Invoke-In $images[$name] @("$root\bin\consmoke.exe", "out=$sf")
+        $stages = if (Test-Path $sf) { @(Get-Content $sf | ForEach-Object { $_ | ConvertFrom-Json }) } else { @() }
+        foreach ($st in $stages) {
+            $f = [ordered]@{ what = "smoke"; image = $name; exit_code = "0x{0:x8}" -f [int]$code }
+            foreach ($p in $st.PSObject.Properties) { $f["smoke_" + $p.Name] = $p.Value }
+            Add-Env $f
+        }
+        if (-not $stages) { Add-Env ([ordered]@{ what = "smoke"; image = $name; exit_code = "0x{0:x8}" -f [int]$code; smoke_stage = "none" }) }
+        Remove-Item $sf -ErrorAction SilentlyContinue
+        # can the probes themselves load here (they import user32)?
+        $lf = Join-Path $raw "loader-$name.txt"
+        $code = Invoke-In $images[$name] @($exe, "run", "probe=env", "arm=-", "row=loader", "out=$lf")
+        Add-Env ([ordered]@{ what = "loader"; image = $name; binary = "conprobe"; exit_code = "0x{0:x8}" -f [int]$code; wrote_records = (Test-Path $lf) })
+        Remove-Item $lf -ErrorAction SilentlyContinue
+    }
+    docker run --rm --isolation=process -v "${root}:${root}" $images.servercore $exe batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
+    $batchExit = $LASTEXITCODE
+    $leftC = @(docker ps -aq).Count
+    docker image rm $images.nanoserver $images.servercore *> $null
+    Add-Env ([ordered]@{ what = "container-cleanup"; containers_left = $leftC; images_removed = ($LASTEXITCODE -eq 0) })
+    $ErrorActionPreference = "Stop"
+} else {
+    & $exe batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
+    $batchExit = $LASTEXITCODE
+}
 $minutes = [math]::Round(((Get-Date) - $t0).TotalMinutes, 1)
 Write-Host "batch: $($entry.rows.Count) arms in $minutes min, exit $batchExit; $(Get-Content $log -Tail 1)"
 
@@ -120,6 +246,7 @@ $cv = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 $jobInfo = [ordered]@{
     job             = $Job
     runner          = $Runner
+    kind            = $Kind
     arch            = $arch
     image_os        = $env:ImageOS
     image_version   = $env:ImageVersion

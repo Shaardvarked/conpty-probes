@@ -153,7 +153,7 @@ def validate(manifest, job_id, d):
             failures[row["row"]] = {"probe": row["probe"], "arm": row["arm"], "combo": row["combo"],
                                     "status": st, "problems": probs}
     extra = sorted(p.name for p in d.glob("*.jsonl")
-                   if p.name.split(".")[0] not in expected)
+                   if p.name.split(".")[0] not in expected and p.name != "environment.jsonl")
     by_probe = {}
     for row in job["rows"]:
         c = by_probe.setdefault(row["probe"], Counter())

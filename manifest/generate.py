@@ -80,6 +80,8 @@ def adaptive_rows(path, probes=None, runners=None):
         }
         if "watchdog_s" in a:
             row["watchdog_s"] = a["watchdog_s"]
+        if a.get("kind"):
+            row["kind"] = a["kind"]
         if a.get("inner"):
             row["inner"] = a["inner"]
             row["row"] = row_id(a["runner"], a["combo"], a["probe"], a["arm"], str(a["repeat"]), "adaptive",
@@ -100,6 +102,9 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                 continue
             if p.get("on_request") and not (probes and key in probes):
                 continue
+            if p.get("runners") and runner not in p["runners"]:
+                continue
+            kind = p.get("kind", "normal")
             # inner_set: a second combination per row (the inner pseudoconsole of a nested arm)
             inners = expand(p["inner_set"], cfg["sets"], sets) if "inner_set" in p else [None]
             for combo in expand(p["set"], cfg["sets"], sets):
@@ -111,7 +116,8 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                 for inner in inners:
                     for arm in p["arms"]:
                         for rep in range(1, reps + 1):
-                            ident = [runner, combo, probe, arm, str(rep)] + ([f"inner={inner}"] if inner else [])
+                            ident = [runner, combo, probe, arm, str(rep)] + ([f"inner={inner}"] if inner else []) + \
+                                ([f"kind={kind}"] if kind != "normal" else [])
                             row = {
                                 "row": row_id(*ident),
                                 "runner": runner,
@@ -123,6 +129,8 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                             }
                             if inner:
                                 row["inner"] = inner
+                            if kind != "normal":
+                                row["kind"] = kind
                             if "watchdog_s" in p:
                                 row["watchdog_s"] = p["watchdog_s"]
                             rows.append(row)
@@ -131,24 +139,29 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
         raise SystemExit("duplicate row ids")
     rng = random.Random(cfg["seed"])
     jobs = []
+    # jobs hold one runner and one kind: normal, session0 (run as SYSTEM through a scheduled task)
+    # or container (run inside a Windows container); a container job's budget leaves room for pulls
     for runner in runners or cfg["runners"]:
-        mine = [r for r in rows if r["runner"] == runner]
-        rng.shuffle(mine)
-        job, used = [], 0
-        for r in mine:
-            if job and used + r["est_s"] > cfg["job_budget_s"]:
-                jobs.append((runner, job))
-                job, used = [], 0
-            job.append(r)
-            used += r["est_s"]
-        if job:
-            jobs.append((runner, job))
+        for kind in ("normal", "session0", "container"):
+            mine = [r for r in rows if r["runner"] == runner and r.get("kind", "normal") == kind]
+            budget = cfg["job_budget_s"] - (cfg.get("container_setup_s", 600) if kind == "container" else 0)
+            rng.shuffle(mine)
+            job, used = [], 0
+            for r in mine:
+                if job and used + r["est_s"] > budget:
+                    jobs.append((runner, kind, job))
+                    job, used = [], 0
+                job.append(r)
+                used += r["est_s"]
+            if job:
+                jobs.append((runner, kind, job))
     out_jobs = []
-    for i, (runner, job) in enumerate(jobs):
+    for i, (runner, kind, job) in enumerate(jobs):
         out_jobs.append({
             "id": f"j{i:03d}",
             "runner": runner,
             "docker": False,
+            "kind": kind,
             "est_s": sum(r["est_s"] for r in job),
             "rows": job,
         })
@@ -156,7 +169,8 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
         for runner in cfg["docker_runners"]:
             if runners and runner not in runners:
                 continue
-            out_jobs.append({"id": f"j{len(out_jobs):03d}", "runner": runner, "docker": True, "est_s": 900, "rows": []})
+            out_jobs.append({"id": f"j{len(out_jobs):03d}", "runner": runner, "docker": True, "kind": "docker",
+                             "est_s": 900, "rows": []})
     if len(out_jobs) > 256:
         raise SystemExit(f"{len(out_jobs)} jobs: more than one dispatch is needed")
     return {
@@ -193,8 +207,8 @@ def main():
                  [r for r in a.runners.split(",") if r] or None, a.adaptive or None)
     Path(a.out).write_text(json.dumps(m, indent=1))
     if a.matrix:
-        Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"]}
-                                               for j in m["jobs"]], separators=(",", ":")))
+        Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"],
+                                                "kind": j["kind"]} for j in m["jobs"]], separators=(",", ":")))
     t = m["totals"]
     print(f"{t['rows']} rows, {t['jobs']} jobs, ~{t['est_s'] / 3600:.1f} runner-hours of probes", file=sys.stderr)
     for p, n in t["by_probe"].items():

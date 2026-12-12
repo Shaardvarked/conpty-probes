@@ -1,6 +1,8 @@
 name: conpty-probes
 
-# Dispatch only. smoke: a few probes on the pilot combinations; pilot: every probe on four
+# Dispatch only. Jobs are of four kinds: normal, session0 (the rows run as SYSTEM in session 0 through
+# a scheduled task), container (inside Windows containers) and docker (the preconditions).
+# smoke: a few probes on the pilot combinations; pilot: every probe on four
 # combinations (inbox, the newest release matched, the oldest DLL alone, one mixed pair) plus the
 # Docker preconditions; full: the whole manifest; adaptive: the stage-two rows in
 # manifest/adaptive.json (from tools/triggers.py). See README.md.
@@ -96,7 +98,7 @@ jobs:
       - name: Run the probes
         if: ${{ !matrix.docker }}
         shell: pwsh
-        run: ./run.ps1 -Manifest manifest.json -Job ${{ matrix.id }} -Runner ${{ matrix.runner }} -Out out
+        run: ./run.ps1 -Manifest manifest.json -Job ${{ matrix.id }} -Runner ${{ matrix.runner }} -Kind ${{ matrix.kind }} -Out out
       - name: Docker preconditions
         if: ${{ matrix.docker }}
         shell: pwsh

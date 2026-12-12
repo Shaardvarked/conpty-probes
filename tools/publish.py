@@ -27,7 +27,7 @@ PID_KEYS = {"pid", "host_pid"}
 PATH_KEYS = {"host_image", "image_file", "child_image", "dll_file"}
 TEXT_KEYS = {"line", "args", "e", "result", "leftover_images", "last_state", "note", "what", "why",
              "model_invalid_reason", "label", "ring"}
-JOB_KEYS = {"job", "runner", "arch", "image_os", "image_version", "workflow_sha", "run_id", "run_attempt",
+JOB_KEYS = {"job", "runner", "kind", "arch", "image_os", "image_version", "workflow_sha", "run_id", "run_attempt",
             "os_build", "os_ubr", "packages", "staged", "abi", "manifest_sha256", "versions", "rows"}
 TOKEN_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
