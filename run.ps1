@@ -21,9 +21,10 @@ $root = "C:\cp"
 $repo = $PWD.Path
 
 $m = Get-Content $Manifest -Raw | ConvertFrom-Json
-$job = $m.jobs | Where-Object { $_.id -eq $Job }
-if (-not $job) { throw "job $Job is not in the manifest" }
-if ($job.runner -ne $Runner) { throw "job $Job belongs to $($job.runner), not $Runner" }
+# PowerShell names ignore case: $entry, not $job, or it would overwrite the [string]$Job parameter.
+$entry = $m.jobs | Where-Object { $_.id -eq $Job }
+if (-not $entry) { throw "job $Job is not in the manifest" }
+if ($entry.runner -ne $Runner) { throw "job $Job belongs to $($entry.runner), not $Runner" }
 
 if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 foreach ($d in "bin", "packages", "combos", "raw") { New-Item -ItemType Directory -Force (Join-Path $root $d) | Out-Null }
@@ -58,9 +59,9 @@ function Get-Abi([string]$dir) {
     $r.header = $h.FullName.Substring($dir.Length + 1)
     $text = Get-Content $h.FullName -Raw
     foreach ($fn in "ShowHide", "Clear") {
-        if ($text -match "${fn}PseudoConsole\s*\(\s*HPCON\s+\w+\s*,\s*(BOOL|bool)\s+\w+\s*\)") {
+        if ($text -cmatch "${fn}PseudoConsole\s*\(\s*HPCON\s+\w+\s*,\s*(BOOL|bool)\s+\w+\s*\)") {
             $r[$fn.ToLower()] = $Matches[1]
-        } elseif ($text -match "${fn}PseudoConsole\s*\(") {
+        } elseif ($text -cmatch "${fn}PseudoConsole\s*\(") {
             $r[$fn.ToLower()] = "unknown"
         }
     }
@@ -69,7 +70,7 @@ function Get-Abi([string]$dir) {
 
 $staged = [ordered]@{}
 $comboArgs = @{}
-foreach ($combo in ($job.rows | ForEach-Object { $_.combo } | Sort-Object -Unique)) {
+foreach ($combo in ($entry.rows | ForEach-Object { $_.combo } | Sort-Object -Unique)) {
     if ($combo -eq "inbox") { $comboArgs[$combo] = ""; continue }
     $dllV, $hostV = $combo -split "--", 2
     $dir = Join-Path $root "combos\$combo"
@@ -95,7 +96,7 @@ foreach ($combo in ($job.rows | ForEach-Object { $_.combo } | Sort-Object -Uniqu
 
 # ---------- run ----------
 
-$rows = foreach ($r in $job.rows) { "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])" }
+$rows = foreach ($r in $entry.rows) { "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])" }
 $rowsFile = Join-Path $root "rows.txt"
 Set-Content -Path $rowsFile -Value $rows -Encoding ascii
 $log = Join-Path $raw "batch.log"
@@ -103,7 +104,7 @@ $t0 = Get-Date
 & (Join-Path $root "bin\conprobe.exe") batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
 $batchExit = $LASTEXITCODE
 $minutes = [math]::Round(((Get-Date) - $t0).TotalMinutes, 1)
-Write-Host "batch: $($job.rows.Count) arms in $minutes min, exit $batchExit; $(Get-Content $log -Tail 1)"
+Write-Host "batch: $($entry.rows.Count) arms in $minutes min, exit $batchExit; $(Get-Content $log -Tail 1)"
 
 # ---------- provenance ----------
 
@@ -124,6 +125,9 @@ $jobInfo = [ordered]@{
     packages        = $packages
     abi             = $abi
     staged          = $staged
+    rows            = @($entry.rows | ForEach-Object {
+            [ordered]@{ row = $_.row; combo = $_.combo; probe = $_.probe; arm = $_.arm; repeat = $_.repeat }
+        })
 }
 $jobInfo | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $raw "job.json") -Encoding utf8
 

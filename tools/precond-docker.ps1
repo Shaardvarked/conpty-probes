@@ -47,3 +47,4 @@ if ($docker) {
 }
 $r | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $public "precond-docker.json") -Encoding utf8
 Write-Host "docker: on path $($r.docker_on_path), daemon $($r.daemon_running), process isolation $($r.run_process_isolation_ok)"
+exit 0
