@@ -30,6 +30,10 @@ on:
         description: "combination set for every probe (empty: each probe's own)"
         type: string
         default: ""
+      versions:
+        description: "comma-separated ConPTY releases (empty: every release on nuget.org); a release not on nuget.org is taken from the microsoft/terminal GitHub release that carries it"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -39,6 +43,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       versions: ${{ steps.v.outputs.versions }}
+      package_urls: ${{ steps.v.outputs.package_urls }}
       args: ${{ steps.m.outputs.args }}
       matrix: ${{ steps.m.outputs.matrix }}
     steps:
@@ -53,10 +58,30 @@ jobs:
           "$RUNNER_TEMP/test_portable"
       - id: v
         name: List the releases of Microsoft.Windows.Console.ConPTY
+        env:
+          WANT: ${{ inputs.versions }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          v=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json \
+          [[ "$WANT" =~ ^[0-9a-z.,-]*$ ]] || { echo "bad versions input"; exit 1; }
+          nuget=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json \
             | jq -r '.versions | join(",")')
+          v=${WANT:-$nuget}
+          urls='{}'
+          missing=$(comm -23 <(tr , '\n' <<< "$v" | sort) <(tr , '\n' <<< "$nuget" | sort))
+          if [ -n "$missing" ]; then
+            for page in 1 2 3; do
+              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/microsoft/terminal/releases?per_page=100&page=$page"
+            done | jq -s 'add | [.[].assets[] | select(.name | test("^Microsoft\\.Windows\\.Console\\.ConPTY\\..*\\.nupkg$"))
+                | {key: (.name | sub("^Microsoft\\.Windows\\.Console\\.ConPTY\\."; "") | sub("\\.nupkg$"; "")),
+                   value: .browser_download_url}] | from_entries' > gh-packages.json
+            for m in $missing; do
+              jq -e --arg m "$m" 'has($m)' gh-packages.json > /dev/null || { echo "release $m not found"; exit 1; }
+            done
+            urls=$(jq -c --arg m "$missing" '($m | split("\n")) as $want | with_entries(select(.key as $k | $want | index($k)))' gh-packages.json)
+          fi
           echo "versions=$v" >> "$GITHUB_OUTPUT"
+          echo "package_urls=$urls" >> "$GITHUB_OUTPUT"
       - id: m
         name: Generate the manifest
         env:
@@ -111,6 +136,8 @@ jobs:
       - name: Run the probes
         if: ${{ !matrix.docker }}
         shell: pwsh
+        env:
+          PACKAGE_URLS: ${{ needs.manifest.outputs.package_urls }}
         run: ./run.ps1 -Manifest manifest.json -Job ${{ matrix.id }} -Runner ${{ matrix.runner }} -Kind ${{ matrix.kind }} -Out out
       - name: Docker preconditions
         if: ${{ matrix.docker }}
