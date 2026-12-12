@@ -648,6 +648,7 @@ typedef struct {
     unsigned long long total; /* units read */
     volatile LONG detail;     /* records left for data detail (rx, ev) */
     int quiet;                /* after this many reads, record only every 64th (0: all) */
+    int tail;                 /* record the last 64 bytes of reads over 64 bytes (rt) */
     volatile LONG nreads;
 } reader_t;
 
@@ -751,6 +752,10 @@ static void emit_read(reader_t *r, int k, BOOL ok, DWORD n, DWORD err, LONG64 t0
     hexs(hx, sizeof hx, r->buf, first);
     emit(1, "rd k=%d ok=%d n=%lu err=%lu t0=%lld t1=%lld h=%08lx H=%08lx tot=%llu x=%s", k, ok, (unsigned long)n,
          (unsigned long)err, t0, t1, h, r->hash, r->total, hx);
+    if (r->tail && nbytes > 64 && take_detail(r)) {
+        hexs(hx, sizeof hx, r->buf + nbytes - 64, 64);
+        emit(1, "rt k=%d o=%lu x=%s", k, (unsigned long)(nbytes - 64), hx);
+    }
     if (nbytes <= 512)
         for (off = first; off < nbytes && take_detail(r); off += 96) {
             size_t m = nbytes - off < 96 ? nbytes - off : 96;
@@ -837,7 +842,8 @@ static void emit_cursor(const char *what)
 }
 
 /* read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt
- *      [regime=pend|queue] [cp=65001|keep] [cap=N] [vtout=1] [qhex=HEX] [detail=N] [quiet=N]
+ *      [regime=pend|queue] [cp=65001|keep] [ocp=N] [cap=N] [vtout=1] [qhex=HEX] [detail=N] [quiet=N]
+ *      [tail=1]
  * A reader thread records every read (rd, with rx or ev detail). In regime pend it re-enters the
  * read as soon as one returns, so a read is always pending when the host writes; in regime queue
  * it does one read per BASE-go. BASE-challenge cancels the pending read with CancelSynchronousIo
@@ -868,9 +874,13 @@ static int mode_read(void)
     r.hash = 2166136261UL;
     r.detail = atoi(arg("detail", "6000"));
     r.quiet = atoi(arg("quiet", "0"));
+    r.tail = atoi(arg("tail", "0"));
     r.go = open_ev("go");
     if (strcmp(cps, "keep") != 0)
         cpset = SetConsoleCP((UINT)atoi(cps));
+    if (atoi(arg("ocp", "0")))
+        emit(1, "ocp set=%s set_ok=%d now=%u", arg("ocp", "0"), SetConsoleOutputCP((UINT)atoi(arg("ocp", "0"))),
+             GetConsoleOutputCP());
     if (atoi(arg("vtout", "0"))) {
         DWORD om = 0, oa = 0;
         BOOL ocp = SetConsoleOutputCP(65001), og = GetConsoleMode(con_out, &om), os;
@@ -888,8 +898,9 @@ static int mode_read(void)
     emit(1, "inmode api=%s mode=%s regime=%s get_ok=%d default=0x%lx want=0x%lx set_ok=%d err=%lu after=0x%lx", apis,
          mode, regime, got, (unsigned long)dflt, (unsigned long)want, set, (unsigned long)(set ? 0 : GetLastError()),
          (unsigned long)after);
-    emit(1, "cp default=%u out_default=%u set=%s set_ok=%d now=%u cap=%lu", cp0, ocp0, cps, cpset, GetConsoleCP(),
-         (unsigned long)r.cap);
+    emit(1, "cp default=%u out_default=%u set=%s set_ok=%d now=%u cap=%lu kl=%08lx acp=%u oemcp=%u", cp0, ocp0, cps,
+         cpset, GetConsoleCP(), (unsigned long)r.cap, (unsigned long)(ULONG_PTR)GetKeyboardLayout(0), GetACP(),
+         GetOEMCP());
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     ev[0] = open_ev("stop");
     ev[1] = open_ev("challenge");

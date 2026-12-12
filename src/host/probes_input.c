@@ -6,7 +6,10 @@
  *   MODE    raw | vt | proc | cooked (rf, rc); rec | recmw | recvt (ri)
  *   REGIME  pend (the read is entered before the write) | queue (written before the read)
  *   GROUP   diag | lines | cat | cancelseq | m-NAME (one mechanism item, then a follow-up item) |
- *           big-paste64k | big-burst1m
+ *           big-paste64k | big-burst1m | split | split-primed (after one win32-input-mode key) |
+ *           bound (a sequence across byte 4,095, 4,096 or 4,097 of one write) |
+ *           conv-cpN[-ocpN]-capN (input and output code page, read capacity) |
+ *           mfp (mouse, focus and paste reports) | mfpreq (the same after the child's own requests)
  * Each item: the host writes its parts (with any delay between them), then waits for the reads
  * it causes (the first within 1.5 s, then until 250 ms pass without one). The child records
  * every read with its entry and return times; reads are attributed to items by time. Reads are
@@ -66,6 +69,41 @@ static const item_t items[] = {
     {"ctrls", "mand", {P("\x13")}},
     {"ctrls-ctrlq", "mand", {P("\x13"), PD("\x11", 300)}},
     {"follow", "follow", {P("x")}},
+    /* conversion: by input code page and read capacity (convl: each ending in CR, for line input) */
+    {"c-a", "conv", {P("a")}},
+    {"c-e-acute", "conv", {P("\xc3\xa9")}},
+    {"c-euro", "conv", {P("\xe2\x82\xac")}},
+    {"c-cjk", "conv", {P("\xe4\xb8\xad")}},
+    {"c-emoji", "conv", {P("\xf0\x9f\x98\x80")}},
+    {"c-combining", "conv", {P("e\xcc\x81")}},
+    {"c-mixed", "conv", {P("a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80z")}},
+    {"c-after", "conv", {P("z")}},
+    {"cl-e-acute", "convl", {P("\xc3\xa9\r")}},
+    {"cl-euro", "convl", {P("\xe2\x82\xac\r")}},
+    {"cl-cjk", "convl", {P("\xe4\xb8\xad\r")}},
+    {"cl-emoji", "convl", {P("\xf0\x9f\x98\x80\r")}},
+    {"cl-combining", "convl", {P("e\xcc\x81\r")}},
+    {"cl-mixed", "convl", {P("a\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80z\r")}},
+    /* mouse, focus, paste: forced (mfp) or after the child's own mode requests (mfpreq) */
+    {"m-sgr-press", "mfp", {P(CSI "<0;10;5M")}},
+    {"m-sgr-release", "mfp", {P(CSI "<0;10;5m")}},
+    {"m-sgr-move", "mfp", {P(CSI "<35;12;6M")}},
+    {"m-sgr-drag", "mfp", {P(CSI "<32;13;6M")}},
+    {"m-sgr-wheel-up", "mfp", {P(CSI "<64;10;5M")}},
+    {"m-sgr-wheel-right", "mfp", {P(CSI "<67;10;5M")}},
+    {"m-sgr-ctrl-press", "mfp", {P(CSI "<16;10;5M")}},
+    {"m-two-buttons", "mfp", {P(CSI "<0;10;5M" CSI "<2;10;5M" CSI "<2;10;5m" CSI "<0;10;5m")}},
+    {"m-x10-press", "mfp", {P(CSI "M +&")}},
+    {"m-urxvt-press", "mfp", {P(CSI "32;10;5M")}},
+    {"m-batch4", "mfp", {P(CSI "<35;1;1M" CSI "<35;2;1M" CSI "<35;3;1M" CSI "<35;4;1M")}},
+    {"m-batch4-parts", "mfp", {P(CSI "<35;5;1M"), P(CSI "<35;6;1M"), P(CSI "<35;7;1M"), P(CSI "<35;8;1M")}},
+    {"m-click-gap100", "mfp", {P(CSI "<0;20;5M" CSI "<0;20;5m"), PD(CSI "<0;20;5M" CSI "<0;20;5m", 100)}},
+    {"m-click-gap700", "mfp", {P(CSI "<0;30;5M" CSI "<0;30;5m"), PD(CSI "<0;30;5M" CSI "<0;30;5m", 700)}},
+    {"m-focus-in", "mfp", {P(CSI "I")}},
+    {"m-focus-out", "mfp", {P(CSI "O")}},
+    {"m-paste", "mfp", {P(CSI "200~hello" CSI "201~")}},
+    {"m-paste-esc", "mfp", {P(CSI "200~a\x1b" "b" CSI "201~")}},
+    {"m-after", "mfp", {P("z")}},
     /* cancellation: CancelSynchronousIo on the pending read between plain keys */
     {"c-a", "cancelseq", {P("a")}},
     {"cancel", "cancelseq", {{NULL, 0, 0}}},
@@ -302,9 +340,121 @@ static int nparts_of(const item_t *it)
     return n;
 }
 
+/* The ring index after any reads already recorded (for instance replies to the child's own
+ * requests), so that they are not taken as the first item's. */
+static LONG64 settle_cursor(arm_t *a, LONG64 from)
+{
+    LONG64 idx, last = 0;
+    while ((idx = ring_wait(&a->rh, "rd ", last ? last + 1 : from, 300)) != 0)
+        last = idx;
+    return last ? last + 1 : from;
+}
+
 static void feed_item(feed_t *f, int g, const item_t *it)
 {
     feed(f, g, it->name, it->p, nparts_of(it), 1500, 250);
+}
+
+/* Parser state: each sequence whole, split at its significant points (50 ms between the parts),
+ * split with 600 ms between the parts at its first and last point, and twice in one write. */
+typedef struct {
+    const char *name, *b;
+    int n;
+} seq_t;
+#define SEQ(nm, str) {nm, str, (int)sizeof(str) - 1}
+
+static const seq_t split_seqs[] = {
+    SEQ("up", CSI "A"),
+    SEQ("ss3-up", "\x1bOA"),
+    SEQ("alt-x", "\x1bx"),
+    SEQ("f5", CSI "15~"),
+    SEQ("sgr", CSI "<0;10;5M"),
+    SEQ("w32-a", CSI "65;30;97;1;0;1_" CSI "65;30;97;0;0;1_"),
+    SEQ("utf8-4", "\xf0\x9f\x98\x80"),
+    SEQ("paste", CSI "200~hi" CSI "201~"),
+};
+
+static void feed_split(feed_t *f, int *g)
+{
+    static unsigned char twice[128];
+    char name[64];
+    size_t si;
+
+    for (si = 0; si < sizeof split_seqs / sizeof split_seqs[0]; si++) {
+        const seq_t *q = &split_seqs[si];
+        int pts[16], np = 0, i, j;
+        part_t parts[2];
+
+        parts[0].b = q->b;
+        parts[0].n = q->n;
+        parts[0].delay_ms = 0;
+        snprintf(name, sizeof name, "%s/whole", q->name);
+        feed(f, ++*g, name, parts, 1, 1500, 250);
+        if (q->n <= 7) {
+            for (i = 1; i < q->n; i++)
+                pts[np++] = i;
+        } else {
+            int cand[] = {1, 2, 3, q->n / 2, q->n - 2, q->n - 1};
+            for (i = 0; i < 6; i++) {
+                for (j = 0; j < np && pts[j] != cand[i]; j++)
+                    ;
+                if (j == np)
+                    pts[np++] = cand[i];
+            }
+        }
+        for (i = 0; i < np; i++) {
+            int delays[2] = {50, 600}, d;
+            for (d = 0; d < 2; d++) {
+                if (d == 1 && i != 0 && i != np - 1)
+                    continue;
+                parts[0].b = q->b;
+                parts[0].n = pts[i];
+                parts[0].delay_ms = 0;
+                parts[1].b = q->b + pts[i];
+                parts[1].n = q->n - pts[i];
+                parts[1].delay_ms = delays[d];
+                snprintf(name, sizeof name, "%s/%d@%d", q->name, pts[i], delays[d]);
+                feed(f, ++*g, name, parts, 2, 1500, 250);
+            }
+        }
+        memcpy(twice, q->b, (size_t)q->n);
+        memcpy(twice + q->n, q->b, (size_t)q->n);
+        parts[0].b = (const char *)twice;
+        parts[0].n = 2 * q->n;
+        parts[0].delay_ms = 0;
+        snprintf(name, sizeof name, "%s/x2", q->name);
+        feed(f, ++*g, name, parts, 1, 1500, 250);
+    }
+}
+
+/* Read boundaries: one write in which a sequence straddles byte 4,095, 4,096 or 4,097 (filler x
+ * before it). */
+static void feed_bound(feed_t *f, int *g)
+{
+    static const int bounds[3] = {4095, 4096, 4097};
+    static const int which[4] = {0, 4, 5, 6}; /* up, sgr, w32-a, utf8-4 */
+    static char buf[4200];
+    char name[64];
+    int bi, wi, ki;
+
+    for (bi = 0; bi < 3; bi++)
+        for (wi = 0; wi < 4; wi++) {
+            const seq_t *q = &split_seqs[which[wi]];
+            int ks[3] = {1, q->n / 2, q->n - 1};
+            for (ki = 0; ki < 3; ki++) {
+                part_t p;
+                int k = ks[ki], fill = bounds[bi] - k;
+                if (ki > 0 && ks[ki] == ks[ki - 1])
+                    continue;
+                memset(buf, 'x', (size_t)fill);
+                memcpy(buf + fill, q->b, (size_t)q->n);
+                p.b = buf;
+                p.n = fill + q->n;
+                p.delay_ms = 0;
+                snprintf(name, sizeof name, "b%d/%s/%d", bounds[bi], q->name, k);
+                feed(f, ++*g, name, &p, 1, 1500, 250);
+            }
+        }
 }
 
 /* A large item: a 64 KiB bracketed paste or a 1 MiB burst of printable bytes. */
@@ -335,7 +485,7 @@ static void feed_big(feed_t *f, int g, const char *which)
 
 int probe_input(const char *arm)
 {
-    char api[8] = "", mode[12] = "", regime[8] = "", group[48] = "", args[200];
+    char api[8] = "", mode[12] = "", regime[8] = "", group[48] = "", args[400], extra[300];
     const char *apin;
     arm_t a;
     sess_opts o;
@@ -350,8 +500,33 @@ int probe_input(const char *arm)
     }
     apin = strcmp(api, "rf") == 0 ? "readfile" : strcmp(api, "rc") == 0 ? "readconsole" : "readinput";
     big = strncmp(group, "big-", 4) == 0;
-    snprintf(args, sizeof args, "read api=%s mode=%s regime=%s%s", apin, mode, regime,
-             !big ? "" : strcmp(api, "ri") == 0 ? " cap=512 detail=300 quiet=64" : " cap=4096 detail=300 quiet=64");
+    extra[0] = 0;
+    if (strncmp(group, "conv-", 5) == 0) {
+        int cp = 0, ocp = 0, cap = 0;
+        if (sscanf(group, "conv-cp%d-ocp%d-cap%d", &cp, &ocp, &cap) != 3) {
+            ocp = 0;
+            if (sscanf(group, "conv-cp%d-cap%d", &cp, &cap) != 2) {
+                rec_begin("unsupported");
+                rec_str("why", "bad arm");
+                rec_end();
+                return ST_UNSUPPORTED;
+            }
+        }
+        if (ocp)
+            snprintf(extra, sizeof extra, " cp=%d ocp=%d cap=%d", cp, ocp, cap);
+        else
+            snprintf(extra, sizeof extra, " cp=%d cap=%d", cp, cap);
+    } else if (strcmp(group, "mfpreq") == 0) {
+        /* ESC[?1000h ESC[?1003h ESC[?1006h ESC[?1004h ESC[?2004h */
+        snprintf(extra, sizeof extra, " vtout=1 qhex=1b5b3f3130303068" "1b5b3f3130303368" "1b5b3f3130303668"
+                                      "1b5b3f3130303468" "1b5b3f3230303468");
+    } else if (strcmp(group, "bound") == 0) {
+        snprintf(extra, sizeof extra, " cap=8192 tail=1");
+    } else if (big) {
+        snprintf(extra, sizeof extra, "%s", strcmp(api, "ri") == 0 ? " cap=512 detail=300 quiet=64"
+                                                                   : " cap=4096 detail=300 quiet=64");
+    }
+    snprintf(args, sizeof args, "read api=%s mode=%s regime=%s%s", apin, mode, regime, extra);
     sess_default_opts(&o);
     if (!arm_start(&a, &o, args, 1, FALSE)) {
         arm_finish(&a);
@@ -385,9 +560,27 @@ int probe_input(const char *arm)
         }
         feed_item(&f, ++g, it);
         feed_item(&f, ++g, find_item(strcmp(mode, "cooked") == 0 ? "follow-cr" : "follow", "follow"));
+    } else if (strncmp(group, "split", 5) == 0) {
+        if (strcmp(group, "split-primed") == 0)
+            feed_item(&f, ++g, find_item("w32-a", "diag"));
+        feed_split(&f, &g);
+    } else if (strcmp(group, "bound") == 0) {
+        feed_bound(&f, &g);
     } else {
+        const char *items_group = strncmp(group, "conv-", 5) == 0 ? (strcmp(mode, "cooked") == 0 ? "convl" : "conv")
+                                  : strcmp(group, "mfpreq") == 0  ? "mfp"
+                                                                  : group;
+        if (strcmp(group, "mfpreq") == 0) { /* the child's mode requests first */
+            SetEvent(a.ev.snapshot);
+            rec_begin("mode-request");
+            rec_bool("done", ring_wait(&a.rh, "cursor after", 1, 3000) != 0);
+            rec_int("t", ticks());
+            rec_end();
+            Sleep(300);
+            f.cursor = settle_cursor(&a, f.cursor);
+        }
         for (i = 0; i < NITEMS; i++)
-            if (strcmp(items[i].group, group) == 0)
+            if (strcmp(items[i].group, items_group) == 0)
                 feed_item(&f, ++g, &items[i]);
     }
     Sleep(300); /* late reads */
