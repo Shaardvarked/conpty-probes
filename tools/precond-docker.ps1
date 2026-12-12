@@ -21,10 +21,24 @@ function Free-GB { [ordered]@{ C = [math]::Round((Get-PSDrive C).Free / 1GB, 1);
 $r.free_gb_before = Free-GB
 $docker = Get-Command docker -ErrorAction SilentlyContinue
 $r.docker_on_path = [bool]$docker
+function Get-Info { docker info --format "{{json .}}" 2>$null | ConvertFrom-Json -ErrorAction SilentlyContinue }
 if ($docker) {
-    $info = docker info --format "{{json .}}" 2>$null | ConvertFrom-Json -ErrorAction SilentlyContinue
-    $r.daemon_running = [bool]$info
-    if ($info) {
+    # docker info prints an object even when it cannot reach the daemon; only a server version
+    # shows a daemon answered. If none did, try starting the service once and record that.
+    $info = Get-Info
+    $r.daemon_running = [bool]($info -and $info.ServerVersion)
+    $svc = Get-Service docker -ErrorAction SilentlyContinue
+    $r.service_present = [bool]$svc
+    $r.service_status_before = if ($svc) { "$($svc.Status)" } else { $null }
+    $r.service_start_type = if ($svc) { "$($svc.StartType)" } else { $null }
+    if (-not $r.daemon_running -and $svc) {
+        $t = Measure-Command { Start-Service docker -ErrorAction SilentlyContinue }
+        $r.service_start_s = [math]::Round($t.TotalSeconds, 1)
+        $r.service_status_after = "$((Get-Service docker).Status)"
+        $info = Get-Info
+        $r.daemon_running_after_start = [bool]($info -and $info.ServerVersion)
+    }
+    if ($info -and $info.ServerVersion) {
         $r.server_version = $info.ServerVersion
         $r.os_type = $info.OSType
         $r.isolation = $info.Isolation

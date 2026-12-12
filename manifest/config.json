@@ -94,7 +94,7 @@
         "-"
       ],
       "repeats": 1,
-      "est_s": 6,
+      "est_s": 1,
       "claim": "inventory",
       "about": "Preconditions for later probes: administrator rights, job membership, and whether a separate process can attach to a pseudoconsole child's console."
     },
@@ -120,7 +120,7 @@
       ],
       "repeats": 3,
       "repeats_mixed2": 1,
-      "est_s": 3,
+      "est_s": 6,
       "claim": "behaviour",
       "about": "When the output pipe reaches end of file after a short-lived child exits, with and without ReleasePseudoConsole; child exit, host exit and EOF waited for separately before Close."
     },
@@ -214,7 +214,7 @@
         "nullstd-inherit"
       ],
       "repeats": 1,
-      "est_s": 4,
+      "est_s": 1,
       "claim": "behaviour",
       "about": "Where a child's standard output and error land when the host's own are a file: the 2x2 of STARTF_USESTDHANDLES with NULL handles and handle inheritance."
     },
