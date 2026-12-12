@@ -21,6 +21,13 @@
  *   race            the child created on one thread while another calls Release at the same moment.
  *   handler[-rel]   the child's close handler writes a marker; Close with the reader running; handler
  *                   entry, the write and its result (child records) and the marker's arrival (output).
+ *   lock, lockctl   follow-up: the child floods and a second child thread calls GetConsoleMode,
+ *                   GetConsoleScreenBufferInfo and GetNumberOfConsoleInputEvents every 100 ms; the
+ *                   host parks its reader for 3 s (lock) or keeps reading (lockctl), then reads again.
+ *   relbefore       follow-up: ReleasePseudoConsole before the child is created; relready: after it
+ *                   is ready. Both with an idle child; then Close.
+ *   inflow-N        follow-up: the child never reads; 20 s of input (at most 64 MiB), N s idle, Close;
+ *                   the host's commit and working set sampled each second (inblock samples too).
  * For every Close: its start and return (or the limit), the child's exit and the host's exit. */
 #include "common.h"
 #include "../common/wake.h"
@@ -39,6 +46,61 @@ static int unsupported(const char *why)
     rec_end();
     return ST_UNSUPPORTED;
 }
+
+/* The host's memory (commit and working set), sampled from the main thread. */
+typedef struct {
+    HANDLE h;
+    LONG64 t0, next;
+} memwatch;
+
+typedef struct {
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+        QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+} pmc_t;
+typedef BOOL(WINAPI *pmi_fn)(HANDLE, pmc_t *, DWORD);
+
+static void mem_open(memwatch *m, arm_t *a)
+{
+    memset(m, 0, sizeof *m);
+    m->h = a->s.host.pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, a->s.host.pid)
+                         : NULL;
+    m->t0 = m->next = ticks();
+}
+
+static void mem_sample(memwatch *m, const char *phase, LONG64 written, int force)
+{
+    static pmi_fn pmi;
+    pmc_t c;
+    if (!m->h || (!force && ticks() < m->next))
+        return;
+    m->next = ticks() + g_qpf.QuadPart;
+    if (!pmi)
+        pmi = (pmi_fn)(void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+    memset(&c, 0, sizeof c);
+    c.cb = sizeof c;
+    rec_begin("mem");
+    rec_str("phase", phase);
+    rec_int("t", ticks());
+    rec_int("written", written);
+    if (pmi && pmi(m->h, &c, sizeof c)) {
+        rec_int("commit", (long long)c.PagefileUsage);
+        rec_int("peak_commit", (long long)c.PeakPagefileUsage);
+        rec_int("working_set", (long long)c.WorkingSetSize);
+    } else {
+        rec_int("err", GetLastError());
+    }
+    rec_end();
+}
+
+static void mem_close(memwatch *m)
+{
+    if (m->h)
+        CloseHandle(m->h);
+    m->h = NULL;
+}
+
+static memwatch *g_mem; /* inblock: sampled while the writer runs */
 
 static DWORD WINAPI inwriter_main(LPVOID p)
 {
@@ -77,6 +139,8 @@ static int inwriter_block(inwriter_t *w, HANDLE in_w, HANDLE *thread)
         return 0;
     for (;;) {
         Sleep(50);
+        if (g_mem)
+            mem_sample(g_mem, "writing", w->written, 0);
         if (w->done)
             return 0;
         if (ticks() - w->t_last > g_qpf.QuadPart)
@@ -196,7 +260,7 @@ static void do_release(arm_t *a, int rel)
     rec_end();
 }
 
-static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int rel)
+static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int rel, const char *extra)
 {
     char name[160], args[260];
     WCHAR wn[160];
@@ -208,7 +272,7 @@ static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int
     if (!*ctl)
         return 0;
     InterlockedExchange(&(*ctl)->magic, FLOOD_MAGIC);
-    snprintf(args, sizeof args, "flood wake=%s", name);
+    snprintf(args, sizeof args, "flood wake=%s%s", name, extra ? extra : "");
     if (!arm_start(a, o, args, 1, FALSE))
         return 0;
     do_release(a, rel);
@@ -260,7 +324,7 @@ int probe_shutdown(const char *arm)
         HANDLE iwt = NULL;
         int parked = 0, out = 0, blocked = 0;
 
-        if (!start_flood(&a, &o, &ctl, &map, rel)) {
+        if (!start_flood(&a, &o, &ctl, &map, rel, NULL)) {
             ret = ST_SETUP_FAILED;
             goto done;
         }
@@ -317,7 +381,15 @@ int probe_shutdown(const char *arm)
             ret = ST_SETUP_FAILED;
             goto done;
         }
-        blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+        {
+            memwatch mw;
+            mem_open(&mw, &a);
+            g_mem = &mw;
+            blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+            g_mem = NULL;
+            mem_sample(&mw, "stopped", iw.written, 1);
+            mem_close(&mw);
+        }
         rec_inwriter("blocked", &iw, blocked);
         if (blocked) {
             BOOL c = CancelSynchronousIo(iwt);
@@ -335,6 +407,109 @@ int probe_shutdown(const char *arm)
             WaitForSingleObject(iwt, 3000);
             CloseHandle(iwt);
         }
+    } else if (strcmp(kind, "lock") == 0 || strcmp(kind, "lockctl") == 0) {
+        /* Follow-up: while the output pipe is full, do the child's console calls return? lockctl keeps
+         * the reader running (the control). The child's second thread records each call (pq). */
+        int control = strcmp(kind, "lockctl") == 0;
+        if (!start_flood(&a, &o, &ctl, &map, 0, " probe=1")) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(300);
+        rec_flood("flooding", ctl);
+        if (!control) {
+            int parked = sess_pause_reader(&a.s, 2000), out = parked && outstanding(ctl);
+            rec_begin("block");
+            rec_bool("parked", parked);
+            rec_bool("outstanding", out);
+            rec_int("backlog", sess_backlog(&a.s));
+            rec_int("t", ticks());
+            rec_end();
+        }
+        rec_begin("lock-phase");
+        rec_str("what", "observe");
+        rec_int("t", ticks());
+        rec_end();
+        Sleep(3000);
+        rec_flood("observed", ctl);
+        rec_begin("lock-phase");
+        rec_str("what", "resume");
+        rec_int("t", ticks());
+        rec_end();
+        if (!control)
+            sess_resume_reader(&a.s);
+        Sleep(1500);
+        rec_flood("after-resume", ctl);
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "relbefore") == 0 || strcmp(kind, "relready") == 0) {
+        /* Follow-up to race: Release before the child exists (relbefore), or after it is ready
+         * (relready); an idle child that records every control event; then Close. */
+        int before = strcmp(kind, "relbefore") == 0, ready;
+        if (!g_api.release)
+            return unsupported("no ReleasePseudoConsole");
+        if (!arm_start(&a, &o, before ? NULL : "idle hold=600000", 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        if (before) {
+            do_release(&a, 1);
+            Sleep(300);
+            rec_procs(&a, "after-release");
+            sess_spawn(&a.s, "idle hold=600000", &a.rh, a.ev.base, 1, FALSE);
+        }
+        ready = arm_wait_ready(&a, 5000) != 0;
+        if (!before)
+            do_release(&a, 1);
+        rec_begin("relorder");
+        rec_bool("release_first", before);
+        rec_bool("spawn_ok", a.s.spawned);
+        rec_bool("child_ready", ready);
+        rec_int("t", ticks());
+        rec_end();
+        Sleep(300);
+        rec_procs(&a, "before-close");
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "inflow") == 0) {
+        /* Follow-up to inblock: the child never reads; the host writes input for 20 s (or 64 MiB),
+         * stops, idles N s (inflow-N), then Close; the host's memory sampled each second. */
+        int idle_s = atoi(rel_s);
+        inwriter_t iw;
+        HANDLE iwt;
+        memwatch mw;
+        LONG64 end;
+
+        if (!arm_start(&a, &o, "idle hold=600000", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        mem_open(&mw, &a);
+        mem_sample(&mw, "before", 0, 1);
+        memset(&iw, 0, sizeof iw);
+        iw.h = a.s.in_w;
+        iw.limit = 64LL << 20;
+        iw.t_last = ticks();
+        iwt = CreateThread(NULL, 0, inwriter_main, &iw, 0, NULL);
+        end = ticks() + 20 * g_qpf.QuadPart;
+        while (iwt && !iw.done && ticks() < end) {
+            Sleep(50);
+            mem_sample(&mw, "writing", iw.written, 0);
+        }
+        InterlockedExchange64(&iw.limit, iw.written);
+        if (iwt) {
+            WaitForSingleObject(iwt, 5000);
+            CloseHandle(iwt);
+        }
+        rec_inwriter("stopped", &iw, 0);
+        end = ticks() + (LONG64)idle_s * g_qpf.QuadPart;
+        mem_sample(&mw, "idle", iw.written, 1);
+        while (ticks() < end) {
+            Sleep(50);
+            mem_sample(&mw, "idle", iw.written, 0);
+        }
+        mem_sample(&mw, "before-close", iw.written, 1);
+        close_and_rescue(&a, 10000, NULL, NULL);
+        mem_sample(&mw, "after-close", iw.written, 1);
+        mem_close(&mw);
     } else if (strcmp(kind, "noclient") == 0) {
         if (!arm_start(&a, &o, NULL, 1, FALSE)) {
             ret = ST_SETUP_FAILED;

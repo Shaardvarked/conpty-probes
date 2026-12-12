@@ -15,6 +15,9 @@
  *                    answered, then 3 s later a CPR ESC[3;4R or a Shift+F3 ESC[1;2R typed); and
  *                    two-outstanding, two-successive (two CPRs from the child, back to back or the
  *                    second after the first's reply, answered 5;7 then 7;7).
+ *   sh-HOW           follow-up: CPR never answered with the cursor inherited, Close after 3 s, then
+ *                    answer (a late CPR written to the input pipe), kill (the child terminated) or wait;
+ *                    whether and when the host exits.
  * Outcomes (local, forwarded, transformed, doubled, intercepted, absent) are derived in analysis. */
 #include "common.h"
 
@@ -229,6 +232,55 @@ static int arm_s(const char *arm)
     return arm_finish(&a);
 }
 
+/* Follow-up: the start-up CPR never answered with the cursor inherited (the inbox host then waits for
+ * it); Close after 3 s; then HOW: answer (ESC[1;1R written to the input pipe), kill (the child
+ * terminated) or wait (nothing); the host's exit watched for 10 s (60 s for wait). */
+static int arm_sh(const char *how)
+{
+    arm_t a;
+    sess_opts o;
+    int ready, st;
+    LONG64 t_act;
+    DWORD code = 0, wr = 0;
+    BOOL wok = FALSE;
+
+    if (strcmp(how, "answer") != 0 && strcmp(how, "kill") != 0 && strcmp(how, "wait") != 0)
+        return unsupported("bad arm");
+    sess_default_opts(&o);
+    if (!start_policy(&o.start, "ans", "silent"))
+        return unsupported("bad arm");
+    o.flags = 1; /* PSEUDOCONSOLE_INHERIT_CURSOR */
+    if (!arm_start(&a, &o, "read api=readfile mode=vt regime=pend vtout=1", 1, FALSE)) {
+        arm_finish(&a);
+        return ST_SETUP_FAILED;
+    }
+    ready = arm_wait_ready(&a, 3000) != 0;
+    rec_begin("hold-arm");
+    rec_str("how", how);
+    rec_bool("child_ready", ready);
+    rec_int("t", ticks());
+    rec_end();
+    sess_close(&a.s, 5000);
+    arm_wait3(&a, a.s.t_close_start, 2000, 0, "after-close");
+    t_act = ticks();
+    if (strcmp(how, "answer") == 0)
+        wok = WriteFile(a.s.in_w, "\x1b[1;1R", 6, &wr, NULL);
+    else if (strcmp(how, "kill") == 0 && a.s.spawned)
+        wok = TerminateProcess(a.s.pi.hProcess, 99);
+    st = proc_state(&a.s.host, strcmp(how, "wait") == 0 ? 60000 : 10000, &code);
+    rec_begin("hold-end");
+    rec_str("how", how);
+    rec_int("t_action", t_act);
+    rec_bool("action_ok", wok);
+    rec_int("t", ticks());
+    rec_str("host_after", ps_name(st));
+    if (st == PS_EXITED)
+        rec_hex("host_exit_code", code);
+    rec_proc("child", &a.s.child, 0);
+    rec_end();
+    return arm_finish(&a);
+}
+
 static int arm_st(const char *c)
 {
     int resize = strncmp(c, "resize-", 7) == 0, two = strncmp(c, "two-", 4) == 0, nreads = 0;
@@ -307,5 +359,7 @@ int probe_query(const char *arm)
         return arm_s(arm);
     if (strncmp(arm, "st-", 3) == 0)
         return arm_st(arm + 3);
+    if (strncmp(arm, "sh-", 3) == 0)
+        return arm_sh(arm + 3);
     return unsupported("bad arm");
 }

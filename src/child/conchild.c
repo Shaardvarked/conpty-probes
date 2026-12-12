@@ -1087,6 +1087,31 @@ static int mode_wake(void)
  * never reading input. Each write is published in the shared flood_ctl (src/common/wake.h)
  * before and after it; ring records only for the first four writes, every 1024th and failures.
  * After 50 failed writes in a row it records flood-stop and waits. */
+/* flood probe=1: a second thread calls console functions every 100 ms and records each call's entry
+ * and return ("pq"), so a call that does not return while the output is blocked shows as an entry
+ * with no return. */
+static DWORD WINAPI console_probe_thread(LPVOID unused)
+{
+    static const char *names[3] = {"GetConsoleMode", "GetConsoleScreenBufferInfo", "GetNumberOfConsoleInputEvents"};
+    int k;
+    (void)unused;
+    for (k = 1;; k++) {
+        int which = (k - 1) % 3;
+        DWORD m = 0;
+        CONSOLE_SCREEN_BUFFER_INFO bi;
+        BOOL ok;
+        emit(4, "pq k=%d api=%s enter", k, names[which]);
+        if (which == 0)
+            ok = GetConsoleMode(con_in, &m);
+        else if (which == 1)
+            ok = GetConsoleScreenBufferInfo(con_out, &bi);
+        else
+            ok = GetNumberOfConsoleInputEvents(con_in, &m);
+        emit(4, "pq k=%d api=%s ret ok=%d err=%lu", k, names[which], ok, (unsigned long)(ok ? 0 : GetLastError()));
+        Sleep(100);
+    }
+}
+
 static int mode_flood(void)
 {
     WCHAR wname[200];
@@ -1112,6 +1137,8 @@ static int mode_flood(void)
         buf[i + 1 < chunk ? i + 1 : i] = '\n';
     }
     SetConsoleCtrlHandler(on_ctrl, TRUE);
+    if (strcmp(arg("probe", "0"), "1") == 0)
+        CloseHandle(CreateThread(NULL, 0, console_probe_thread, NULL, 0, NULL));
     emit(1, "READY flood chunk=%lu", (unsigned long)chunk);
     for (k = 1;; k++) {
         LARGE_INTEGER t0, t1;

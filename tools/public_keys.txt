@@ -2,6 +2,7 @@
 # listed here, or publication drops it and the test in tests/test_publish.py fails. Add a key
 # only after deciding which class it belongs to in publish.py (token, path, text or plain).
 acked
+action_ok
 actions_total
 api
 api_loaded
@@ -18,7 +19,9 @@ build
 bytes_b64
 bytes_disp
 bytes_len
+cancel_completed
 cancel_err
+cancel_issued
 cancel_ok
 cancelled
 case
@@ -46,6 +49,7 @@ close_was_blocked
 closed
 col_answered
 cols
+commit
 conhost_sha256
 conhost_version
 cpr
@@ -117,6 +121,7 @@ has_reparent
 held
 hist_log2_us
 holes
+host_after
 host_exit_code
 host_exit_observable
 host_exit_seen
@@ -129,6 +134,7 @@ host_pid
 host_state
 host_state_2s_after_close
 host_t
+how
 hr
 hresult
 hwnd
@@ -165,6 +171,8 @@ kernelbase_ReparentPseudoConsole
 kernelbase_ResizePseudoConsole
 kernelbase_ShowHidePseudoConsole
 kernelbase_version
+key_after_cancel
+key_within_2s_more
 kind
 label
 last_err
@@ -195,6 +203,7 @@ model_valid
 n
 name
 native_arch
+next_key
 not_armed
 note
 nth
@@ -212,6 +221,7 @@ original_lost
 out_buffer
 out_bytes
 outcome
+output_after
 output_len
 outstanding
 overflow
@@ -227,6 +237,7 @@ parked
 parts
 pass
 payload
+peak_commit
 phase
 pid
 pipe_flags
@@ -252,6 +263,7 @@ rel
 release
 release_first
 release_hr
+released
 reopenable_after_teardown
 reply_b64
 reply_disp
@@ -298,7 +310,9 @@ supported
 t
 t0
 t1
+t_action
 t_begun
+t_cancel
 t_done
 t_end
 t_open
@@ -327,6 +341,7 @@ watchdog_fired
 watchdog_s
 what
 why
+working_set
 writer_abandoned
 writer_cancelled
 writer_returned

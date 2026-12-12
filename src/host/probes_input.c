@@ -5,7 +5,8 @@
  *   API     rf (ReadFile) | rc (ReadConsoleW) | ri (ReadConsoleInputW)
  *   MODE    raw | vt | proc | cooked (rf, rc); rec | recmw | recvt (ri)
  *   REGIME  pend (the read is entered before the write) | queue (written before the read)
- *   GROUP   diag | lines | cat | cancelseq | m-NAME (one mechanism item, then a follow-up item) |
+ *   GROUP   diag | lines | cat | cancelseq | cancelhang (four cancellations, a line end 8 s later,
+ *           then lines) | m-NAME (one mechanism item, then a follow-up item) |
  *           big-paste64k | big-burst1m | split | split-primed (after one win32-input-mode key) |
  *           bound (a sequence across byte 4,095, 4,096 or 4,097 of one write) |
  *           conv-cpN[-ocpN]-capN (input and output code page, read capacity) |
@@ -116,6 +117,15 @@ static const item_t items[] = {
     {"c-f", "cancelseq", {P("f")}},
     {"c-g", "cancelseq", {P("g")}},
     {"follow-cr", "follow", {P("x\r")}},
+    /* follow-up: four cancellations in a row, then a line end 8 s later, then two more lines */
+    {"h-a", "cancelhang", {P("a")}},
+    {"cancel", "cancelhang", {{NULL, 0, 0}}},
+    {"cancel", "cancelhang", {{NULL, 0, 0}}},
+    {"cancel", "cancelhang", {{NULL, 0, 0}}},
+    {"cancel", "cancelhang", {{NULL, 0, 0}}},
+    {"h-cr-late", "cancelhang", {PD("\r", 8000)}},
+    {"h-b", "cancelhang", {P("b\r")}},
+    {"h-c", "cancelhang", {P("c\r")}},
     /* the catalogue */
     {"ascii", "cat", {P(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")}},
     {"utf8-2s", "cat", {P("\xce\xb1\xce\xb2")}},

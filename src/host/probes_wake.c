@@ -18,10 +18,14 @@
 #include "common.h"
 #include "../common/wake.h"
 
-enum { RG_QUEUE, RG_ENTRY, RG_OFFSET, RG_SETTLED, RG_CPR };
-enum { O_OK, O_DELAYED, O_RESCUED_BOTH, O_RESCUED_ORIG, O_ORIG_LOST, O_UNRESOLVED, O_NOT_ARMED, O_N };
+enum { RG_QUEUE, RG_ENTRY, RG_OFFSET, RG_SETTLED, RG_CPR, RG_ENTRYX };
+enum { O_OK, O_DELAYED, O_RESCUED_BOTH, O_RESCUED_ORIG, O_ORIG_LOST, O_UNRESOLVED, O_NOT_ARMED, O_RELEASED, O_N };
 static const char *onames[O_N] = {"ok", "delayed", "rescued_both", "rescued_original", "original_lost", "unresolved",
-                                  "not_armed"};
+                                  "not_armed", "released"};
+/* entryx: what each stall is given (assign): 0 the 5 s wait, 1 a resize to 81x25 (back to 80x25 after),
+ * 2 ESC[I (focus in), 3 ESC[0n (a status report), 4 the rescue byte Z at once. 1 to 3 are each given
+ * 2 s; "released" means the original byte arrived then, without Z; otherwise Z follows as usual. */
+#define N_ALT 5
 
 #define D_MS 100
 #define EXT_MS 5000
@@ -169,6 +173,12 @@ static int write_byte(wk_t *w, unsigned char b)
     return WriteFile(w->a->s.in_w, &b, 1, &n, NULL) && n == 1;
 }
 
+static int write_bytes(wk_t *w, const char *b, DWORD len)
+{
+    DWORD n = 0;
+    return WriteFile(w->a->s.in_w, b, len, &n, NULL) && n == len;
+}
+
 static void rec_trial(int t, unsigned char c, int outcome, int assign, LONG64 tw0, LONG64 tw1, long long delta_us,
                       const trial_t *tr)
 {
@@ -230,7 +240,7 @@ int probe_wake(const char *arm)
     char api[4] = "", regime[12] = "", args[300], name[160];
     int chunk = 0, trials = 5000, t, counts[O_N] = {0}, foreign = 0, nlat = 0, retired = 0, nrec = 0, i;
     static const char *apin[] = {"readfile", "readconsole", "readinput"};
-    static const char *rgn[] = {"queue", "entry", "offset", "settled", "cpr"};
+    static const char *rgn[] = {"queue", "entry", "offset", "settled", "cpr", "entryx"};
     arm_t a;
     sess_opts o;
     wk_t w;
@@ -249,9 +259,9 @@ int probe_wake(const char *arm)
     }
     memset(&w, 0, sizeof w);
     w.api = strcmp(api, "rc") == 0 ? 1 : strcmp(api, "ri") == 0 ? 2 : 0;
-    for (w.regime = 0; w.regime < 5 && strcmp(rgn[w.regime], regime) != 0; w.regime++)
+    for (w.regime = 0; w.regime < 6 && strcmp(rgn[w.regime], regime) != 0; w.regime++)
         ;
-    if (w.regime == 5 || trials <= 0) {
+    if (w.regime == 6 || trials <= 0) {
         rec_begin("unsupported");
         rec_str("why", "bad arm");
         rec_end();
@@ -332,8 +342,23 @@ int probe_wake(const char *arm)
             SetEvent(a.ev.go);
         done = await(&w, &tr, c, tw1 + (LONG64)D_MS * g_qpf.QuadPart / 1000, 0);
         if (!done) {
-            assign = (int)(rng_next(&w.rng) & 1);
-            if (assign == 0 && await(&w, &tr, c, tw1 + (LONG64)(D_MS + EXT_MS) * g_qpf.QuadPart / 1000, 0)) {
+            int alt_done = 0;
+            assign = w.regime == RG_ENTRYX ? (int)(rng_next(&w.rng) % N_ALT) : (int)(rng_next(&w.rng) & 1);
+            if (w.regime == RG_ENTRYX && assign >= 1 && assign <= 3) {
+                LONG64 r0, r1;
+                if (assign == 1)
+                    sess_resize(&a.s, 81, 25, &r0, &r1);
+                else if (assign == 2)
+                    write_bytes(&w, "\x1b[I", 3);
+                else
+                    write_bytes(&w, "\x1b[0n", 4);
+                alt_done = await(&w, &tr, c, ticks() + 2 * g_qpf.QuadPart, 0);
+                if (assign == 1)
+                    sess_resize(&a.s, 80, 25, &r0, &r1);
+            }
+            if (alt_done) {
+                outcome = O_RELEASED;
+            } else if (assign == 0 && await(&w, &tr, c, tw1 + (LONG64)(D_MS + EXT_MS) * g_qpf.QuadPart / 1000, 0)) {
                 outcome = O_DELAYED;
             } else {
                 write_byte(&w, 'Z');

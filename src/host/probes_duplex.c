@@ -364,6 +364,40 @@ int probe_duplex(const char *arm)
         }
         gate("concurrent", ok, detail);
         step = ok ? 2 : step;
+        if (!ok && pend && w == 1) {
+            /* Follow-up (not a gate): does the key arrive later, or once the pending read is cancelled,
+             * and does I/O work after that? */
+            int later = wait_rd(&rh, "62", 2000), after_cancel = 0, out = 0, key2 = 0;
+            LONG before = d.cancelled;
+            BOOL c = FALSE;
+            LONG64 t_cancel = 0;
+            if (!later) {
+                LONG64 end2;
+                t_cancel = ticks();
+                c = CancelIoEx(d.server, &d.ovr);
+                end2 = ticks() + 3 * g_qpf.QuadPart;
+                while (d.cancelled == before && ticks() < end2)
+                    Sleep(1);
+                after_cancel = wait_rd(&rh, "62", 3000);
+            }
+            EnterCriticalSection(&d.lock);
+            mark = d.len;
+            LeaveCriticalSection(&d.lock);
+            if (dx_write(&d, "c", 1, &err, &pend) == 1)
+                key2 = wait_rd(&rh, "63", 3000);
+            SetEvent(ev.snapshot);
+            out = wait_output(&d, "<<DX>>", mark, 3000);
+            rec_begin("duplex-followup");
+            rec_bool("key_within_2s_more", later);
+            rec_bool("cancel_issued", c);
+            rec_int("t_cancel", t_cancel);
+            rec_bool("cancel_completed", d.cancelled > before);
+            rec_bool("key_after_cancel", after_cancel);
+            rec_bool("next_key", key2);
+            rec_bool("output_after", out);
+            rec_int("t", ticks());
+            rec_end();
+        }
     }
     /* cancel the pending read */
     if (step == 2) {
