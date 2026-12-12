@@ -82,8 +82,17 @@ void rec_proc(const char *prefix, proc_t *p, DWORD timeout_ms)
     snprintf(k, sizeof k, "%s_t", prefix);
     rec_int(k, t);
     if (s == PS_EXITED) {
+        FILETIME created, exited, kernel, user, now;
         snprintf(k, sizeof k, "%s_exit_code", prefix);
         rec_hex(k, code);
+        /* when it exited, as microseconds before this record: places the exit on the tick timeline */
+        if (GetProcessTimes(p->h, &created, &exited, &kernel, &user)) {
+            ULONGLONG e = ((ULONGLONG)exited.dwHighDateTime << 32) | exited.dwLowDateTime, n;
+            GetSystemTimePreciseAsFileTime(&now);
+            n = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+            snprintf(k, sizeof k, "%s_exited_us_ago", prefix);
+            rec_int(k, n >= e ? (long long)((n - e) / 10) : -1);
+        }
     }
     if (s == PS_INACCESSIBLE) {
         snprintf(k, sizeof k, "%s_open_err", prefix);

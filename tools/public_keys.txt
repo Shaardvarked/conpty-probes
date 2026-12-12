@@ -15,6 +15,7 @@ child_exit_code
 child_exit_observable
 child_exit_seen
 child_exit_t
+child_exited_us_ago
 child_handle
 child_image
 child_open_err
@@ -81,6 +82,7 @@ host_exit_code
 host_exit_observable
 host_exit_seen
 host_exit_t
+host_exited_us_ago
 host_handle
 host_image
 host_open_err
@@ -143,6 +145,7 @@ output_len
 overflow
 overflow_bytes
 owner_exit_code
+owner_exited_us_ago
 owner_is_window
 owner_open_err
 owner_state

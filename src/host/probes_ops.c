@@ -64,8 +64,7 @@ int probe_render(const char *arm)
         sess_write(&a.s, "ZQ7", 3, "token", 1);
         rec_op("token", 1, S_OK, t, ticks(), "ZQ7 after the DA1 reply, same pipe");
     }
-    arm_wait3(&a, a.s.t_spawn, 15000, 0, "child-run");
-    Sleep(500);
+    arm_wait_child(&a, 15000, 500, "child-run");
     sess_close(&a.s, 10000);
     arm_wait3(&a, a.s.t_close_start, 5000, 0, "after-close");
     return arm_finish(&a);
@@ -438,7 +437,8 @@ int probe_pack(const char *arm)
     if (!g_api.from_dll || !g_api.pack)
         return unsupported("no ConptyPackPseudoConsole");
     sess_default_opts(&o);
-    if (!arm_start(&a, &o, "alive", 1, FALSE) || !arm_wait_ready(&a, 10000)) {
+    /* a watch child records the window-size events a resize through the packed handle causes */
+    if (!arm_start(&a, &o, "watch kind=events setup=lines", 1, FALSE) || !arm_wait_ready(&a, 10000)) {
         arm_finish(&a);
         return ST_SETUP_FAILED;
     }

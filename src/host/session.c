@@ -567,6 +567,11 @@ int sess_end(session *s)
 
     if (!s->lock_ok)
         return 1;
+    /* the child's state as teardown begins, before anything here changes it */
+    rec_begin("teardown");
+    rec_proc("child", &s->child, 0);
+    rec_proc("host", &s->host, 0);
+    rec_end();
     if (s->child.h && proc_state(&s->child, 0, &code) == PS_LIVE) {
         TerminateProcess(s->child.h, 99);
         WaitForSingleObject(s->child.h, 2000);

@@ -170,6 +170,7 @@ int ring_attach_writer(ring_host *rh, const char *name)
     WCHAR w[160];
 
     memset(rh, 0, sizeof *rh);
+    snprintf(rh->name, sizeof rh->name, "%s", name); /* children started from here are given this name */
     MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 160);
     rh->map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, w);
     if (!rh->map)

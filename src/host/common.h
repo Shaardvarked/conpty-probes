@@ -272,6 +272,9 @@ LONG64 arm_wait_ready(arm_t *a, DWORD timeout_ms);
 /* From t0, waits independently for child exit, host exit and output EOF, each up to deadline_ms
  * after t0 (polling every 1 ms when poll1ms), and records when each was observed. */
 void arm_wait3(arm_t *a, LONG64 t0, DWORD deadline_ms, int poll1ms, const char *label);
+/* Waits up to timeout_ms for the child to exit, then records child exit, host exit and EOF as seen
+ * within extra_ms more (for probes that only need the child's run, not the host's end). */
+void arm_wait_child(arm_t *a, DWORD timeout_ms, DWORD extra_ms, const char *label);
 /* Exports the session and the ring, tears everything down; returns ST_OK or ST_CLEANUP_FAILED. */
 int arm_finish(arm_t *a);
 void rec_op(const char *name, int available, HRESULT hr, LONG64 t0, LONG64 t1, const char *note);

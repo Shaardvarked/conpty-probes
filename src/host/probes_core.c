@@ -105,6 +105,16 @@ void arm_wait3(arm_t *a, LONG64 t0, DWORD deadline_ms, int poll1ms, const char *
     rec_end();
 }
 
+void arm_wait_child(arm_t *a, DWORD timeout_ms, DWORD extra_ms, const char *label)
+{
+    LONG64 elapsed;
+
+    if (a->s.child.h)
+        WaitForSingleObject(a->s.child.h, timeout_ms);
+    elapsed = (ticks() - a->s.t_spawn) * 1000 / g_qpf.QuadPart;
+    arm_wait3(a, a->s.t_spawn, (DWORD)(elapsed > 0 ? elapsed : 0) + extra_ms, 0, label);
+}
+
 int arm_finish(arm_t *a)
 {
     int clean = 1;
@@ -266,7 +276,7 @@ int probe_env(void)
     sess_default_opts(&o);
     if (!arm_start(&a, &o, "short", 1, FALSE))
         return setup_failed(&a);
-    arm_wait3(&a, a.s.t_spawn, 5000, 0, "after-spawn");
+    arm_wait_child(&a, 5000, 300, "after-spawn");
     rec_begin("host");
     rec_wstr("image_file", wcsrchr(a.s.host.image, L'\\') ? wcsrchr(a.s.host.image, L'\\') + 1 : a.s.host.image);
     {
@@ -596,7 +606,7 @@ int probe_asuser(const char *arm)
         CloseHandle(t);
         return setup_failed(&a);
     }
-    arm_wait3(&a, a.s.t_spawn, 5000, 0, "before-close");
+    arm_wait_child(&a, 5000, 300, "before-close");
     rec_begin("marker");
     rec_bool("seen_before_close", sess_output_has(&a.s, "SHORT-MARKER", NULL, NULL));
     rec_end();

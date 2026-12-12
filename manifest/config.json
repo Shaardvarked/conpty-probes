@@ -1,5 +1,5 @@
 {
-  "comment": "Inputs of manifest/generate.py. Combination sets: inbox; matched (every release's DLL with its own OpenConsole); dll (every release's DLL alone, so the inbox conhost runs); mixed2 (oldest DLL with newest OpenConsole and the reverse); ref-matched and ref-dll (reference releases); abi-dll (DLLs whose ShowHide declarations differ). Times are planning estimates in seconds, replaced by pilot measurements.",
+  "comment": "Inputs of manifest/generate.py. Combination sets: inbox; matched (every release's DLL with its own OpenConsole); dll (every release's DLL alone, so the inbox conhost runs); mixed2 (oldest DLL with newest OpenConsole and the reverse); ref-matched and ref-dll (reference releases); abi-dll (DLLs whose ShowHide declarations differ). Times are seconds per arm, from the pilot run of 2026-12-12.",
   "seed": 20261211,
   "runners": [
     "windows-2022",
@@ -84,7 +84,7 @@
         "-"
       ],
       "repeats": 1,
-      "est_s": 4,
+      "est_s": 2,
       "claim": "inventory",
       "about": "Build, update revision, edition, architecture; conhost and kernelbase versions and hashes; which pseudoconsole functions kernel32, kernelbase and the DLL export; which host binary actually starts."
     },
@@ -120,7 +120,7 @@
       ],
       "repeats": 3,
       "repeats_mixed2": 1,
-      "est_s": 6,
+      "est_s": 4,
       "claim": "behaviour",
       "about": "When the output pipe reaches end of file after a short-lived child exits, with and without ReleasePseudoConsole; child exit, host exit and EOF waited for separately before Close."
     },
@@ -132,7 +132,7 @@
       ],
       "repeats": 3,
       "repeats_mixed2": 1,
-      "est_s": 8,
+      "est_s": 6,
       "claim": "behaviour",
       "about": "A child blocked in ReadFile or ReadConsoleW when the host closes the input pipe: child exit, host exit and EOF, each from the same barrier."
     },
@@ -159,7 +159,7 @@
         "idle-closed-retained-exact-events"
       ],
       "repeats": 1,
-      "est_s": 8,
+      "est_s": 4,
       "claim": "behaviour",
       "about": "Factorial over child state (idle, ReadFile, ReadConsoleW), input closed or open, and the handle released or retained (two release orders), plus arms matching an earlier harness exactly."
     },
@@ -170,7 +170,7 @@
       ],
       "repeats": 3,
       "repeats_mixed2": 1,
-      "est_s": 3,
+      "est_s": 2,
       "claim": "behaviour",
       "about": "Which control events the child receives when the host types Ctrl+C, and what Close does to a running child."
     },
@@ -191,7 +191,7 @@
         "payload-release"
       ],
       "repeats": 1,
-      "est_s": 2,
+      "est_s": 3,
       "claim": "behaviour",
       "about": "Whether a child's last output survives when it exits 0-300 ms after writing, or after a 20-line payload, with and without ReleasePseudoConsole."
     },
@@ -224,7 +224,7 @@
         "close-after-exit"
       ],
       "repeats": 1,
-      "est_s": 15,
+      "est_s": 1,
       "claim": "behaviour",
       "about": "Handles left in the host process, and hosts left running, after 20 create-run-close cycles."
     },
@@ -235,7 +235,7 @@
       ],
       "repeats": 3,
       "repeats_mixed2": 1,
-      "est_s": 5,
+      "est_s": 8,
       "claim": "behaviour",
       "about": "When the process owning a pseudoconsole is killed: whether its host and child keep running, sampled 0-2000 ms after the kill."
     },
@@ -267,7 +267,7 @@
         "scroll-da61-28"
       ],
       "repeats": 1,
-      "est_s": 3,
+      "est_s": 2,
       "claim": "behaviour",
       "about": "The exact bytes the host writes for each catalogue item in its own session (120x50), with requests answered and unanswered, PSEUDOCONSOLE_INHERIT_CURSOR, and a rectangular scroll under DA1 replies with and without conformance level 61."
     },
@@ -281,7 +281,7 @@
         "scroll-da61-28"
       ],
       "repeats": 1,
-      "est_s": 3,
+      "est_s": 2,
       "claim": "behaviour",
       "about": "A subset of render for the DLL-alone and mixed combinations."
     },
@@ -328,7 +328,7 @@
         "chain"
       ],
       "repeats": 1,
-      "est_s": 7,
+      "est_s": 3.5,
       "claim": "behaviour",
       "about": "Each operation (ShowHide, Reparent, Clear with and without keeping the cursor row, on interior, row-0 and blank rows) in fresh sessions in four arms (untouched, resize-only, operation-first, resize-first), then resize challenges, a child write that must arrive and process samples; one chained sequence last."
     },
@@ -353,7 +353,7 @@
         "noclient-clearkeep"
       ],
       "repeats": 1,
-      "est_s": 5,
+      "est_s": 2,
       "claim": "behaviour",
       "about": "Signals sent before the child exists, while the host waits for its DA1 reply, and after the child is ready; and to a pseudoconsole that never gets a client."
     },
@@ -376,7 +376,7 @@
         "nokeep-clearnokeep"
       ],
       "repeats": 1,
-      "est_s": 5,
+      "est_s": 3,
       "claim": "behaviour",
       "about": "Clear(keep) and Clear(no keep) followed by nothing, a resize, Show, Hide, Reparent or another Clear: what the host does with the words that follow, compared with a reference decoder of two reader formats."
     },
@@ -389,7 +389,7 @@
         "packed-close-original-first"
       ],
       "repeats": 1,
-      "est_s": 6,
+      "est_s": 2.5,
       "claim": "implementation",
       "about": "ConptyPackPseudoConsole from duplicated handles, only where the private HPCON layout is identified: resize through the packed handle and both close orders, against a no-Pack control."
     }
