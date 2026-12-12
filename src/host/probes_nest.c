@@ -8,8 +8,8 @@
  * output pipe and, when bridging, writes it unchanged with WriteFile to its console output in VT
  * mode with DISABLE_NEWLINE_AUTO_RETURN; both code pages are 65001. It neither answers nor
  * filters terminal requests: a request the inner host writes reaches the outer console as
- * output, and whatever comes back as input is forwarded. Every read is recorded (count and its
- * first 48 bytes) at each hop. When the innermost client exits, the relay closes the inner
+ * output, and whatever comes back as input is forwarded. Every read is recorded at each hop, all
+ * its bytes in parts of 80 (the inner output's after its first 4 KiB only as counts). When the innermost client exits, the relay closes the inner
  * pseudoconsole, as a terminal would. Unbridged, it drains the inner output and forwards nothing:
  * the negative control. */
 #include "tree_host.h"
@@ -38,15 +38,25 @@ static int g_bridge, g_resize_watch, g_resize_forward, g_close_inner_on_close, g
 static CRITICAL_SECTION g_inlock, g_outlock;
 static char g_cmdmap[160];
 
-static void hex48(char *out, const unsigned char *b, DWORD n)
+/* Every byte of one read, in records of at most 80 bytes: "WHAT n=N part=K t=T hex=..". */
+static void emit_read_parts(const char *what, int k, const unsigned char *b, DWORD n, LONG64 t)
 {
     static const char d[] = "0123456789abcdef";
-    DWORD i, m = n < 48 ? n : 48;
-    for (i = 0; i < m; i++) {
-        out[2 * i] = d[b[i] >> 4];
-        out[2 * i + 1] = d[b[i] & 15];
+    char hx[161];
+    DWORD off, i;
+    int part = 0;
+    for (off = 0; off < n; off += 80, part++) {
+        DWORD m = n - off < 80 ? n - off : 80;
+        for (i = 0; i < m; i++) {
+            hx[2 * i] = d[b[off + i] >> 4];
+            hx[2 * i + 1] = d[b[off + i] & 15];
+        }
+        hx[2 * m] = 0;
+        if (k)
+            ring_emit(&g_rh, 4, "%s k=%d n=%lu part=%d t=%lld hex=%s", what, k, (unsigned long)n, part, t, hx);
+        else
+            ring_emit(&g_rh, 4, "%s n=%lu part=%d t=%lld hex=%s", what, (unsigned long)n, part, t, hx);
     }
-    out[2 * m] = 0;
 }
 
 static void relay_close_inner(const char *why)
@@ -86,7 +96,6 @@ static BOOL WINAPI relay_ctrl(DWORD type)
 static DWORD WINAPI relay_in_main(LPVOID unused)
 {
     unsigned char b[256];
-    char hx[100];
     DWORD n, w;
     BOOL ok;
     (void)unused;
@@ -96,8 +105,7 @@ static DWORD WINAPI relay_in_main(LPVOID unused)
             ring_emit(&g_rh, 4, "N in-end ok=%d err=%lu t=%lld", ok, (unsigned long)(ok ? 0 : GetLastError()), ticks());
             return 0;
         }
-        hex48(hx, b, n);
-        ring_emit(&g_rh, 4, "N in n=%lu t=%lld hex=%s", (unsigned long)n, ticks(), hx);
+        emit_read_parts("N in", 0, b, n, ticks());
         if (!g_bridge)
             continue;
         EnterCriticalSection(&g_inlock);
@@ -114,7 +122,6 @@ static DWORD WINAPI relay_out_main(LPVOID p)
 {
     inner_t *in = p;
     unsigned char b[4096];
-    char hx[100];
     DWORD n, w;
     BOOL ok;
     unsigned long long total = 0;
@@ -127,8 +134,10 @@ static DWORD WINAPI relay_out_main(LPVOID p)
             return 0;
         }
         total += n;
-        hex48(hx, b, n);
-        ring_emit(&g_rh, 4, "N iout k=%d n=%lu t=%lld hex=%s", in->k, (unsigned long)n, ticks(), hx);
+        if (total <= 4096) /* every byte of the start-up and the markers; counts after that */
+            emit_read_parts("N iout", in->k, b, n, ticks());
+        else
+            ring_emit(&g_rh, 4, "N iout k=%d n=%lu part=-1 t=%lld", in->k, (unsigned long)n, ticks());
         if (!g_bridge)
             continue;
         EnterCriticalSection(&g_outlock);
