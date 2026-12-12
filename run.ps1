@@ -220,6 +220,13 @@ if ($Kind -eq "session0") {
                 host_build = "$build"
             })
     }
+    # which DLLs that OpenConsole.exe imports by name are absent from the servercore image's System32
+    $want = "OLEAUT32.dll", "PROPSYS.dll", "USER32.dll", "GDI32.dll", "SHELL32.dll", "WINMM.dll", "IMM32.dll", "USP10.dll",
+        "d2d1.dll", "DWrite.dll", "dxgi.dll", "d3d11.dll", "D3DCOMPILER_47.dll", "icu.dll", "UIAutomationCore.dll"
+    $probe = "'$($want -join "','")' | Where-Object { -not (Test-Path (Join-Path `$env:SystemRoot\System32 `$_)) }"
+    $gone = docker run --rm @iso $images.servercore powershell -NoProfile -Command $probe 2>$null
+    Add-Env ([ordered]@{ what = "image-dlls"; image = "servercore"; tag = $tag; checked = $want.Count
+            dlls_missing = (@($gone | Where-Object { $_ }) -join ",") })
     foreach ($b in "consmoke", "conprobe", "conchild") {
         $f = Join-Path $repo "bin\$b.imports.txt"
         $dlls = if (Test-Path $f) { @(Get-Content $f | Where-Object { $_ -match "^\s+(\S+\.dll)\s*$" } | ForEach-Object { $Matches[1].ToLower() } | Sort-Object -Unique) } else { @() }

@@ -25,6 +25,7 @@ cancel_issued
 cancel_ok
 cancelled
 case
+checked
 child_exit_code
 child_exit_observable
 child_exit_seen
@@ -79,6 +80,7 @@ dll_file
 dll_load_err
 dll_sha256
 dll_version
+dlls_missing
 done
 dropped
 dropped_actions
