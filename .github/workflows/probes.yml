@@ -22,6 +22,14 @@ on:
         description: "comma-separated runners (empty: all three)"
         type: string
         default: ""
+      kind:
+        description: "run the probes as these job kinds, comma-separated (hv-TAG: Hyper-V servercore:TAG); empty: their own"
+        type: string
+        default: ""
+      set:
+        description: "combination set for every probe (empty: each probe's own)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -55,9 +63,12 @@ jobs:
           MODE: ${{ inputs.mode }}
           PROBES: ${{ inputs.probes }}
           RUNNERS: ${{ inputs.runners }}
+          KIND: ${{ inputs.kind }}
+          SET: ${{ inputs.set }}
           VERSIONS: ${{ steps.v.outputs.versions }}
         run: |
-          [[ "$PROBES$RUNNERS" =~ ^[a-z0-9,-]*$ ]] || { echo "bad probes or runners input"; exit 1; }
+          [[ "$PROBES$RUNNERS$SET" =~ ^[a-z0-9,+-]*$ ]] || { echo "bad probes, runners or set input"; exit 1; }
+          [[ "$KIND" =~ ^[A-Za-z0-9,-]*$ ]] || { echo "bad kind input"; exit 1; }
           case "$MODE" in
             smoke) args="--pilot --probes ${PROBES:-env,precond,shmtest,eof,stdio}" ;;
             pilot) args="--pilot${PROBES:+ --probes $PROBES}" ;;
@@ -66,6 +77,8 @@ jobs:
             *) echo "bad mode"; exit 1 ;;
           esac
           [ -n "$RUNNERS" ] && args="$args --runners $RUNNERS"
+          [ -n "$KIND" ] && args="$args --kind $KIND"
+          [ -n "$SET" ] && args="$args --set $SET"
           python3 manifest/generate.py --versions "$VERSIONS" $args --out manifest.json --matrix matrix.json
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"

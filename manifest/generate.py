@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -90,7 +91,8 @@ def adaptive_rows(path, probes=None, runners=None):
     return rows
 
 
-def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=None):
+def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=None, kind_override=None,
+             set_override=None):
     sets, pilot_map = combo_sets(versions, cfg.get("named_releases", {}))
     mixed2 = set(sets["mixed2"])
     pilot_combos = {pilot_map[k] for k in cfg["pilot"]["combos"]}
@@ -104,55 +106,67 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                 continue
             if p.get("runners") and runner not in p["runners"]:
                 continue
-            kind = p.get("kind", "normal")
-            # inner_set: a second combination per row (the inner pseudoconsole of a nested arm)
-            inners = expand(p["inner_set"], cfg["sets"], sets) if "inner_set" in p else [None]
-            for combo in expand(p["set"], cfg["sets"], sets):
-                if pilot and combo not in pilot_combos:
-                    continue
-                reps = p.get("repeats_mixed2", p["repeats"]) if combo in mixed2 else p["repeats"]
-                if pilot:
-                    reps = cfg["pilot"]["repeats"]
-                for inner in inners:
-                    for arm in p["arms"]:
-                        for rep in range(1, reps + 1):
-                            ident = [runner, combo, probe, arm, str(rep)] + ([f"inner={inner}"] if inner else []) + \
-                                ([f"kind={kind}"] if kind != "normal" else [])
-                            row = {
-                                "row": row_id(*ident),
-                                "runner": runner,
-                                "combo": combo,
-                                "probe": probe,
-                                "arm": arm,
-                                "repeat": rep,
-                                "est_s": p.get("est_arm_s", {}).get(arm, p["est_s"]),
-                            }
-                            if inner:
-                                row["inner"] = inner
-                            if kind != "normal":
-                                row["kind"] = kind
-                            if "watchdog_s" in p:
-                                row["watchdog_s"] = p["watchdog_s"]
-                            rows.append(row)
+            if kind_override and p.get("kind", "normal") != "normal":
+                continue
+            for kind in kind_override or [p.get("kind", "normal")]:
+                # inner_set: a second combination per row (the inner pseudoconsole of a nested arm)
+                inners = expand(p["inner_set"], cfg["sets"], sets) if "inner_set" in p else [None]
+                for combo in expand(set_override or p["set"], cfg["sets"], sets):
+                    if pilot and combo not in pilot_combos:
+                        continue
+                    reps = p.get("repeats_mixed2", p["repeats"]) if combo in mixed2 else p["repeats"]
+                    if pilot:
+                        reps = cfg["pilot"]["repeats"]
+                    for inner in inners:
+                        for arm in p["arms"]:
+                            for rep in range(1, reps + 1):
+                                ident = [runner, combo, probe, arm, str(rep)] + \
+                                    ([f"inner={inner}"] if inner else []) + \
+                                    ([f"kind={kind}"] if kind != "normal" else [])
+                                row = {
+                                    "row": row_id(*ident),
+                                    "runner": runner,
+                                    "combo": combo,
+                                    "probe": probe,
+                                    "arm": arm,
+                                    "repeat": rep,
+                                    "est_s": p.get("est_arm_s", {}).get(arm, p["est_s"]),
+                                }
+                                if inner:
+                                    row["inner"] = inner
+                                if kind != "normal":
+                                    row["kind"] = kind
+                                if "watchdog_s" in p:
+                                    row["watchdog_s"] = p["watchdog_s"]
+                                rows.append(row)
+    if set_override:
+        # entries of one probe that differ only in their set give the same rows under one forced set
+        rows = list({r["row"]: r for r in reversed(rows)}.values())[::-1]
     ids = [r["row"] for r in rows]
     if len(ids) != len(set(ids)):
         raise SystemExit("duplicate row ids")
     rng = random.Random(cfg["seed"])
     jobs = []
-    # jobs hold one runner and one kind: normal, session0 (run as SYSTEM through a scheduled task)
-    # or container (run inside a Windows container); a container job's budget leaves room for pulls
+    # jobs hold one runner and one kind: normal, session0 (run as SYSTEM through a scheduled task),
+    # container (inside a process-isolated container of the runner's own LTSC image) or hv-TAG (inside a
+    # Hyper-V isolated servercore:TAG container); a container job's budget leaves room for pulls, and a
+    # Hyper-V job's rows count 1.5 times their estimate
+    kinds = ["normal", "session0", "container"] + \
+        sorted({r["kind"] for r in rows if r.get("kind", "").startswith("hv-")})
     for runner in runners or cfg["runners"]:
-        for kind in ("normal", "session0", "container"):
+        for kind in kinds:
             mine = [r for r in rows if r["runner"] == runner and r.get("kind", "normal") == kind]
-            budget = cfg["job_budget_s"] - (cfg.get("container_setup_s", 600) if kind == "container" else 0)
+            boxed = kind == "container" or kind.startswith("hv-")
+            budget = cfg["job_budget_s"] - (cfg.get("container_setup_s", 600) if boxed else 0)
+            scale = 1.5 if kind.startswith("hv-") else 1
             rng.shuffle(mine)
             job, used = [], 0
             for r in mine:
-                if job and used + r["est_s"] > budget:
+                if job and used + r["est_s"] * scale > budget:
                     jobs.append((runner, kind, job))
                     job, used = [], 0
                 job.append(r)
-                used += r["est_s"]
+                used += r["est_s"] * scale
             if job:
                 jobs.append((runner, kind, job))
     out_jobs = []
@@ -165,7 +179,7 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
             "est_s": sum(r["est_s"] for r in job),
             "rows": job,
         })
-    if (not probes or "precond" in probes) and not adaptive:
+    if (not probes or "precond" in probes) and not adaptive and not kind_override:
         for runner in cfg["docker_runners"]:
             if runners and runner not in runners:
                 continue
@@ -204,11 +218,20 @@ def main():
     ap.add_argument("--out", default="manifest.json")
     ap.add_argument("--matrix", default="", help="also write the job matrix JSON here")
     ap.add_argument("--adaptive", default="", help="stage two: the rows in this file (from tools/triggers.py)")
+    ap.add_argument("--kind", default="", help="run every selected probe as each of these job kinds, comma-separated "
+                    "(hv-TAG: inside a Hyper-V isolated servercore:TAG container); probes of another fixed kind are "
+                    "left out")
+    ap.add_argument("--set", default="", help="use this combination set for every selected probe")
     a = ap.parse_args()
+    if a.kind and not all(re.fullmatch(r"normal|container|hv-[0-9A-Za-z]+", k) for k in a.kind.split(",")):
+        raise SystemExit(f"bad kind {a.kind!r}")
     cfg = json.loads(Path(a.config).read_text())
+    if a.set and a.set not in cfg["sets"]:
+        raise SystemExit(f"unknown set {a.set!r}")
     versions = [v for v in a.versions.split(",") if v]
     m = generate(cfg, versions, a.pilot, [p for p in a.probes.split(",") if p] or None,
-                 [r for r in a.runners.split(",") if r] or None, a.adaptive or None)
+                 [r for r in a.runners.split(",") if r] or None, a.adaptive or None,
+                 [k for k in a.kind.split(",") if k] or None, a.set or None)
     Path(a.out).write_text(json.dumps(m, indent=1))
     if a.matrix:
         Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"],

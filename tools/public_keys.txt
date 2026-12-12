@@ -151,6 +151,7 @@ inner_exit_code
 inner_setup_failed
 installation_type
 is_close
+isolation
 item
 items
 k_begun

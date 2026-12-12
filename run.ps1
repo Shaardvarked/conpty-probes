@@ -190,19 +190,27 @@ if ($Kind -eq "session0") {
             leftover_names     = $leftNames
         })
     $batchExit = if ($doneOk) { 0 } else { 1 }
-} elseif ($Kind -eq "container") {
+} elseif ($Kind -eq "container" -or $Kind -like "hv-*") {
+    # container: process isolation, the runner's own LTSC image; hv-TAG: Hyper-V isolation, image tag TAG
     $ErrorActionPreference = "Continue"
     $build = [int](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion").CurrentBuild
-    $tag = if ($build -ge 26100) { "ltsc2025" } else { "ltsc2022" }
+    if ($Kind -like "hv-*") {
+        $tag = $Kind.Substring(3)
+        $iso = @("--isolation=hyperv", "--memory", "4g", "--cpu-count", "4")
+    } else {
+        $tag = if ($build -ge 26100) { "ltsc2025" } else { "ltsc2022" }
+        $iso = @("--isolation=process")
+    }
     $svc = Get-Service docker -ErrorAction SilentlyContinue
     if ($svc -and $svc.Status -ne "Running") { Start-Service docker -ErrorAction SilentlyContinue }
     $images = [ordered]@{ nanoserver = "mcr.microsoft.com/windows/nanoserver:$tag"; servercore = "mcr.microsoft.com/windows/servercore:$tag" }
     foreach ($name in $images.Keys) {
         $t = Measure-Command { docker pull -q $images[$name] *> $null }
         $ok = $LASTEXITCODE -eq 0
-        $ver = if ($ok) { docker run --rm --isolation=process $images[$name] cmd /c ver 2>&1 } else { "" }
+        $ver = if ($ok) { docker run --rm @iso $images[$name] cmd /c ver 2>&1 } else { "" }
         Add-Env ([ordered]@{
-                what = "image"; image = $name; tag = $tag; pull_ok = $ok; pull_s = [math]::Round($t.TotalSeconds, 1)
+                what = "image"; image = $name; tag = $tag; isolation = $iso[0].Substring(12); pull_ok = $ok
+                pull_s = [math]::Round($t.TotalSeconds, 1)
                 container_build = if ("$ver" -match "\[Version ([0-9.]+)\]") { $Matches[1] } else { $null }
                 host_build = "$build"
             })
@@ -213,7 +221,7 @@ if ($Kind -eq "session0") {
         Add-Env ([ordered]@{ what = "imports"; binary = $b; dlls = ($dlls -join ",") })
     }
     function Invoke-In([string]$image, [string[]]$cmd) {
-        docker run --rm --isolation=process -v "${root}:${root}" $image @cmd *> $null
+        docker run --rm @iso -v "${root}:${root}" $image @cmd *> $null
         return $LASTEXITCODE
     }
     foreach ($name in $images.Keys) {
@@ -233,7 +241,7 @@ if ($Kind -eq "session0") {
         Add-Env ([ordered]@{ what = "loader"; image = $name; binary = "conprobe"; exit_code = "0x{0:x8}" -f [int]$code; wrote_records = (Test-Path $lf) })
         Remove-Item $lf -ErrorAction SilentlyContinue
     }
-    docker run --rm --isolation=process -v "${root}:${root}" $images.servercore $exe batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
+    docker run --rm @iso -v "${root}:${root}" $images.servercore $exe batch "rows=$rowsFile" "outdir=$raw" "watchdog=$($m.watchdog_s)" > $log
     $batchExit = $LASTEXITCODE
     $leftC = @(docker ps -aq).Count
     docker image rm $images.nanoserver $images.servercore *> $null
