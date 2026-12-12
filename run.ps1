@@ -70,8 +70,10 @@ function Get-Abi([string]$dir) {
 
 $staged = [ordered]@{}
 $comboArgs = @{}
-foreach ($combo in ($entry.rows | ForEach-Object { $_.combo } | Sort-Object -Unique)) {
-    if ($combo -eq "inbox") { $comboArgs[$combo] = ""; continue }
+$innerArgs = @{}
+$needed = @($entry.rows | ForEach-Object { $_.combo; if ($_.inner) { $_.inner } }) | Sort-Object -Unique
+foreach ($combo in $needed) {
+    if ($combo -eq "inbox") { $comboArgs[$combo] = ""; $innerArgs[$combo] = " inner=inbox"; continue }
     $dllV, $hostV = $combo -split "--", 2
     $dir = Join-Path $root "combos\$combo"
     New-Item -ItemType Directory -Force $dir | Out-Null
@@ -92,13 +94,16 @@ foreach ($combo in ($entry.rows | ForEach-Object { $_.combo } | Sort-Object -Uni
     $staged[$combo] = $s
     $sh = if ($abi.Contains($dllV)) { $abi[$dllV].showhide } else { "unknown" }
     $comboArgs[$combo] = " dll=$(Join-Path $dir 'conpty.dll') showhide_abi=$sh"
+    # a nested arm's inner pseudoconsole: the same staging, passed as idll and iabi
+    $innerArgs[$combo] = " inner=$combo idll=$(Join-Path $dir 'conpty.dll') iabi=$sh"
 }
 
 # ---------- run ----------
 
 $rows = foreach ($r in $entry.rows) {
     $wd = if ($r.watchdog_s) { " watchdog=$($r.watchdog_s)" } else { "" }
-    "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])$wd"
+    $inner = if ($r.inner) { $innerArgs[$r.inner] } else { "" }
+    "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])$inner$wd"
 }
 $rowsFile = Join-Path $root "rows.txt"
 Set-Content -Path $rowsFile -Value $rows -Encoding ascii
@@ -129,7 +134,7 @@ $jobInfo = [ordered]@{
     abi             = $abi
     staged          = $staged
     rows            = @($entry.rows | ForEach-Object {
-            [ordered]@{ row = $_.row; combo = $_.combo; probe = $_.probe; arm = $_.arm; repeat = $_.repeat }
+            [ordered]@{ row = $_.row; combo = $_.combo; inner = $_.inner; probe = $_.probe; arm = $_.arm; repeat = $_.repeat }
         })
 }
 $jobInfo | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $raw "job.json") -Encoding utf8

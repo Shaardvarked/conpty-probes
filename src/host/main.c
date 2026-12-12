@@ -69,7 +69,7 @@ static const struct {
     {"signals", probe_signals},   {"clearcompat", probe_clearcompat}, {"pack", probe_pack},
     {"input", probe_input},       {"wake", probe_wake},           {"query", probe_query},
     {"shutdown", probe_shutdown},         {"order", probe_order},
-    {"duplex", probe_duplex},
+    {"duplex", probe_duplex},     {"tree", probe_tree},             {"nest", probe_nest},
 };
 
 static const char *status_name(int st)
@@ -349,6 +349,10 @@ int main(int argc, char **argv)
         return api_load() ? run_stdio_inner() : 4;
     if (strcmp(cmd, "attach-helper") == 0)
         return run_attach_helper();
+    if (strcmp(cmd, "jobworker") == 0)
+        return run_jobworker();
+    if (strcmp(cmd, "relay") == 0)
+        return run_relay();
     fprintf(stderr, "usage: conprobe run|batch ... (see the comment at the top of main.c)\n");
     return 4;
 }

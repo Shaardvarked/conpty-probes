@@ -6,7 +6,8 @@ manifest, so a run is defined by its manifest.
   generate.py --versions 1.24.260303001,... [--pilot] [--probes eof,ops] [--runners windows-2022]
               [--out manifest.json]
 
-Combinations: "inbox", "V--V" (matched), "V--none" (V's DLL alone), "V--W" (mixed).
+Combinations: "inbox", "V--V" (matched), "V--none" (V's DLL alone), "V--W" (mixed). A probe with
+inner_set gets one row per combination of its set and of its inner set (row field "inner").
 """
 import argparse
 import hashlib
@@ -79,6 +80,10 @@ def adaptive_rows(path, probes=None, runners=None):
         }
         if "watchdog_s" in a:
             row["watchdog_s"] = a["watchdog_s"]
+        if a.get("inner"):
+            row["inner"] = a["inner"]
+            row["row"] = row_id(a["runner"], a["combo"], a["probe"], a["arm"], str(a["repeat"]), "adaptive",
+                                f"inner={a['inner']}")
         rows.append(row)
     return rows
 
@@ -95,26 +100,32 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                 continue
             if p.get("on_request") and not (probes and key in probes):
                 continue
+            # inner_set: a second combination per row (the inner pseudoconsole of a nested arm)
+            inners = expand(p["inner_set"], cfg["sets"], sets) if "inner_set" in p else [None]
             for combo in expand(p["set"], cfg["sets"], sets):
                 if pilot and combo not in pilot_combos:
                     continue
                 reps = p.get("repeats_mixed2", p["repeats"]) if combo in mixed2 else p["repeats"]
                 if pilot:
                     reps = cfg["pilot"]["repeats"]
-                for arm in p["arms"]:
-                    for rep in range(1, reps + 1):
-                        row = {
-                            "row": row_id(runner, combo, probe, arm, str(rep)),
-                            "runner": runner,
-                            "combo": combo,
-                            "probe": probe,
-                            "arm": arm,
-                            "repeat": rep,
-                            "est_s": p.get("est_arm_s", {}).get(arm, p["est_s"]),
-                        }
-                        if "watchdog_s" in p:
-                            row["watchdog_s"] = p["watchdog_s"]
-                        rows.append(row)
+                for inner in inners:
+                    for arm in p["arms"]:
+                        for rep in range(1, reps + 1):
+                            ident = [runner, combo, probe, arm, str(rep)] + ([f"inner={inner}"] if inner else [])
+                            row = {
+                                "row": row_id(*ident),
+                                "runner": runner,
+                                "combo": combo,
+                                "probe": probe,
+                                "arm": arm,
+                                "repeat": rep,
+                                "est_s": p.get("est_arm_s", {}).get(arm, p["est_s"]),
+                            }
+                            if inner:
+                                row["inner"] = inner
+                            if "watchdog_s" in p:
+                                row["watchdog_s"] = p["watchdog_s"]
+                            rows.append(row)
     ids = [r["row"] for r in rows]
     if len(ids) != len(set(ids)):
         raise SystemExit("duplicate row ids")

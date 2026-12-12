@@ -309,17 +309,16 @@ void sess_rec_create(session *s)
     rec_end();
 }
 
-int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const char *ev_base, int null_std,
-               BOOL inherit)
+int pc_spawn(PCON pc, const WCHAR *exe, const char *args8, DWORD flags, int null_std, BOOL inherit,
+             PROCESS_INFORMATION *pi, DWORD *err)
 {
     STARTUPINFOEXW si;
     SIZE_T size = 0;
     WCHAR cmd[2048], wargs[1024];
-    char args8[1024];
     BOOL ok;
 
-    snprintf(args8, sizeof args8, "%s ring=%s ev=%s", mode_args, rh && rh->name[0] ? rh->name : "-",
-             ev_base && ev_base[0] ? ev_base : "-");
+    memset(pi, 0, sizeof *pi);
+    *err = 0;
     MultiByteToWideChar(CP_UTF8, 0, args8, -1, wargs, 1024);
     memset(&si, 0, sizeof si);
     si.StartupInfo.cb = sizeof si;
@@ -328,36 +327,47 @@ int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const cha
     InitializeProcThreadAttributeList(NULL, 1, 0, &size);
     si.lpAttributeList = HeapAlloc(GetProcessHeap(), 0, size);
     if (!si.lpAttributeList) {
-        s->spawn_err = ERROR_NOT_ENOUGH_MEMORY;
-        goto record;
+        *err = ERROR_NOT_ENOUGH_MEMORY;
+        return 0;
     }
     if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size)) {
-        s->spawn_err = GetLastError();
+        *err = GetLastError();
         HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
-        goto record;
+        return 0;
     }
-    if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, s->pc, sizeof s->pc,
-                                   NULL, NULL)) {
-        s->spawn_err = GetLastError();
+    if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, pc, sizeof pc, NULL,
+                                   NULL)) {
+        *err = GetLastError();
         DeleteProcThreadAttributeList(si.lpAttributeList);
         HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
-        goto record;
+        return 0;
     }
-    swprintf(cmd, 2048, L"\"%ls\" %ls", s->exe ? s->exe : g_child_exe, wargs);
-    ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo,
-                        &s->pi);
-    s->spawn_err = ok ? 0 : GetLastError();
-    s->t_spawn = ticks();
+    swprintf(cmd, 2048, L"\"%ls\" %ls", exe ? exe : g_child_exe, wargs);
+    ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT | flags, NULL, NULL,
+                        &si.StartupInfo, pi);
+    *err = ok ? 0 : GetLastError();
     DeleteProcThreadAttributeList(si.lpAttributeList);
     HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
-    if (ok) {
-        s->spawned = 1;
-        CloseHandle(s->pi.hThread);
-        s->pi.hThread = NULL;
+    return ok;
+}
+
+int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const char *ev_base, int null_std,
+               BOOL inherit)
+{
+    char args8[1024];
+
+    snprintf(args8, sizeof args8, "%s ring=%s ev=%s", mode_args, rh && rh->name[0] ? rh->name : "-",
+             ev_base && ev_base[0] ? ev_base : "-");
+    s->spawned = pc_spawn(s->pc, s->exe, args8, s->spawn_flags, null_std, inherit, &s->pi, &s->spawn_err);
+    s->t_spawn = ticks();
+    if (s->spawned) {
+        if (!(s->spawn_flags & CREATE_SUSPENDED)) {
+            CloseHandle(s->pi.hThread);
+            s->pi.hThread = NULL;
+        }
         proc_adopt(&s->child, s->pi.hProcess, s->pi.dwProcessId);
         ledger(s, 1);
     }
-record:
     rec_begin("spawn");
     rec_str("args", args8);
     rec_bool("ok", s->spawned);

@@ -41,6 +41,9 @@
  *   inject pid=N plan=ITEMS [burst=1]
  *                      a helper without a console: attaches to process N's console and injects
  *                      input records on BASE-go (see mode_inject)
+ *   tree role=R|D|G|N|A cmd=NAME [kids=LETTERS] [goptin=1] [optin=1] [proc=on|off|keep] [reader=1] [attach=PID]
+ *                      one process of a process-tree arm, commanded through src/common/tree.h (see
+ *                      mode_tree)
  *   shmtest n=N [die=POINT:K]
  *                      write N records; with die, kill itself at POINT of record K (points:
  *                      before-reserve after-reserve mid-payload before-publish); exit 0
@@ -53,6 +56,7 @@
 #include <string.h>
 
 #include "../common/ring.h"
+#include "../common/tree.h"
 #include "../common/wake.h"
 
 static ring_header *ring;
@@ -1320,6 +1324,235 @@ static int mode_inject(void)
     }
 }
 
+/* ---------- tree: lifetime, process groups, jobs (see src/common/tree.h) ---------- */
+
+static char tree_role = 'R';
+static int tree_producer = 1;
+static HANDLE tree_kids[TREE_NROLES];
+
+static BOOL WINAPI tree_ctrl(DWORD type)
+{
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    emit(tree_producer, "ctrl role=%c type=%lu t=%lld", tree_role, (unsigned long)type, t.QuadPart);
+    return TRUE;
+}
+
+static void tree_members(void)
+{
+    DWORD small[4], *list = small, cap = 4, n, i, err;
+
+    /* retried with an array as large as the count reported, so no member is cut off */
+    for (;;) {
+        n = GetConsoleProcessList(list, cap);
+        err = n ? 0 : GetLastError();
+        if (n <= cap || n > 4096)
+            break;
+        if (list != small)
+            free(list);
+        cap = n + 8;
+        list = (DWORD *)malloc(cap * sizeof *list);
+        if (!list) {
+            emit(tree_producer, "members role=%c n=-1 err=8", tree_role);
+            return;
+        }
+    }
+    emit(tree_producer, "members role=%c n=%lu err=%lu", tree_role, (unsigned long)n, (unsigned long)err);
+    for (i = 0; i < n && i < cap; i++)
+        emit(tree_producer, "member role=%c k=%lu pid=%lu", tree_role, (unsigned long)i, (unsigned long)list[i]);
+    if (list != small)
+        free(list);
+}
+
+static void tree_spawn(char role, const char *cmdmap, const char *extra)
+{
+    WCHAR self[MAX_PATH], cmd[1024];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    LARGE_INTEGER t;
+    DWORD flags = role == 'G' ? CREATE_NEW_PROCESS_GROUP : 0;
+    BOOL ok;
+    int k = tree_role_index(role);
+
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, 1024, L"\"%ls\" tree role=%hc cmd=%hs ring=%hs ev=- %hs", self, role, cmdmap, arg("ring", "-"),
+             extra);
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    QueryPerformanceCounter(&t);
+    ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi);
+    emit(tree_producer, "spawned role=%c pid=%lu ok=%d err=%lu new_group=%d t=%lld", role,
+         (unsigned long)(ok ? pi.dwProcessId : 0), ok, (unsigned long)(ok ? 0 : GetLastError()), flags != 0,
+         t.QuadPart);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        if (k >= 0)
+            tree_kids[k] = pi.hProcess;
+        else
+            CloseHandle(pi.hProcess);
+    }
+}
+
+static DWORD WINAPI tree_reader(LPVOID unused)
+{
+    unsigned char b[64];
+    char hx[140];
+    DWORD n;
+    (void)unused;
+    for (;;) {
+        BOOL ok = ReadFile(con_in, b, sizeof b, &n, NULL);
+        if (!ok || !n) {
+            emit(tree_producer, "rx-end role=%c ok=%d n=%lu err=%lu", tree_role, ok, (unsigned long)n,
+                 (unsigned long)(ok ? 0 : GetLastError()));
+            return 0;
+        }
+        hexs(hx, sizeof hx, b, n);
+        emit(tree_producer, "rx role=%c n=%lu hex=%s", tree_role, (unsigned long)n, hx);
+    }
+}
+
+static void tree_set_input(const char *proc)
+{
+    DWORD m = 0, after = 0, want;
+    BOOL got, set = FALSE;
+
+    if (strcmp(proc, "keep") == 0)
+        return;
+    got = GetConsoleMode(con_in, &m);
+    want = m & ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+    want = strcmp(proc, "on") == 0 ? want | ENABLE_PROCESSED_INPUT : want & ~(DWORD)ENABLE_PROCESSED_INPUT;
+    if (got)
+        set = SetConsoleMode(con_in, want);
+    GetConsoleMode(con_in, &after);
+    emit(tree_producer, "inmode role=%c proc=%s get_ok=%d before=0x%lx set_ok=%d after=0x%lx", tree_role, proc, got,
+         (unsigned long)m, set, (unsigned long)after);
+}
+
+/* tree role=R|D|G|N|A cmd=NAME [kids=LETTERS] [goptin=1] [optin=1] [proc=on|off|keep] [reader=1]
+ *      [attach=PID]
+ * One process of a process-tree arm. The root starts its kids (G with CREATE_NEW_PROCESS_GROUP,
+ * given optin=1 when goptin=1); optin=1 calls SetConsoleCtrlHandler(NULL, FALSE) so Ctrl+C reaches
+ * a new group; A starts without a console and attaches to process PID. Every control event is
+ * recorded and handled. Then each command from the host is carried out (see tree.h); exit 0
+ * after 120 s without one. */
+static int mode_tree(void)
+{
+    const char *cmdmap = arg("cmd", ""), *kids = arg("kids", "");
+    char name[256];
+    WCHAR w[256];
+    HANDLE map, ev;
+    tree_cmds *tc;
+    tree_slot *slot;
+    LONG last = 0;
+    int k;
+
+    tree_role = arg("role", "R")[0];
+    k = tree_role_index(tree_role);
+    tree_producer = tree_role == 'R' ? 1 : tree_role == 'D' ? 2 : tree_role == 'G' ? 6 : tree_role == 'N' ? 7 : 5;
+    if (k < 0)
+        return 12;
+    if (tree_role == 'A') {
+        DWORD pid = (DWORD)atoi(arg("attach", "0"));
+        BOOL f = FreeConsole(), a = AttachConsole(pid);
+        emit(tree_producer, "attach role=A free_ok=%d ok=%d err=%lu", f, a, (unsigned long)(a ? 0 : GetLastError()));
+        open_console();
+    }
+    SetConsoleCtrlHandler(tree_ctrl, TRUE);
+    if (strcmp(arg("optin", "0"), "1") == 0) {
+        BOOL ok = SetConsoleCtrlHandler(NULL, FALSE);
+        emit(tree_producer, "optin role=%c ok=%d err=%lu", tree_role, ok, (unsigned long)(ok ? 0 : GetLastError()));
+    }
+    tree_set_input(arg("proc", "keep"));
+    MultiByteToWideChar(CP_UTF8, 0, cmdmap, -1, w, 256);
+    map = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, w);
+    tc = map ? (tree_cmds *)MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof *tc) : NULL;
+    snprintf(name, sizeof name, "%s-%c", cmdmap, tree_role);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 256);
+    ev = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, w);
+    if (!tc || !ev) {
+        emit(tree_producer, "tree-setup-failed role=%c map=%d ev=%d", tree_role, tc != NULL, ev != NULL);
+        return 11;
+    }
+    slot = &tc->slot[k];
+    for (; *kids; kids++)
+        tree_spawn(*kids, cmdmap, *kids == 'G' && strcmp(arg("goptin", "0"), "1") == 0 ? "optin=1" : "");
+    if (strcmp(arg("reader", "0"), "1") == 0 && !CreateThread(NULL, 0, tree_reader, NULL, 0, NULL))
+        emit(tree_producer, "reader-failed role=%c err=%lu", tree_role, (unsigned long)GetLastError());
+    emit(tree_producer, "READY role=%c pid=%lu", tree_role, (unsigned long)GetCurrentProcessId());
+    for (;;) {
+        LONG seq, cmd, a, b, c;
+        LARGE_INTEGER t0, t1;
+        BOOL ok, ok2;
+        DWORD err;
+
+        if (WaitForSingleObject(ev, 120000) != WAIT_OBJECT_0) {
+            emit(tree_producer, "tree-timeout role=%c", tree_role);
+            return 0;
+        }
+        seq = InterlockedCompareExchange(&slot->seq, 0, 0);
+        if (seq == last)
+            continue;
+        last = seq;
+        cmd = slot->cmd;
+        a = slot->a;
+        b = slot->b;
+        c = slot->c;
+        emit(tree_producer, "done role=%c seq=%ld cmd=%ld", tree_role, (long)seq, (long)cmd);
+        QueryPerformanceCounter(&t0);
+        switch (cmd) {
+        case TC_EXIT:
+            emit(tree_producer, "exiting role=%c code=%ld t=%lld", tree_role, (long)a, t0.QuadPart);
+            ExitProcess((UINT)a);
+            break;
+        case TC_DETACH:
+            ok = FreeConsole();
+            err = ok ? 0 : GetLastError();
+            QueryPerformanceCounter(&t1);
+            emit(tree_producer, "detached role=%c ok=%d err=%lu t0=%lld t1=%lld", tree_role, ok, (unsigned long)err,
+                 t0.QuadPart, t1.QuadPart);
+            break;
+        case TC_MEMBERS:
+            tree_members();
+            break;
+        case TC_GEN:
+            ok = GenerateConsoleCtrlEvent((DWORD)a, (DWORD)b);
+            err = ok ? 0 : GetLastError();
+            QueryPerformanceCounter(&t1);
+            emit(tree_producer, "gen role=%c type=%ld target=%c ok=%d err=%lu t0=%lld t1=%lld", tree_role, (long)a,
+                 c ? (char)c : '0', ok, (unsigned long)err, t0.QuadPart, t1.QuadPart);
+            break;
+        case TC_REATTACH:
+            ok = FreeConsole();
+            ok2 = AttachConsole(b ? (DWORD)b : ATTACH_PARENT_PROCESS);
+            err = ok2 ? 0 : GetLastError();
+            if (ok2)
+                open_console();
+            if (a)
+                SetConsoleCtrlHandler(tree_ctrl, TRUE);
+            QueryPerformanceCounter(&t1);
+            emit(tree_producer, "reattached role=%c free_ok=%d ok=%d err=%lu reinstalled=%ld t0=%lld t1=%lld",
+                 tree_role, ok, ok2, (unsigned long)err, (long)a, t0.QuadPart, t1.QuadPart);
+            break;
+        case TC_MARK: {
+            char m[48];
+            DWORD wr = 0;
+            snprintf(m, sizeof m, "<<M-%c-%ld>>", tree_role, (long)a);
+            ok = WriteFile(con_out, m, (DWORD)strlen(m), &wr, NULL);
+            err = ok ? 0 : GetLastError();
+            QueryPerformanceCounter(&t1);
+            emit(tree_producer, "mark role=%c n=%ld ok=%d written=%lu err=%lu t0=%lld t1=%lld", tree_role, (long)a, ok,
+                 (unsigned long)wr, (unsigned long)err, t0.QuadPart, t1.QuadPart);
+            break;
+        }
+        case TC_SPAWN:
+            tree_spawn((char)a, cmdmap, "");
+            break;
+        default:
+            emit(tree_producer, "unknown-cmd role=%c cmd=%ld", tree_role, (long)cmd);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -1351,6 +1584,8 @@ int main(int argc, char **argv)
     if (strcmp(mode, "inject") == 0)
         return mode_inject();
     open_console();
+    if (strcmp(mode, "tree") == 0)
+        return mode_tree();
     if (strcmp(mode, "short") == 0) {
         out_logged("SHORT-MARKER", "SHORT-MARKER\r\n");
         return 0;

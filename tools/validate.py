@@ -43,6 +43,8 @@ REQUIRED = {
     "query": {"ready": 1, "output": 1, "ring": 1, "cleanup": 1},
     "wake": {"ready": 1, "wake-chunk": 1, "output": 1, "ring": 1, "cleanup": 1},
     "input": {"ready": 1, "input-arm": 1, "item": 1, "input-end": 1, "output": 1, "ring": 1, "cleanup": 1},
+    "tree": {"tree-setup": 1, "tree-ready": 1, "tree-watch": 1, "tree-end": 1, "ring": 1},
+    "nest": {"tree-setup": 1, "tree-ready": 1, "output": 1, "ring": 1, "cleanup": 1, "nest-end": 1},
 }
 
 

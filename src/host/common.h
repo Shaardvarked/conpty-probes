@@ -210,6 +210,7 @@ typedef struct {
     /* reader pause (sess_pause_reader); the child executable override (NULL: conchild) */
     volatile LONG reader_pause, reader_parked;
     const WCHAR *exe;
+    DWORD spawn_flags; /* added to sess_spawn's creation flags; with CREATE_SUSPENDED, pi.hThread is kept */
 
     /* close */
     int closed;
@@ -232,6 +233,10 @@ int sess_open(session *s, const sess_opts *o);
  * with NULL handles; inherit: bInheritHandles. */
 int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const char *ev_base, int null_std,
                BOOL inherit);
+/* Starts exe (NULL: conchild) with args as a client of pc; flags are added to
+ * EXTENDED_STARTUPINFO_PRESENT. Returns 1 with *pi filled (both handles open), or 0 with *err. */
+int pc_spawn(PCON pc, const WCHAR *exe, const char *args, DWORD flags, int null_std, BOOL inherit,
+             PROCESS_INFORMATION *pi, DWORD *err);
 void sess_write(session *s, const void *data, size_t n, const char *tag, int wait_done);
 void sess_close_input(session *s, int wait_done);
 HRESULT sess_resize(session *s, int cols, int rows, LONG64 *t0, LONG64 *t1);
@@ -318,7 +323,11 @@ int probe_query(const char *arm);
 int probe_shutdown(const char *arm);
 int probe_order(const char *arm);
 int probe_duplex(const char *arm);
+int probe_tree(const char *arm);
+int probe_nest(const char *arm);
 int run_owner(void);
+int run_jobworker(void);
+int run_relay(void);
 int run_stdio_inner(void);
 int run_attach_helper(void);
 
