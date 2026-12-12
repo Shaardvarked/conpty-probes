@@ -172,6 +172,7 @@ if ($Kind -eq "session0") {
     }
     $removed = -not (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue)
     $left = @(Get-Process -Name conprobe, conchild, OpenConsole -ErrorAction SilentlyContinue)
+    $leftNames = ($left | ForEach-Object { "{0}:s{1}:{2:o}" -f $_.ProcessName, $_.SessionId, $_.StartTime.ToUniversalTime() }) -join ","
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
     Add-Env ([ordered]@{
             what               = "session0-task"
@@ -182,6 +183,7 @@ if ($Kind -eq "session0") {
             last_task_result   = if ($info) { "0x{0:x8}" -f [int]$info.LastTaskResult } else { $null }
             task_removed       = $removed
             leftover_processes = $left.Count
+            leftover_names     = $leftNames
         })
     $batchExit = if ($doneOk) { 0 } else { 1 }
 } elseif ($Kind -eq "container") {
