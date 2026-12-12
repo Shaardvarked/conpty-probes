@@ -356,8 +356,12 @@ int probe_duplex(const char *arm)
         while (!d.pending && ticks() < end)
             Sleep(1);
         w = dx_write(&d, "b", 1, &err, &pend);
-        ok = pend && w == 1 && wait_rd(&rh, "62", 3000);
-        snprintf(detail, sizeof detail, "read_pending=%d written=%ld err=%lu", pend, w, (unsigned long)err);
+        {
+            int key = w == 1 && wait_rd(&rh, "62", 3000);
+            ok = pend && key;
+            snprintf(detail, sizeof detail, "read_pending=%d written=%ld err=%lu key_read=%d", pend, w,
+                     (unsigned long)err, key);
+        }
         gate("concurrent", ok, detail);
         step = ok ? 2 : step;
     }
