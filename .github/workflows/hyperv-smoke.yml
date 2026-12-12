@@ -1,0 +1,35 @@
+name: hyperv-smoke
+# Whether Hyper-V isolated Windows containers run on the hosted x64 runners, and which older
+# nanoserver images (1809 to 20H2) start; where one does, the kernel32-only smoke test runs inside.
+# See tools/hyperv-smoke.ps1.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: hyperv ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        shell: cmd
+        run: build.cmd
+      - name: Hyper-V isolation
+        shell: pwsh
+        run: ./tools/hyperv-smoke.ps1 -Runner ${{ matrix.runner }} -Out out
+      - name: Upload the public results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hyperv-smoke-${{ matrix.runner }}
+          path: out/public
+          retention-days: 1
+          if-no-files-found: warn
