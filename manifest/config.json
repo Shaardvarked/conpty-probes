@@ -1626,6 +1626,36 @@
       ],
       "about": "Follow-up: cancelhang with the reader starting no read while the main thread is inside CancelSynchronousIo (for any read API)."
     },
+    "fu-scroll-ic": {
+      "probe": "legacy",
+      "set": "render-full",
+      "on_request": true,
+      "repeats": 2,
+      "est_s": 4,
+      "watchdog_s": 120,
+      "claim": "behaviour",
+      "arms": [
+        "scroll-basic-da61-ic",
+        "scroll-basic-da6128-ic",
+        "scroll-fill-da61-ic",
+        "scroll-fill-da6128-ic",
+        "scroll-clipl-da61-ic",
+        "scroll-clipl-da6128-ic",
+        "scroll-clipr-da61-ic",
+        "scroll-clipr-da6128-ic",
+        "scroll-clipt-da61-ic",
+        "scroll-clipt-da6128-ic",
+        "scroll-clipb-da61-ic",
+        "scroll-clipb-da6128-ic",
+        "scroll-clip2-da61-ic",
+        "scroll-clip2-da6128-ic",
+        "scroll-overlap-da61-ic",
+        "scroll-overlap-da6128-ic",
+        "scroll-noop-da61-ic",
+        "scroll-noop-da6128-ic"
+      ],
+      "about": "Follow-up: the rectangular scrolls with PSEUDOCONSOLE_INHERIT_CURSOR (start-up CPR answered), under DA1 replies with and without 28: whether a host that skips the DA1 wait without cursor inheritance then sends DECCRA."
+    },
     "tree": {
       "set": "core",
       "repeats": 2,

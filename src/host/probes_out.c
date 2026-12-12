@@ -184,8 +184,9 @@ int probe_load(const char *arm)
 /* ---------- legacy ---------- */
 
 /* Arms: attr, cursorpos, wcout, fill, cursorinfo, altbuf, altbuf-resize, titlea-inI-outO, titlew,
- * wca-inI-outO, wcw, width-0|graphemes|wcswidth|console, scroll-V-da61|da6128 (V: basic fill clipl
- * clipr clipt clipb clip2 overlap noop). One item per session. */
+ * wca-inI-outO, wcw, width-0|graphemes|wcswidth|console, scroll-V-da61|da6128[-ic] (V: basic fill clipl
+ * clipr clipt clipb clip2 overlap noop; -ic: PSEUDOCONSOLE_INHERIT_CURSOR, the start-up CPR answered). One item
+ * per session. */
 int probe_legacy(const char *arm)
 {
     arm_t a;
@@ -196,7 +197,11 @@ int probe_legacy(const char *arm)
     opts120(&o);
     if (scroll) {
         const char *reply;
-        if (sscanf(arm, "scroll-%15[a-z0-9]-%15s", v, da) != 2)
+        if (sscanf(arm, "scroll-%15[a-z0-9]-%15[a-z0-9]", v, da) != 2)
+            return unsupported("bad arm");
+        if (strcmp(arm + strlen(arm) - 3, "-ic") == 0)
+            o.flags = FLAG_INHERIT_CURSOR;
+        else if (strlen(arm) != 7 + strlen(v) + 1 + strlen(da))
             return unsupported("bad arm");
         reply = strcmp(da, "da6128") == 0 ? "\x1b[?61;4;28c" : "\x1b[?61;4c";
         snprintf(o.start.da1_reply, sizeof o.start.da1_reply, "%s", reply);
