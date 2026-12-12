@@ -158,9 +158,9 @@ static DWORD WINAPI reader_main(LPVOID p)
     resp_action acts[RESP_MAX_ACTIONS];
 
     for (;;) {
-        DWORD n = 0, err;
+        DWORD n = 0, err, want;
         BOOL ok;
-        LONG64 t;
+        LONG64 t, t_sleep = 0, t_read;
         int na, i;
 
         while (InterlockedCompareExchange(&s->reader_pause, 0, 0)) {
@@ -168,10 +168,28 @@ static DWORD WINAPI reader_main(LPVOID p)
             Sleep(1);
         }
         InterlockedExchange(&s->reader_parked, 0);
-        ok = ReadFile(s->out_r, tmp, sizeof tmp, &n, NULL);
+        if (s->read_sleep_ms) {
+            t_sleep = ticks();
+            Sleep(s->read_sleep_ms);
+        }
+        t_read = ticks();
+        want = s->read_cap && s->read_cap < sizeof tmp ? s->read_cap : (DWORD)sizeof tmp;
+        ok = ReadFile(s->out_r, tmp, want, &n, NULL);
 
         err = ok ? 0 : GetLastError();
         t = ticks();
+        if ((s->read_cap || s->read_sleep_ms) && s->nrlog < 200000) {
+            EnterCriticalSection(&s->lock);
+            if (grow((void **)&s->rlog, &s->rlog_cap, s->nrlog + 1, sizeof *s->rlog)) {
+                rlog_t *r = &s->rlog[s->nrlog++];
+                r->req = want;
+                r->got = ok ? n : 0;
+                r->t_sleep = t_sleep;
+                r->t_start = t_read;
+                r->t_end = t;
+            }
+            LeaveCriticalSection(&s->lock);
+        }
         if (!ok) {
             EnterCriticalSection(&s->lock);
             s->eof = 1;
@@ -235,6 +253,8 @@ int sess_open(session *s, const sess_opts *o)
     size.Y = (SHORT)o->rows;
     s->size = size;
     s->flags = o->flags;
+    s->read_cap = o->read_cap;
+    s->read_sleep_ms = o->read_sleep_ms;
     responder_init(&s->resp, o->rows, o->cols);
     s->resp.policy[0] = o->start;
     s->resp.policy[1] = o->app;
@@ -558,7 +578,14 @@ void sess_export(session *s, const char *what)
     EnterCriticalSection(&s->lock);
     rec_begin("output");
     rec_str("what", what);
-    rec_bytes("bytes", s->buf ? s->buf : (const unsigned char *)"", s->len);
+    if (s->export_bytes_cap && s->len > s->export_bytes_cap) {
+        size_t half = s->export_bytes_cap / 2;
+        rec_bytes("bytes", s->buf, half);
+        rec_bytes("tail", s->buf + s->len - half, half);
+        rec_int("bytes_total", (long long)s->len);
+    } else {
+        rec_bytes("bytes", s->buf ? s->buf : (const unsigned char *)"", s->len);
+    }
     rec_int("overflow_bytes", (long long)s->overflow_bytes);
     sb_init(&b);
     sb_puts(&b, "[");
@@ -585,6 +612,22 @@ void sess_export(session *s, const char *what)
         rec_int("export_cap", (long long)s->export_cap);
     }
     rec_end();
+    if (s->nrlog) {
+        sb_init(&b);
+        sb_puts(&b, "[");
+        for (i = 0; i < s->nrlog && i < 20000; i++)
+            sb_printf(&b, "%s[%lu,%lu,%lld,%lld,%lld]", i ? "," : "", (unsigned long)s->rlog[i].req,
+                      (unsigned long)s->rlog[i].got, (long long)s->rlog[i].t_sleep, (long long)s->rlog[i].t_start,
+                      (long long)s->rlog[i].t_end);
+        sb_puts(&b, "]");
+        rec_begin("reads");
+        rec_int("read_cap", s->read_cap);
+        rec_int("read_sleep_ms", s->read_sleep_ms);
+        rec_int("reads_total", (long long)s->nrlog);
+        rec_raw("reads", b.failed ? "null" : b.p);
+        rec_end();
+        sb_free(&b);
+    }
     for (i = 0; i < s->nalog && i < cap; i++) {
         resp_action *a = &s->alog[i].a;
         rec_begin("action");
@@ -712,6 +755,7 @@ int sess_end(session *s)
         free(s->chunks);
         free(s->alog);
         free(s->wlog);
+        free(s->rlog);
         DeleteCriticalSection(&s->lock);
         s->lock_ok = 0;
     }

@@ -41,6 +41,12 @@
  *   inject pid=N plan=ITEMS [burst=1]
  *                      a helper without a console: attaches to process N's console and injects
  *                      input records on BASE-go (see mode_inject)
+ *   load work=lines|overwrite|mixed|region prod=prim|timed|batch [n=N] [sample=1] [acked=1] tok=HEX
+ *                      output under load (see mode_load)
+ *   legacy item=ITEM [incp=N outcp=N]
+ *                      one old-style console call checked with its getter (see mode_legacy)
+ *   reflow kind=main|alt|wide wrap=1|0
+ *                      indexed lines, then snapshots of the console's cells on BASE-snapshot
  *   tree role=R|D|G|N|A cmd=NAME [kids=LETTERS] [goptin=1] [optin=1] [proc=on|off|keep] [reader=1] [attach=PID]
  *                      one process of a process-tree arm, commanded through src/common/tree.h (see
  *                      mode_tree)
@@ -1324,6 +1330,546 @@ static int mode_inject(void)
     }
 }
 
+/* ---------- screen snapshots (load, legacy, reflow) ---------- */
+
+/* Rows from..to of buffer h as UTF-8, trailing blanks trimmed, in records of at most 60 cells:
+ * "snap s=S r=ROW c=CHUNK text=...". Blank rows are not recorded; "snap-end" closes the set. */
+static void snap_rows(HANDLE h, int s, int from, int to)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    WCHAR w[512];
+    char u[256];
+    int r, nonblank = 0;
+
+    if (!GetConsoleScreenBufferInfo(h, &bi)) {
+        emit(1, "snap-end s=%d ok=0 err=%lu", s, (unsigned long)GetLastError());
+        return;
+    }
+    if (to >= bi.dwSize.Y)
+        to = bi.dwSize.Y - 1;
+    for (r = from; r <= to; r++) {
+        DWORD got = 0, width = (DWORD)(bi.dwSize.X < 512 ? bi.dwSize.X : 512), c;
+        COORD at;
+        int len;
+        at.X = 0;
+        at.Y = (SHORT)r;
+        if (!ReadConsoleOutputCharacterW(h, w, width, at, &got)) {
+            emit(1, "snap s=%d r=%d err=%lu", s, r, (unsigned long)GetLastError());
+            continue;
+        }
+        len = (int)got;
+        while (len > 0 && w[len - 1] == L' ')
+            len--;
+        if (!len)
+            continue;
+        nonblank++;
+        for (c = 0; (int)c * 60 < len; c++) {
+            int m = len - (int)c * 60 < 60 ? len - (int)c * 60 : 60, k;
+            k = WideCharToMultiByte(CP_UTF8, 0, w + c * 60, m, u, (int)sizeof u - 1, NULL, NULL);
+            u[k > 0 ? k : 0] = 0;
+            emit(1, "snap s=%d r=%d c=%lu n=%d text=%s", s, r, (unsigned long)c, m, u);
+        }
+    }
+    emit(1, "snap-end s=%d ok=1 window=%d,%d,%d,%d buffer=%dx%d cursor=%d,%d nonblank=%d", s, bi.srWindow.Left,
+         bi.srWindow.Top, bi.srWindow.Right, bi.srWindow.Bottom, bi.dwSize.X, bi.dwSize.Y, bi.dwCursorPosition.X,
+         bi.dwCursorPosition.Y, nonblank);
+}
+
+static void hex16(char *out, size_t cap, const WCHAR *w, int n)
+{
+    size_t k = 0;
+    int i;
+    out[0] = 0;
+    for (i = 0; i < n && k + 6 < cap; i++)
+        k += (size_t)snprintf(out + k, cap - k, "%s%04x", i ? "." : "", (unsigned)w[i]);
+}
+
+/* ---------- load: output under load (plan §5.6) ---------- */
+
+/* load work=lines|overwrite|mixed|region prod=prim|timed|batch [n=N] [sample=1] [acked=1] tok=HEX
+ * Items: lines "L00001 abc...0123" CRLF; overwrite CR "C00001:" and eight letters, letter j of state
+ * i being 'A' + (7i + 3j) mod 26; mixed "M0001" with CJK, a combining mark, an emoji and Greek;
+ * region CUP to row 3 + i mod 20 and "Rrr-iiiii". READY, then on BASE-go writes the workload as fast as the console takes it (one item per
+ * WriteFile; batch: 64 per WriteFile; acked: waits for BASE-go after each item), then the final
+ * marker <<LOAD-END-tok>>. prim keeps counters only; timed also times every write into a
+ * preallocated array and publishes a histogram and the slowest writes at the end. sample=1 reads
+ * the console's own last rows after the marker. Exit 0. */
+static int mode_load(void)
+{
+    const char *work = arg("work", "lines"), *prod = arg("prod", "prim"), *tok = arg("tok", "0");
+    int timed = strcmp(prod, "timed") == 0, per = strcmp(prod, "batch") == 0 ? 64 : 1;
+    int acked = strcmp(arg("acked", "0"), "1") == 0, sample = strcmp(arg("sample", "0"), "1") == 0;
+    int n = atoi(arg("n", "0")), i, fails = 0, first_fail = -1, nw = 0, acks_missed = 0, k;
+    DWORD first_err = 0;
+    unsigned long long bytes = 0;
+    LONG64 *wt = NULL;
+    LARGE_INTEGER t0, t1, m0, m1, q0, q1, f;
+    char *buf, line[160], fin[64];
+    HANDLE go = open_ev("go");
+    BOOL ok;
+
+    if (!n)
+        n = strcmp(work, "mixed") == 0 ? 1000 : strcmp(work, "region") == 0 ? 2000 : 10000;
+    vt_on(line, sizeof line);
+    buf = (char *)malloc((size_t)per * 160 + 1);
+    if (timed)
+        wt = (LONG64 *)calloc((size_t)n / per + 2, sizeof *wt);
+    if (!buf || (timed && !wt) || !go) {
+        emit(1, "load-setup-failed");
+        return 3;
+    }
+    emit(1, "READY load work=%s prod=%s n=%d per=%d acked=%d", work, prod, n, per, acked);
+    WaitForSingleObject(go, 15000);
+    QueryPerformanceCounter(&t0);
+    for (i = 0; i < n;) {
+        size_t len = 0;
+        DWORD w = 0;
+        for (k = 0; k < per && i < n; k++, i++) {
+            if (strcmp(work, "overwrite") == 0) {
+                /* every letter differs from the previous state's, so each state repaints all eight */
+                int j;
+                len += (size_t)sprintf(buf + len, "\rC%05d:", i + 1);
+                for (j = 0; j < 8; j++)
+                    buf[len++] = (char)('A' + ((i + 1) * 7 + j * 3) % 26);
+                buf[len] = 0;
+            }
+            else if (strcmp(work, "mixed") == 0)
+                len += (size_t)sprintf(buf + len, "M%04d ab\xe6\xbc\xa2\xe5\xad\x97" "cd e\xcc\x81 \xf0\x9f\x98\x80 "
+                                                  "\xce\xb1\xce\xb2 end\r\n", i + 1);
+            else if (strcmp(work, "region") == 0)
+                len += (size_t)sprintf(buf + len, "\x1b[%d;1HR%02d-%05d", 3 + i % 20, i % 20, i + 1);
+            else
+                len += (size_t)sprintf(buf + len, "L%05d abcdefghijklmnopqrstuvwxyz0123\r\n", i + 1);
+        }
+        if (timed)
+            QueryPerformanceCounter(&q0);
+        ok = WriteFile(con_out, buf, (DWORD)len, &w, NULL);
+        if (timed) {
+            QueryPerformanceCounter(&q1);
+            wt[nw] = q1.QuadPart - q0.QuadPart;
+        }
+        nw++;
+        bytes += w;
+        if ((!ok || w != len) && !fails++) {
+            first_fail = i;
+            first_err = ok ? 0 : GetLastError();
+        }
+        if (acked && WaitForSingleObject(go, 2000) != WAIT_OBJECT_0)
+            acks_missed++;
+    }
+    QueryPerformanceCounter(&t1);
+    snprintf(fin, sizeof fin, "\r\n<<LOAD-END-%s>>\r\n", tok);
+    QueryPerformanceCounter(&m0);
+    ok = WriteFile(con_out, fin, (DWORD)strlen(fin), (DWORD *)&k, NULL);
+    QueryPerformanceCounter(&m1);
+    emit(1, "load done writes=%d bytes=%llu fails=%d first_fail=%d first_err=%lu acks_missed=%d t0=%lld t1=%lld "
+            "marker_ok=%d m0=%lld m1=%lld",
+         nw, bytes, fails, first_fail, (unsigned long)first_err, acks_missed, t0.QuadPart, t1.QuadPart, ok,
+         m0.QuadPart, m1.QuadPart);
+    if (timed) {
+        int hist[24], b, top[8];
+        char h[200];
+        size_t hl = 0;
+        QueryPerformanceFrequency(&f);
+        memset(hist, 0, sizeof hist);
+        for (b = 0; b < 8; b++)
+            top[b] = -1;
+        for (i = 0; i < nw; i++) {
+            LONG64 us = wt[i] * 1000000 / f.QuadPart;
+            for (b = 0; b < 23 && (1LL << b) <= us; b++)
+                ;
+            hist[b]++;
+            for (b = 0; b < 8; b++)
+                if (top[b] < 0 || wt[i] > wt[top[b]]) {
+                    memmove(top + b + 1, top + b, (size_t)(7 - b) * sizeof *top);
+                    top[b] = i;
+                    break;
+                }
+        }
+        for (b = 0; b < 24; b++)
+            hl += (size_t)snprintf(h + hl, sizeof h - hl, "%s%d", b ? "," : "", hist[b]);
+        emit(1, "load hist-us-log2 %s", h);
+        for (b = 0; b < 8 && top[b] >= 0; b++)
+            emit(1, "load slow i=%d us=%lld", top[b], wt[top[b]] * 1000000 / f.QuadPart);
+    }
+    if (sample) {
+        CONSOLE_SCREEN_BUFFER_INFO bi;
+        if (GetConsoleScreenBufferInfo(con_out, &bi))
+            snap_rows(con_out, 0, bi.dwCursorPosition.Y > 3 ? bi.dwCursorPosition.Y - 3 : 0, bi.dwCursorPosition.Y);
+        if (strcmp(work, "region") == 0)
+            snap_rows(con_out, 1, 2, 22);
+    }
+    Sleep(200);
+    return 0;
+}
+
+/* ---------- legacy: old-style console calls (plan §5.7) ---------- */
+
+static void read_cells(HANDLE h, int x, int y, int n, char *out, size_t cap)
+{
+    WCHAR w[64];
+    DWORD got = 0;
+    COORD at;
+    at.X = (SHORT)x;
+    at.Y = (SHORT)y;
+    if (n > 64)
+        n = 64;
+    if (!ReadConsoleOutputCharacterW(h, w, (DWORD)n, at, &got)) {
+        snprintf(out, cap, "err%lu", (unsigned long)GetLastError());
+        return;
+    }
+    hex16(out, cap, w, (int)got);
+}
+
+static void legacy_scroll(const char *v)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    SMALL_RECT src = {4, 2, 12, 5}, clip;
+    COORD dst = {1, 7};
+    CHAR_INFO fill;
+    int W = 120, H = 50, use_clip = 0, i;
+    char line[128];
+    BOOL ok;
+
+    if (GetConsoleScreenBufferInfo(con_out, &bi)) {
+        W = bi.srWindow.Right - bi.srWindow.Left + 1;
+        H = bi.srWindow.Bottom - bi.srWindow.Top + 1;
+    }
+    out("\x1b[H");
+    for (i = 0; i < 20; i++) {
+        snprintf(line, sizeof line, "r%02d ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\r\n", i);
+        out(line);
+    }
+    fill.Char.UnicodeChar = L'#';
+    fill.Attributes = FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
+    if (strcmp(v, "fill") == 0) {
+        src.Left = 0, src.Top = 0, src.Right = (SHORT)(W - 1), src.Bottom = (SHORT)(H - 1);
+        dst.X = 0, dst.Y = (SHORT)-H;
+        fill.Char.UnicodeChar = L' ';
+    } else if (strcmp(v, "clipl") == 0) {
+        dst.X = -3;
+    } else if (strcmp(v, "clipr") == 0) {
+        dst.X = (SHORT)(W - 5);
+    } else if (strcmp(v, "clipt") == 0) {
+        dst.Y = -2;
+    } else if (strcmp(v, "clipb") == 0) {
+        dst.Y = (SHORT)(H - 2);
+    } else if (strcmp(v, "clip2") == 0) {
+        src.Left = 0, src.Right = 30;
+        clip.Left = 5, clip.Top = 0, clip.Right = 20, clip.Bottom = (SHORT)(H - 1);
+        dst.X = 3, dst.Y = 8;
+        use_clip = 1;
+    } else if (strcmp(v, "overlap") == 0) {
+        src.Right = 20, src.Bottom = 9;
+        dst.X = 6, dst.Y = 4;
+    } else if (strcmp(v, "noop") == 0) {
+        dst.X = 4, dst.Y = 2;
+    }
+    snap_rows(con_out, 0, 0, 21);
+    set_raw_input();
+    emit(1, "READY legacy scroll=%s", v);
+    {
+        char seen[16] = "";
+        DWORD start = GetTickCount();
+        int got = 0;
+        while (!got && GetTickCount() - start < 10000) {
+            WCHAR w[16];
+            DWORD n = 0, k;
+            if (WaitForSingleObject(con_in, 100) != WAIT_OBJECT_0 || !ReadConsoleW(con_in, w, 16, &n, NULL))
+                continue;
+            for (k = 0; k < n; k++) {
+                size_t l = strlen(seen);
+                if (l >= sizeof seen - 1) {
+                    memmove(seen, seen + 1, l);
+                    l--;
+                }
+                seen[l] = (char)(w[k] < 128 ? w[k] : '?');
+                seen[l + 1] = 0;
+                got |= strstr(seen, "ZQ7") != NULL;
+            }
+        }
+        emit(1, "token seen=%d", got);
+    }
+    ok = ScrollConsoleScreenBufferW(con_out, &src, use_clip ? &clip : NULL, dst, &fill);
+    emit(1, "scrolled v=%s ok=%d err=%lu src=%d,%d,%d,%d dst=%d,%d clip=%d", v, ok, (unsigned long)(ok ? 0 : GetLastError()),
+         src.Left, src.Top, src.Right, src.Bottom, dst.X, dst.Y, use_clip);
+    Sleep(300);
+    snap_rows(con_out, 1, 0, H - 1);
+    out("\x1b[23;1H<<SCROLLED>>\r\n");
+}
+
+static int mode_legacy(void)
+{
+    const char *it = arg("item", "attr");
+    char line[160], hx[400];
+    int i;
+
+    vt_on(line, sizeof line);
+    if (strncmp(it, "scroll-", 7) == 0) {
+        legacy_scroll(it + 7);
+        Sleep(300);
+        return 0;
+    }
+    if (strcmp(it, "attr") == 0) {
+        static const WORD at[] = {0x07, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+                                  0x0E, 0x0F, 0x70, 0x1F, 0x4E, 0x07 | COMMON_LVB_REVERSE_VIDEO,
+                                  0x07 | COMMON_LVB_UNDERSCORE, 0x07 | COMMON_LVB_GRID_HORIZONTAL, 0x07};
+        for (i = 0; i < (int)(sizeof at / sizeof *at); i++) {
+            COORD c;
+            WORD rd[3] = {0, 0, 0};
+            DWORD got = 0, wr = 0;
+            BOOL s1, s2, s3;
+            WCHAR t[8];
+            c.X = 0;
+            c.Y = (SHORT)(1 + i);
+            s1 = SetConsoleCursorPosition(con_out, c);
+            s2 = SetConsoleTextAttribute(con_out, at[i]);
+            swprintf(t, 8, L"A%02d", i);
+            WriteConsoleW(con_out, t, 3, &wr, NULL);
+            s3 = ReadConsoleOutputAttribute(con_out, rd, 3, c, &got);
+            emit(1, "attr k=%d set=0x%x pos_ok=%d set_ok=%d read_ok=%d read=0x%x,0x%x,0x%x", i, at[i], s1, s2, s3, rd[0],
+                 rd[1], rd[2]);
+        }
+        SetConsoleTextAttribute(con_out, 0x07);
+    } else if (strcmp(it, "cursorpos") == 0) {
+        static const short pos[][2] = {{0, 0}, {10, 5}, {119, 49}, {60, 25}, {0, 49}, {119, 0}, {120, 10}, {5, 50}, {5, 5}};
+        for (i = 0; i < (int)(sizeof pos / sizeof *pos); i++) {
+            COORD c;
+            CONSOLE_SCREEN_BUFFER_INFO bi;
+            BOOL ok, gi;
+            DWORD err, wr = 0;
+            WCHAR t[4];
+            c.X = pos[i][0];
+            c.Y = pos[i][1];
+            ok = SetConsoleCursorPosition(con_out, c);
+            err = ok ? 0 : GetLastError();
+            gi = GetConsoleScreenBufferInfo(con_out, &bi);
+            t[0] = L'P';
+            t[1] = (WCHAR)(L'0' + i);
+            WriteConsoleW(con_out, t, 2, &wr, NULL);
+            read_cells(con_out, c.X, c.Y, 2, hx, sizeof hx);
+            emit(1, "cursorpos k=%d x=%d y=%d ok=%d err=%lu info_ok=%d cursor=%d,%d cells=%s", i, c.X, c.Y, ok,
+                 (unsigned long)err, gi, gi ? bi.dwCursorPosition.X : -1, gi ? bi.dwCursorPosition.Y : -1, hx);
+        }
+    } else if (strcmp(it, "wcout") == 0) {
+        CHAR_INFO b[3][12], rb[3][12];
+        COORD bs = {12, 3}, bc = {0, 0};
+        SMALL_RECT r = {5, 5, 16, 7}, rr = {5, 5, 16, 7}, r2 = {115, 48, 126, 50};
+        BOOL ok, ok2, ok3;
+        int x, y, mism = 0;
+        for (y = 0; y < 3; y++)
+            for (x = 0; x < 12; x++) {
+                b[y][x].Char.UnicodeChar = (WCHAR)(L'a' + (y * 12 + x) % 26);
+                b[y][x].Attributes = (WORD)(((y * 12 + x) % 15 + 1) | (y == 1 ? BACKGROUND_BLUE : 0));
+            }
+        ok = WriteConsoleOutputW(con_out, &b[0][0], bs, bc, &r);
+        ok2 = ReadConsoleOutputW(con_out, &rb[0][0], bs, bc, &rr);
+        for (y = 0; y < 3; y++)
+            for (x = 0; x < 12; x++)
+                mism += ok2 && (rb[y][x].Char.UnicodeChar != b[y][x].Char.UnicodeChar ||
+                                rb[y][x].Attributes != b[y][x].Attributes);
+        emit(1, "wcout ok=%d rect=%d,%d,%d,%d read_ok=%d read_rect=%d,%d,%d,%d mismatches=%d", ok, r.Left, r.Top, r.Right,
+             r.Bottom, ok2, rr.Left, rr.Top, rr.Right, rr.Bottom, mism);
+        ok3 = WriteConsoleOutputW(con_out, &b[0][0], bs, bc, &r2);
+        emit(1, "wcout-clipped ok=%d err=%lu rect=%d,%d,%d,%d", ok3, (unsigned long)(ok3 ? 0 : GetLastError()), r2.Left,
+             r2.Top, r2.Right, r2.Bottom);
+    } else if (strcmp(it, "fill") == 0) {
+        COORD c = {3, 8}, c2 = {100, 10};
+        DWORD n1 = 0, n2 = 0, n3 = 0;
+        WORD rd[32];
+        DWORD got = 0;
+        BOOL a1 = FillConsoleOutputCharacterW(con_out, L'F', 30, c, &n1);
+        BOOL a2 = FillConsoleOutputAttribute(con_out, 0x1E, 30, c, &n2);
+        BOOL a3;
+        read_cells(con_out, 2, 8, 32, hx, sizeof hx);
+        a3 = ReadConsoleOutputAttribute(con_out, rd, 32, (COORD){2, 8}, &got);
+        emit(1, "fill char_ok=%d n=%lu attr_ok=%d n=%lu cells=%s", a1, (unsigned long)n1, a2, (unsigned long)n2, hx);
+        emit(1, "fill attrs_ok=%d first=0x%x inside=0x%x last=0x%x after=0x%x", a3, rd[0], rd[1], rd[30], rd[31]);
+        a1 = FillConsoleOutputCharacterW(con_out, L'G', 50, c2, &n3);
+        read_cells(con_out, 100, 10, 20, hx, sizeof hx);
+        emit(1, "fill-wrap ok=%d n=%lu row10=%s", a1, (unsigned long)n3, hx);
+        read_cells(con_out, 0, 11, 32, hx, sizeof hx);
+        emit(1, "fill-wrap row11=%s", hx);
+    } else if (strcmp(it, "cursorinfo") == 0) {
+        CONSOLE_CURSOR_INFO ci, back;
+        BOOL g0 = GetConsoleCursorInfo(con_out, &ci), s1, g1, s2, g2;
+        emit(1, "cursorinfo before ok=%d size=%lu visible=%d", g0, (unsigned long)ci.dwSize, ci.bVisible);
+        ci.bVisible = FALSE;
+        ci.dwSize = 25;
+        s1 = SetConsoleCursorInfo(con_out, &ci);
+        g1 = GetConsoleCursorInfo(con_out, &back);
+        emit(1, "cursorinfo hide set_ok=%d get_ok=%d size=%lu visible=%d", s1, g1, (unsigned long)back.dwSize, back.bVisible);
+        out("hidden\r\n");
+        Sleep(300);
+        ci.bVisible = TRUE;
+        ci.dwSize = 100;
+        s2 = SetConsoleCursorInfo(con_out, &ci);
+        g2 = GetConsoleCursorInfo(con_out, &back);
+        emit(1, "cursorinfo show set_ok=%d get_ok=%d size=%lu visible=%d", s2, g2, (unsigned long)back.dwSize, back.bVisible);
+        out("shown\r\n");
+    } else if (strncmp(it, "altbuf", 6) == 0) {
+        HANDLE alt = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                               CONSOLE_TEXTMODE_BUFFER, NULL);
+        HANDLE fresh, fresh2;
+        DWORD wr = 0;
+        char a[300], b[300], c[300];
+        BOOL s1, s2;
+        out("\x1b[HMAIN-ROW0\r\n");
+        if (alt == INVALID_HANDLE_VALUE) {
+            emit(1, "altbuf create-failed err=%lu", (unsigned long)GetLastError());
+            return 3;
+        }
+        WriteConsoleOutputCharacterW(alt, L"ALT-ROW0", 8, (COORD){0, 0}, &wr);
+        s1 = SetConsoleActiveScreenBuffer(alt);
+        emit(1, "altbuf activate-alt ok=%d err=%lu", s1, (unsigned long)(s1 ? 0 : GetLastError()));
+        Sleep(300);
+        fresh = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                            OPEN_EXISTING, 0, NULL);
+        read_cells(fresh, 0, 0, 9, a, sizeof a);
+        WriteConsoleOutputCharacterW(fresh, L"FRESH-W", 7, (COORD){0, 1}, &wr);
+        read_cells(alt, 0, 1, 7, b, sizeof b);
+        read_cells(con_out, 0, 1, 7, c, sizeof c);
+        emit(1, "altbuf fresh_ok=%d fresh_row0=%s alt_row1=%s main_row1=%s", fresh != INVALID_HANDLE_VALUE, a, b, c);
+        if (strcmp(it, "altbuf-resize") == 0) {
+            HANDLE go = open_ev("go");
+            CONSOLE_SCREEN_BUFFER_INFO bi;
+            emit(1, "READY alt");
+            if (go)
+                WaitForSingleObject(go, 10000);
+            Sleep(300);
+            if (GetConsoleScreenBufferInfo(alt, &bi))
+                emit(1, "altbuf alt-info buffer=%dx%d window=%d,%d,%d,%d", bi.dwSize.X, bi.dwSize.Y, bi.srWindow.Left,
+                     bi.srWindow.Top, bi.srWindow.Right, bi.srWindow.Bottom);
+            if (GetConsoleScreenBufferInfo(con_out, &bi))
+                emit(1, "altbuf main-info buffer=%dx%d window=%d,%d,%d,%d", bi.dwSize.X, bi.dwSize.Y, bi.srWindow.Left,
+                     bi.srWindow.Top, bi.srWindow.Right, bi.srWindow.Bottom);
+        }
+        s2 = SetConsoleActiveScreenBuffer(con_out);
+        Sleep(300);
+        fresh2 = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                             OPEN_EXISTING, 0, NULL);
+        read_cells(fresh2, 0, 0, 9, a, sizeof a);
+        read_cells(con_out, 0, 0, 9, b, sizeof b);
+        emit(1, "altbuf back ok=%d fresh_row0=%s main_row0=%s", s2, a, b);
+        snap_rows(con_out, 0, 0, 3);
+    } else if (strncmp(it, "title", 5) == 0 || strcmp(it, "wca") == 0 || strcmp(it, "wcw") == 0) {
+        UINT in = (UINT)atoi(arg("incp", "0")), oc = (UINT)atoi(arg("outcp", "0"));
+        BOOL c1 = in ? SetConsoleCP(in) : TRUE, c2 = oc ? SetConsoleOutputCP(oc) : TRUE, ok;
+        static const char bytes[] = "XA-\xC3\xA9-\xE9-\x80-end";
+        WCHAR tw[64];
+        DWORD wr = 0, nt;
+        emit(1, "cp in_set=%d out_set=%d in=%u out=%u", c1, c2, GetConsoleCP(), GetConsoleOutputCP());
+        if (strcmp(it, "titlea") == 0 || strcmp(it, "titlew") == 0) {
+            char ta[64];
+            ok = strcmp(it, "titlea") == 0 ? SetConsoleTitleA(bytes) : SetConsoleTitleW(L"XW-\x00e9-\x20ac-end");
+            nt = GetConsoleTitleW(tw, 64);
+            hex16(hx, sizeof hx, tw, (int)nt);
+            emit(1, "title set_ok=%d err=%lu w=%s", ok, (unsigned long)(ok ? 0 : GetLastError()), hx);
+            nt = GetConsoleTitleA(ta, sizeof ta);
+            {
+                char h2[200];
+                size_t k = 0;
+                DWORD j;
+                for (j = 0; j < nt && k + 4 < sizeof h2; j++)
+                    k += (size_t)snprintf(h2 + k, sizeof h2 - k, "%02x", (unsigned char)ta[j]);
+                h2[k] = 0;
+                emit(1, "title a=%s", h2);
+            }
+            Sleep(400);
+        } else {
+            COORD c = {0, 2};
+            SetConsoleCursorPosition(con_out, c);
+            ok = strcmp(it, "wca") == 0 ? WriteConsoleA(con_out, bytes, (DWORD)strlen(bytes), &wr, NULL)
+                                        : WriteConsoleW(con_out, L"XW-\x00e9-\x20ac-end", 11, &wr, NULL);
+            read_cells(con_out, 0, 2, 16, hx, sizeof hx);
+            emit(1, "write ok=%d written=%lu err=%lu cells=%s", ok, (unsigned long)wr,
+                 (unsigned long)(ok ? 0 : GetLastError()), hx);
+        }
+    } else if (strcmp(it, "width") == 0) {
+        static const WCHAR i0[] = {0x6f22, 0}, i1[] = {0x03b1, 0}, i2[] = {0xD83D, 0xDE00, 0},
+                           i3[] = {0xD83D, 0xDC4D, 0xD83C, 0xDFFD, 0}, i4[] = {L'e', 0x0301, 0},
+                           i5[] = {0xD83C, 0xDDFA, 0xD83C, 0xDDF8, 0},
+                           i6[] = {0xD83D, 0xDC68, 0x200D, 0xD83D, 0xDC69, 0x200D, 0xD83D, 0xDC67, 0},
+                           i7[] = {0x2500, 0}, i8[] = {0xFF21, 0};
+        static const WCHAR *items[] = {i0, i1, i2, i3, i4, i5, i6, i7, i8};
+        for (i = 0; i < 9; i++) {
+            COORD c;
+            CONSOLE_SCREEN_BUFFER_INFO bi;
+            DWORD wr = 0;
+            BOOL ok, gi;
+            c.X = 0;
+            c.Y = (SHORT)(2 + i);
+            SetConsoleCursorPosition(con_out, c);
+            ok = WriteConsoleW(con_out, items[i], (DWORD)wcslen(items[i]), &wr, NULL);
+            gi = GetConsoleScreenBufferInfo(con_out, &bi);
+            read_cells(con_out, 0, 2 + i, 10, hx, sizeof hx);
+            emit(1, "width k=%d ok=%d units=%u x=%d cells=%s", i, ok, (unsigned)wcslen(items[i]),
+                 gi ? bi.dwCursorPosition.X : -1, hx);
+        }
+    } else {
+        emit(1, "unknown-item %s", it);
+        return 2;
+    }
+    out("\r\n<<LEGACY-END>>\r\n");
+    Sleep(300);
+    return 0;
+}
+
+/* ---------- reflow: the console's cells across resizes (plan §5.9) ---------- */
+
+/* reflow kind=main|alt|wide wrap=1|0
+ * Writes eight hard-broken lines of indexed characters (line k: "kk:" then "abc...789" cycling,
+ * lengths 10, 60, 119, 120, 121, 180, 250, 30; wide: every fifth character is U+6F22) with the
+ * console's wrap-at-EOL mode set by wrap; alt: inside the VT alternate screen. READY; then each
+ * BASE-snapshot records a snapshot (snap_rows), BASE-go leaves the alternate screen, BASE-stop
+ * exits 0. */
+static int mode_reflow(void)
+{
+    static const int lens[] = {10, 60, 119, 120, 121, 180, 250, 30};
+    static const char cyc[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    const char *kind = arg("kind", "main");
+    int wrap = strcmp(arg("wrap", "1"), "1") == 0, wide = strcmp(kind, "wide") == 0, k, i, s = 0;
+    char line[1200];
+    DWORD m = 0;
+    BOOL got, set;
+    HANDLE ev[3];
+
+    vt_on(line, sizeof line);
+    got = GetConsoleMode(con_out, &m);
+    set = SetConsoleMode(con_out, wrap ? m | ENABLE_WRAP_AT_EOL_OUTPUT : m & ~(DWORD)ENABLE_WRAP_AT_EOL_OUTPUT);
+    emit(1, "reflow wrap=%d get_ok=%d before=0x%lx set_ok=%d", wrap, got, (unsigned long)m, set);
+    if (strcmp(kind, "alt") == 0)
+        out("\x1b[?1049h");
+    out("\x1b[H");
+    for (k = 0; k < 8; k++) {
+        size_t len = (size_t)sprintf(line, "%02d:", k);
+        for (i = 3; i < lens[k]; i++) {
+            if (wide && i % 5 == 0)
+                len += (size_t)sprintf(line + len, "\xe6\xbc\xa2");
+            else
+                line[len++] = cyc[i % 36];
+        }
+        line[len++] = '\r';
+        line[len++] = '\n';
+        line[len] = 0;
+        out(line);
+    }
+    ev[0] = open_ev("snapshot");
+    ev[1] = open_ev("go");
+    ev[2] = open_ev("stop");
+    emit(1, "READY reflow kind=%s", kind);
+    for (;;) {
+        DWORD w = ev[0] && ev[1] && ev[2] ? WaitForMultipleObjects(3, ev, FALSE, 60000) : WAIT_FAILED;
+        if (w == WAIT_OBJECT_0)
+            snap_rows(con_out, s++, 0, 59);
+        else if (w == WAIT_OBJECT_0 + 1) {
+            out("\x1b[?1049l");
+            emit(1, "reflow left-alt");
+        } else
+            return 0;
+    }
+}
+
 /* ---------- tree: lifetime, process groups, jobs (see src/common/tree.h) ---------- */
 
 static char tree_role = 'R';
@@ -1586,6 +2132,12 @@ int main(int argc, char **argv)
     open_console();
     if (strcmp(mode, "tree") == 0)
         return mode_tree();
+    if (strcmp(mode, "load") == 0)
+        return mode_load();
+    if (strcmp(mode, "legacy") == 0)
+        return mode_legacy();
+    if (strcmp(mode, "reflow") == 0)
+        return mode_reflow();
     if (strcmp(mode, "short") == 0) {
         out_logged("SHORT-MARKER", "SHORT-MARKER\r\n");
         return 0;

@@ -138,6 +138,11 @@ typedef struct {
 } chunk_t;
 
 typedef struct {
+    DWORD req, got;               /* bytes asked for, bytes returned */
+    LONG64 t_sleep, t_start, t_end; /* sleep began (0: none), read began, read returned */
+} rlog_t;
+
+typedef struct {
     LONG64 t_queued, t_start, t_end;
     size_t n, written;
     BOOL ok;
@@ -212,6 +217,15 @@ typedef struct {
     const WCHAR *exe;
     DWORD spawn_flags; /* added to sess_spawn's creation flags; with CREATE_SUSPENDED, pi.hThread is kept */
 
+    /* reader schedule (sess_opts): reads of read_cap bytes, each after a read_sleep_ms sleep; with
+     * either set, every read is logged (rlog) */
+    DWORD read_cap, read_sleep_ms;
+    rlog_t *rlog;
+    size_t nrlog, rlog_cap;
+    /* sess_export: when nonzero and the output is longer, only its first and last
+     * export_bytes_cap / 2 bytes are exported (bytes, tail), with bytes_total */
+    size_t export_bytes_cap;
+
     /* close */
     int closed;
     LONG64 t_close_start, t_close_end;
@@ -225,6 +239,7 @@ typedef struct {
     phase_policy start, app;
     int use_asuser;
     HANDLE token;
+    DWORD read_cap, read_sleep_ms; /* the reader schedule (0, 0: 16 KiB reads, no sleep, no log) */
 } sess_opts;
 
 void sess_default_opts(sess_opts *o);
@@ -325,6 +340,9 @@ int probe_order(const char *arm);
 int probe_duplex(const char *arm);
 int probe_tree(const char *arm);
 int probe_nest(const char *arm);
+int probe_load(const char *arm);
+int probe_legacy(const char *arm);
+int probe_resize(const char *arm);
 int run_owner(void);
 int run_jobworker(void);
 int run_relay(void);
