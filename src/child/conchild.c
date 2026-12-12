@@ -802,12 +802,39 @@ static DWORD read_mode_bits(const char *mode, DWORD dflt)
     return dflt;
 }
 
+static size_t unhex(const char *h, unsigned char *out, size_t cap)
+{
+    size_t n = 0;
+    while (h[0] && h[1] && n < cap) {
+        unsigned v = 0;
+        int i;
+        for (i = 0; i < 2; i++) {
+            char c = h[i];
+            v = v * 16 + (unsigned)(c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0);
+        }
+        out[n++] = (unsigned char)v;
+        h += 2;
+    }
+    return n;
+}
+
+static void emit_cursor(const char *what)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    BOOL ok = GetConsoleScreenBufferInfo(con_out, &bi);
+    emit(1, "cursor %s ok=%d x=%d y=%d w=%d h=%d top=%d", what, ok, ok ? bi.dwCursorPosition.X : -1,
+         ok ? bi.dwCursorPosition.Y : -1, ok ? bi.srWindow.Right - bi.srWindow.Left + 1 : -1,
+         ok ? bi.srWindow.Bottom - bi.srWindow.Top + 1 : -1, ok ? bi.srWindow.Top : -1);
+}
+
 /* read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt
- *      [regime=pend|queue] [cp=65001|keep] [cap=N]
+ *      [regime=pend|queue] [cp=65001|keep] [cap=N] [vtout=1] [qhex=HEX]
  * A reader thread records every read (rd, with rx or ev detail). In regime pend it re-enters the
  * read as soon as one returns, so a read is always pending when the host writes; in regime queue
  * it does one read per BASE-go. BASE-challenge cancels the pending read with CancelSynchronousIo
- * (only the cancellation arms use it); BASE-stop records the totals and exits. */
+ * (only the cancellation arms use it); BASE-stop records the totals and exits. vtout=1 sets UTF-8
+ * output with VT processing. On each BASE-snapshot the child records its cursor, writes the qhex
+ * bytes (if any) to its output, checks the write and records the cursor again. */
 static int mode_read(void)
 {
     const char *apis = arg("api", "readfile"), *mode = arg("mode", "raw"), *regime = arg("regime", "pend");
@@ -816,7 +843,9 @@ static int mode_read(void)
     UINT cp0 = GetConsoleCP(), ocp0 = GetConsoleOutputCP();
     BOOL got, set, cpset = TRUE;
     static reader_t r;
-    HANDLE ev[2], thread;
+    HANDLE ev[3], thread;
+    unsigned char q[256];
+    size_t nq;
 
     memset(&r, 0, sizeof r);
     r.api = strcmp(apis, "readconsole") == 0 ? API_READCONSOLE
@@ -831,6 +860,16 @@ static int mode_read(void)
     r.go = open_ev("go");
     if (strcmp(cps, "keep") != 0)
         cpset = SetConsoleCP((UINT)atoi(cps));
+    if (atoi(arg("vtout", "0"))) {
+        DWORD om = 0, oa = 0;
+        BOOL ocp = SetConsoleOutputCP(65001), og = GetConsoleMode(con_out, &om), os;
+        os = SetConsoleMode(con_out, om | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        GetConsoleMode(con_out, &oa);
+        emit(1, "outmode get_ok=%d default=0x%lx set_ok=%d err=%lu after=0x%lx ocp_ok=%d ocp=%u", og,
+             (unsigned long)om, os, (unsigned long)(os ? 0 : GetLastError()), (unsigned long)oa, ocp,
+             GetConsoleOutputCP());
+    }
+    nq = unhex(arg("qhex", ""), q, sizeof q);
     got = GetConsoleMode(con_in, &dflt);
     want = read_mode_bits(mode, dflt);
     set = SetConsoleMode(con_in, want);
@@ -843,7 +882,8 @@ static int mode_read(void)
     SetConsoleCtrlHandler(on_ctrl, TRUE);
     ev[0] = open_ev("stop");
     ev[1] = open_ev("challenge");
-    if (!r.buf || !r.go || !ev[0] || !ev[1]) {
+    ev[2] = open_ev("snapshot");
+    if (!r.buf || !r.go || !ev[0] || !ev[1] || !ev[2]) {
         emit(1, "read-setup-failed err=%lu", (unsigned long)GetLastError());
         return 11;
     }
@@ -854,7 +894,21 @@ static int mode_read(void)
     }
     emit(1, "READY read");
     for (;;) {
-        DWORD w = WaitForMultipleObjects(2, ev, FALSE, 300000);
+        DWORD w = WaitForMultipleObjects(3, ev, FALSE, 300000);
+        if (w == WAIT_OBJECT_0 + 2) {
+            LARGE_INTEGER t0, t1;
+            DWORD wr = 0;
+            BOOL ok = TRUE;
+            emit_cursor("before");
+            QueryPerformanceCounter(&t0);
+            if (nq)
+                ok = WriteFile(con_out, q, (DWORD)nq, &wr, NULL);
+            QueryPerformanceCounter(&t1);
+            emit(1, "qw ok=%d n=%lu written=%lu err=%lu t0=%lld t1=%lld", ok, (unsigned long)nq, (unsigned long)wr,
+                 (unsigned long)(ok ? 0 : GetLastError()), t0.QuadPart, t1.QuadPart);
+            emit_cursor("after");
+            continue;
+        }
         if (w == WAIT_OBJECT_0 + 1) {
             LARGE_INTEGER t;
             BOOL c;

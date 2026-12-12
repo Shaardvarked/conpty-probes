@@ -112,6 +112,52 @@ static void cpr_reply(resp_action *a, int row, int col)
     set_reply(a, s);
 }
 
+/* Two distinct valid replies, A (v 1) and B (v 2), for the requests other than CPR and DA1. Called
+ * while the request's parameters (CSI) or string (OSC, DCS) are still in the parser. DECRQSS and
+ * XTGETTCAP replies answer the queries the probes send (SGR, and the capability TN). */
+static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
+{
+    char s[64];
+    int ps = 0, i;
+
+    s[0] = 0;
+    switch (kind) {
+    case REQ_DA2:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[>0;10;1c" : "\x1b[>41;380;0c");
+        break;
+    case REQ_DA3:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP!|00000000\x1b\\" : "\x1bP!|7E565445\x1b\\");
+        break;
+    case REQ_DSR:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[0n" : "\x1b[3n");
+        break;
+    case REQ_DECRQM:
+        snprintf(s, sizeof s, "\x1b[%s%d;%d$y", r->priv == '?' ? "?" : "", r->nparams ? r->params[0] : 0, v == 1 ? 1 : 2);
+        break;
+    case REQ_XTVERSION:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP>|probe-a(1)\x1b\\" : "\x1bP>|probe-b(2)\x1b\\");
+        break;
+    case REQ_KITTY:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[?0u" : "\x1b[?1u");
+        break;
+    case REQ_OSC_COLOR:
+        for (i = 0; i < r->nstr && r->str[i] >= '0' && r->str[i] <= '9'; i++)
+            ps = ps * 10 + (r->str[i] - '0');
+        snprintf(s, sizeof s, "\x1b]%d;rgb:%s\x1b\\", ps, v == 1 ? "ffff/ffff/ffff" : "1234/5678/9abc");
+        break;
+    case REQ_DECRQSS:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
+        break;
+    case REQ_XTGETTCAP:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r544e=70726f62652d61\x1b\\" : "\x1bP1+r544e=70726f62652d62\x1b\\");
+        break;
+    default:
+        return;
+    }
+    a->decision = DEC_ANSWERED;
+    set_reply(a, s);
+}
+
 static void request(struct responder_s *r, int kind)
 {
     const phase_policy *p = &r->policy[r->phase];
@@ -119,10 +165,11 @@ static void request(struct responder_s *r, int kind)
 
     if (!a)
         return;
+    a->twice = p->twice;
     if (kind == REQ_CPR) {
         if (p->cpr == CPR_FIXED) {
             a->decision = DEC_ANSWERED;
-            cpr_reply(a, p->cpr_row, p->cpr_col);
+            cpr_reply(a, p->cpr_row + (a->nth - 1) * p->cpr_step, p->cpr_col);
         } else if (p->cpr == CPR_TRACKED) {
             if (r->valid) {
                 a->decision = DEC_ANSWERED;
@@ -133,6 +180,9 @@ static void request(struct responder_s *r, int kind)
             } else {
                 a->decision = DEC_FALLBACK_SILENT;
             }
+        } else if (p->cpr == CPR_HOLD) {
+            a->decision = DEC_HELD;
+            r->held_cpr++;
         } else {
             a->decision = DEC_SILENT;
         }
@@ -146,6 +196,8 @@ static void request(struct responder_s *r, int kind)
         } else {
             a->decision = DEC_SILENT;
         }
+    } else if (p->other) {
+        other_reply(r, a, kind, p->other);
     } else {
         a->decision = DEC_SILENT;
     }
@@ -161,7 +213,19 @@ void responder_release_held(struct responder_s *r)
         a->decision = DEC_ANSWERED;
         a->nth = 0; /* a release, not a new request */
         r->count[REQ_DA1]--;
+        a->twice = r->policy[0].twice;
         set_reply(a, r->policy[0].da1_reply);
+    }
+    while (r->held_cpr > 0) {
+        resp_action *a = new_action(r, REQ_CPR);
+        r->held_cpr--;
+        if (!a)
+            continue;
+        a->decision = DEC_ANSWERED;
+        a->nth = 0;
+        r->count[REQ_CPR]--;
+        a->twice = r->policy[0].twice;
+        cpr_reply(a, r->policy[0].cpr_row, r->policy[0].cpr_col);
     }
 }
 

@@ -13,6 +13,7 @@ build
 bytes_b64
 bytes_disp
 bytes_len
+case
 child_exit_code
 child_exit_observable
 child_exit_seen
@@ -21,6 +22,7 @@ child_exited_us_ago
 child_handle
 child_image
 child_open_err
+child_ready
 child_state
 child_t
 child_terminated
@@ -34,8 +36,10 @@ col_answered
 cols
 conhost_sha256
 conhost_version
+cpr
 created
 cycles
+da1
 da1_held
 deadline_ms
 decision
@@ -57,8 +61,10 @@ dll_file
 dll_load_err
 dll_sha256
 dll_version
+done
 dropped
 dropped_actions
+dup
 e
 edition
 elapsed_ms
@@ -91,6 +97,7 @@ has_console_window
 has_pack
 has_release
 has_reparent
+held
 hist_log2_us
 holes
 host_exit_code
@@ -105,6 +112,7 @@ host_pid
 host_state
 host_state_2s_after_close
 host_t
+hr
 hresult
 hwnd
 i
@@ -198,10 +206,12 @@ producer
 product
 pseq
 qpf
+query
 read_list
 reader_abandoned
 reader_cancelled
 reads
+reads_before
 rec
 records
 records_complete
@@ -217,6 +227,7 @@ req
 rescued_both
 rescued_original
 reserved
+resp
 result
 retired
 ring
@@ -245,6 +256,9 @@ t
 t0
 t1
 t_end
+t_open
+t_phase
+t_query
 t_queued
 t_start
 t_w0

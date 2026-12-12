@@ -295,6 +295,61 @@ static void test_policies(void)
     CHECK(strcmp(R.actions[0].reply, "\x1b[10;40R") == 0, "resize clamps");
 }
 
+static void test_replies(void)
+{
+    static const struct {
+        const char *q, *a, *b;
+    } t[] = {
+        {"\x1b[>c", "\x1b[>0;10;1c", "\x1b[>41;380;0c"},
+        {"\x1b[=c", "\x1bP!|00000000\x1b\\", "\x1bP!|7E565445\x1b\\"},
+        {"\x1b[5n", "\x1b[0n", "\x1b[3n"},
+        {"\x1b[?25$p", "\x1b[?25;1$y", "\x1b[?25;2$y"},
+        {"\x1b[4$p", "\x1b[4;1$y", "\x1b[4;2$y"},
+        {"\x1b[>q", "\x1bP>|probe-a(1)\x1b\\", "\x1bP>|probe-b(2)\x1b\\"},
+        {"\x1b[?u", "\x1b[?0u", "\x1b[?1u"},
+        {"\x1b]11;?\x1b\\", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b]11;rgb:1234/5678/9abc\x1b\\"},
+        {"\x1b]10;?\x07", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1b]10;rgb:1234/5678/9abc\x1b\\"},
+        {"\x1bP$qm\x1b\\", "\x1bP1$r0m\x1b\\", "\x1bP1$r0;1m\x1b\\"},
+        {"\x1bP+q544e\x1b\\", "\x1bP1+r544e=70726f62652d61\x1b\\", "\x1bP1+r544e=70726f62652d62\x1b\\"},
+    };
+    size_t i;
+    int v;
+
+    for (i = 0; i < sizeof t / sizeof t[0]; i++)
+        for (v = 0; v <= 2; v++) {
+            setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+            R.policy[0].other = v;
+            feed(t[i].q);
+            CHECK(R.nactions == 1, "one request");
+            if (v == 0)
+                CHECK(R.actions[0].decision == DEC_SILENT && R.actions[0].reply_len == 0, "silent");
+            else
+                CHECK(R.actions[0].decision == DEC_ANSWERED &&
+                          strcmp(R.actions[0].reply, v == 1 ? t[i].a : t[i].b) == 0,
+                      "reply to %s", t[i].q + 1);
+        }
+
+    /* numbered CPR answers, duplicates, held CPR */
+    setup(25, 80, CPR_FIXED, DA1_SILENT, NULL);
+    R.policy[0].cpr_row = 3;
+    R.policy[0].cpr_col = 4;
+    R.policy[0].cpr_step = 2;
+    R.policy[0].twice = 1;
+    feed("\x1b[6n\x1b[6n");
+    CHECK(strcmp(R.actions[0].reply, "\x1b[3;4R") == 0 && strcmp(R.actions[1].reply, "\x1b[5;4R") == 0,
+          "numbered CPR");
+    CHECK(R.actions[0].twice && R.actions[1].twice, "twice");
+    setup(25, 80, CPR_HOLD, DA1_HOLD, "\x1b[?61;4c");
+    R.policy[0].cpr_row = 9;
+    R.policy[0].cpr_col = 9;
+    feed("\x1b[c\x1b[6n");
+    CHECK(R.nactions == 2 && R.actions[0].decision == DEC_HELD && R.actions[1].decision == DEC_HELD, "both held");
+    responder_release_held(&R);
+    CHECK(R.nactions == 4 && strcmp(R.actions[2].reply, "\x1b[?61;4c") == 0 &&
+              strcmp(R.actions[3].reply, "\x1b[9;9R") == 0 && R.actions[3].nth == 0,
+          "both released");
+}
+
 int main(void)
 {
     test_base64_roundtrip();
@@ -306,6 +361,7 @@ int main(void)
     test_cursor_model();
     test_invalidation();
     test_policies();
+    test_replies();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

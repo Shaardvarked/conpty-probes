@@ -203,8 +203,11 @@ static DWORD WINAPI reader_main(LPVOID p)
             }
         LeaveCriticalSection(&s->lock);
         for (i = 0; i < na; i++)
-            if (acts[i].reply_len > 0)
+            if (acts[i].reply_len > 0) {
                 enqueue(s, acts[i].reply, (size_t)acts[i].reply_len, req_name(acts[i].kind), 0, 0);
+                if (acts[i].twice)
+                    enqueue(s, acts[i].reply, (size_t)acts[i].reply_len, req_name(acts[i].kind), 0, 0);
+            }
     }
 }
 
@@ -467,8 +470,12 @@ void sess_release_held(session *s)
         }
     LeaveCriticalSection(&s->lock);
     for (i = 0; i < na; i++)
-        if (acts[i].reply_len > 0)
-            enqueue(s, acts[i].reply, (size_t)acts[i].reply_len, "da1-released", 0, 0);
+        if (acts[i].reply_len > 0) {
+            const char *tag = acts[i].kind == REQ_CPR ? "cpr-released" : "da1-released";
+            enqueue(s, acts[i].reply, (size_t)acts[i].reply_len, tag, 0, 0);
+            if (acts[i].twice)
+                enqueue(s, acts[i].reply, (size_t)acts[i].reply_len, tag, 0, 0);
+        }
 }
 
 int sess_output_has(session *s, const char *needle, size_t *offset, LONG64 *t)

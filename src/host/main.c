@@ -67,7 +67,7 @@ static const struct {
     {"stdio", probe_stdio},       {"leak", probe_leak},             {"ownerdeath", probe_ownerdeath},
     {"shmtest", probe_shmtest},   {"render", probe_render},         {"ops", probe_ops},
     {"signals", probe_signals},   {"clearcompat", probe_clearcompat}, {"pack", probe_pack},
-    {"input", probe_input},       {"wake", probe_wake},
+    {"input", probe_input},       {"wake", probe_wake},           {"query", probe_query},
 };
 
 static const char *status_name(int st)

@@ -35,15 +35,18 @@ enum req_kind {
     REQ_XTGETTCAP /* DCS + q ... ST */
 };
 
-enum cpr_policy { CPR_SILENT = 0, CPR_FIXED, CPR_TRACKED };
+enum cpr_policy { CPR_SILENT = 0, CPR_FIXED, CPR_TRACKED, CPR_HOLD };
 enum da1_policy { DA1_SILENT = 0, DA1_ANSWER, DA1_HOLD };
 
 typedef struct {
     int cpr;              /* enum cpr_policy */
     int cpr_row, cpr_col; /* CPR_FIXED: the position answered (1-based) */
     int cpr_fallback;     /* CPR_TRACKED with an invalid model: CPR_SILENT or CPR_FIXED (cpr_row/col) */
+    int cpr_step;         /* CPR_FIXED: the nth answer's row is cpr_row + (nth - 1) * cpr_step */
     int da1;              /* enum da1_policy; DA1_HOLD answers when responder_release_held is called */
     char da1_reply[48];   /* e.g. "\x1b[?61;4c" */
+    int other;            /* the other requests: 0 silent, 1 reply A, 2 reply B (see other_reply) */
+    int twice;            /* every answer is sent twice */
 } phase_policy;
 
 enum decision { DEC_SILENT = 0, DEC_ANSWERED, DEC_HELD, DEC_FALLBACK, DEC_FALLBACK_SILENT };
@@ -58,6 +61,7 @@ typedef struct {
     int nth;                 /* 1 for the first request of this kind, 2 for the second, ... */
     char reply[64];
     int reply_len;
+    int twice; /* send the reply twice */
 } resp_action;
 
 #define RESP_MAX_ACTIONS 64
@@ -93,6 +97,7 @@ struct responder_s {
     int phase;
     int count[16];
     int held_da1; /* number of DA1 requests held */
+    int held_cpr; /* number of CPR requests held (CPR_HOLD; answered at the fixed position) */
 
     /* actions produced by the last feed (drained by the caller) */
     resp_action actions[RESP_MAX_ACTIONS];
@@ -109,7 +114,7 @@ void responder_init(struct responder_s *r, int rows, int cols);
 void responder_feed(struct responder_s *r, const unsigned char *s, size_t n);
 void responder_resize(struct responder_s *r, int rows, int cols);
 void responder_set_phase(struct responder_s *r, int phase);
-/* Answers DA1 requests held under DA1_HOLD, as actions. */
+/* Answers DA1 and CPR requests held under DA1_HOLD and CPR_HOLD, as actions. */
 void responder_release_held(struct responder_s *r);
 const char *req_name(int kind);
 const char *decision_name(int decision);

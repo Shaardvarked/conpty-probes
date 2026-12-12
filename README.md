@@ -69,8 +69,12 @@ declaration the wrapper does not recognise is not called.
 | `input-cancel` (probe `input`) | inbox + matched + dll + mixed2 | 4 | 1 | behaviour | CancelSynchronousIo on a pending console read, once and then twice in a row, between plain keys: what the cancelled read returns and which later keys reach later reads. |
 | `wake-hp` (probe `wake`) | inbox + matched-ends | 150 | 1 | behaviour | Single bytes written while a child reads its console, 50,000 trials per read API and regime (written before the read; at its entry; at a random offset within 1 ms of it; 3 ms into it; or a cursor-position request the child sends itself), in sessions of 5,000 (allocation kept by the cost rule: smoke run 48933258715 measured 30-100 us per trial, 1.3 ms with the offset hold, 3 ms settled): stalls, delayed returns, rescues and lost bytes. |
 | `wake` | matched-middle + dll-newest | 30 | 1 | behaviour | As wake-hp, 10,000 trials per read API and regime, on the other matched releases and the newest DLL alone. |
+| `query-app` (probe `query`) | inbox + matched + dll + mixed2 | 46 | 1 | behaviour | One query from the child after the negotiation checkpoint (CPR, DA1, DA2, DA3, DSR 5, DECRQM private and ANSI, XTVERSION, OSC 10 and 11, kitty, DECRQSS, XTGETTCAP), with the terminal silent or giving one of two distinct valid replies, and a no-query baseline: what the terminal sees and what reaches the child. |
+| `query-start` (probe `query`) | inbox + matched + dll + mixed2 | 14 | 1 | behaviour | Start-up negotiation with DA1 and CPR answered, answered 700 ms late or never, cursor inheritance off and on, answers sent once or twice: request order and timing, and when the child starts. |
+| `query-stale` (probe `query`) | inbox + matched + dll + mixed2 | 7 | 1 | behaviour | Stale cursor reports: a resize with CPR unanswered or answered, then a late CPR or a Shift+F3 typed 3 s later; and two cursor requests from the child, back to back or one after the other. |
 | `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
 | `wake-smoke` (probe `wake`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The wake trials at 500 per session, run only when named, to time them before the full allocation. |
+| `query-smoke` (probe `query`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few query arms, run only when named, to check the harness on real hosts. |
 
 <!-- end of generated part -->
 
