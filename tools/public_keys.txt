@@ -20,6 +20,7 @@ bytes_disp
 bytes_len
 cancel_err
 cancel_ok
+cancelled
 case
 child_exit_code
 child_exit_observable
@@ -37,6 +38,7 @@ chunk
 chunks
 chunks_total
 cleanup_ok
+client_type
 close_input
 close_returned
 close_thread_left
@@ -55,6 +57,7 @@ decision
 delayed
 delta_us
 detached
+detail
 die
 display_version
 dll_ConptyClearPseudoConsole
@@ -96,8 +99,11 @@ flags
 foreign
 foreign_reads
 g
+gate
+gates_passed
 group
 h
+half_close_possible
 handle_delta
 handles
 handles_left
@@ -129,6 +135,7 @@ i
 identified
 image_file
 image_in_system32
+in_buffer
 in_job
 in_job_ok
 inherit
@@ -201,6 +208,8 @@ openconsole_beside_dll
 openconsole_sha256
 openconsole_version
 original_lost
+out_buffer
+out_bytes
 outcome
 output_len
 outstanding
@@ -215,9 +224,11 @@ owner_state
 owner_t
 parked
 parts
+pass
 payload
 phase
 pid
+pipe_flags
 poll1ms
 probe
 producer
@@ -225,9 +236,11 @@ product
 pseq
 qpf
 query
+read_err
 read_list
 reader_abandoned
 reader_cancelled
+reader_failed
 reads
 reads_before
 rec
@@ -244,6 +257,7 @@ reply_disp
 reply_len
 reported
 req
+requested_buffer
 rescued_both
 rescued_original
 reserved
@@ -260,6 +274,7 @@ schema
 seen
 seen_before_close
 seq
+server_type
 session_id
 session_id_err
 session_id_ok
@@ -269,12 +284,16 @@ size
 spawn_ok
 spawned
 src
+st_client
+st_dir
+st_server
 started
 status
 stderr_mark_in_host_file
 stderr_mark_in_pseudoconsole
 stdout_mark_in_host_file
 stdout_mark_in_pseudoconsole
+supported
 t
 t0
 t1

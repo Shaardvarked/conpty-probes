@@ -1264,6 +1264,17 @@
       ],
       "about": "Input through the pipe and through a helper attached to the console with WriteConsoleInputW: each alone, with an idle helper, alternating with acknowledgement, unfenced together, and the pipe after the helper detaches; and injected mouse and focus records."
     },
+    "duplex": {
+      "probe": "duplex",
+      "set": "core+mixed2",
+      "repeats": 1,
+      "est_s": 4,
+      "claim": "behaviour",
+      "arms": [
+        "ref"
+      ],
+      "about": "The transport reference (non-normative, outside the documented contract): one overlapped duplex pipe as Microsoft Terminal creates it, through gates for creation, a round trip, a write during a pending read, cancellation, liveness and close; a failed gate marks the capability unsupported."
+    },
     "input-smoke": {
       "probe": "input",
       "set": "core+mixed2",
