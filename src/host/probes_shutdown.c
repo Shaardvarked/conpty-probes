@@ -355,6 +355,7 @@ int probe_shutdown(const char *arm)
         HANDLE th;
         HRESULT hr = 0;
         LONG64 t_rel = 0;
+        int ready;
 
         if (!g_api.release)
             return unsupported("no ReleasePseudoConsole");
@@ -381,12 +382,13 @@ int probe_shutdown(const char *arm)
         WaitForSingleObject(th, 10000);
         CloseHandle(th);
         CloseHandle(ra.go);
+        ready = arm_wait_ready(&a, 5000) != 0; /* writes its own record: never inside another */
         rec_begin("race");
         rec_bool("spawn_ok", ra.ok);
         rec_int("t_spawn_call", ra.t);
         rec_hex("release_hr", (unsigned long)hr);
         rec_int("t_release_call", t_rel);
-        rec_bool("child_ready", arm_wait_ready(&a, 5000) != 0);
+        rec_bool("child_ready", ready);
         rec_end();
         rec_procs(&a, "after-race");
         close_and_rescue(&a, 10000, NULL, NULL);
