@@ -28,7 +28,6 @@ close_input
 close_thread_left
 col_answered
 cols
-completed
 conhost_sha256
 conhost_version
 created
@@ -52,14 +51,12 @@ dll_file
 dll_load_err
 dll_sha256
 dll_version
-drained
 dropped
 dropped_actions
 e
 edition
 elevated
 elevation_ok
-entered
 eof
 eof_err
 eof_observable
@@ -70,6 +67,7 @@ err
 events_ok
 exit_code
 failed
+first_seq
 flags
 g
 group
@@ -128,6 +126,7 @@ kernelbase_ResizePseudoConsole
 kernelbase_ShowHidePseudoConsole
 kernelbase_version
 label
+last_seq
 last_state
 leftover_images
 leftover_processes
@@ -171,6 +170,7 @@ pseq
 qpf
 reader_abandoned
 reader_cancelled
+reads
 rec
 records
 records_complete
@@ -185,7 +185,6 @@ reported
 req
 reserved
 result
-retired
 ring
 ring_index
 ring_ok

@@ -66,7 +66,8 @@ declaration the wrapper does not recognise is not called.
 | `input-mand` (probe `input`) | inbox + matched + dll + mixed2 | 98 | 1 | behaviour | Mechanism items each in a fresh session followed by a plain key: Ctrl+Z alone, leading and embedded; Ctrl+C; Ctrl+S, and Ctrl+S then Ctrl+Q; in the modes where each matters, read pending or queued. |
 | `input-cat` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 9 | 1 | behaviour | The input catalogue (control keys, cursor and function keys in their common forms, modified keys, win32-input-mode, SGR, X10 and urxvt mouse, focus, bracketed paste, kitty and modifyOtherKeys reports, malformed UTF-8 and stray sequences) through every read API and mode, one session per cell. |
 | `input-big` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 10 | 1 | behaviour | A 64 KiB bracketed paste and a 1 MiB burst, each in a fresh session: totals, hashes and read sizes. |
-| `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 10 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
+| `input-cancel` (probe `input`) | inbox + matched + dll + mixed2 | 4 | 1 | behaviour | CancelSynchronousIo on a pending console read, once and then twice in a row, between plain keys: what the cancelled read returns and which later keys reach later reads. |
+| `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
 
 <!-- end of generated part -->
 

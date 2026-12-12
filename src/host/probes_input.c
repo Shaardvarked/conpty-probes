@@ -5,11 +5,12 @@
  *   API     rf (ReadFile) | rc (ReadConsoleW) | ri (ReadConsoleInputW)
  *   MODE    raw | vt | proc | cooked (rf, rc); rec | recmw | recvt (ri)
  *   REGIME  pend (the read is entered before the write) | queue (written before the read)
- *   GROUP   diag | lines | cat | m-NAME (one mechanism item, then a follow-up item) |
+ *   GROUP   diag | lines | cat | cancelseq | m-NAME (one mechanism item, then a follow-up item) |
  *           big-paste64k | big-burst1m
- * Each item: the host writes its parts (with any delay between them) and waits until the child
- * reports the item drained: its reads returned and a further read timed out and was cancelled.
- * The child records every read (generation g = item number, read k within the item). */
+ * Each item: the host writes its parts (with any delay between them), then waits for the reads
+ * it causes (the first within 1.5 s, then until 250 ms pass without one). The child records
+ * every read with its entry and return times; reads are attributed to items by time. Reads are
+ * never cancelled except in cancelseq: a cancelled console read can consume later input. */
 #include "common.h"
 
 typedef struct {
@@ -65,6 +66,17 @@ static const item_t items[] = {
     {"ctrls", "mand", {P("\x13")}},
     {"ctrls-ctrlq", "mand", {P("\x13"), PD("\x11", 300)}},
     {"follow", "follow", {P("x")}},
+    /* cancellation: CancelSynchronousIo on the pending read between plain keys */
+    {"c-a", "cancelseq", {P("a")}},
+    {"cancel", "cancelseq", {{NULL, 0, 0}}},
+    {"c-b", "cancelseq", {P("b")}},
+    {"c-c", "cancelseq", {P("c")}},
+    {"cancel", "cancelseq", {{NULL, 0, 0}}},
+    {"cancel", "cancelseq", {{NULL, 0, 0}}},
+    {"c-d", "cancelseq", {P("d")}},
+    {"c-e", "cancelseq", {P("e")}},
+    {"c-f", "cancelseq", {P("f")}},
+    {"c-g", "cancelseq", {P("g")}},
     {"follow-cr", "follow", {P("x\r")}},
     /* the catalogue */
     {"ascii", "cat", {P(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~")}},
@@ -210,37 +222,25 @@ static unsigned long fnv_bytes(unsigned long h, const void *p, size_t n)
 typedef struct {
     arm_t *a;
     int pend;
-    LONG64 cursor; /* ring index after the last record waited for */
+    LONG64 cursor; /* ring index after the last read record attributed to an item */
 } feed_t;
 
-/* Writes one item and waits for the child to drain it. Returns 0 if the arm cannot go on. */
-static int feed(feed_t *f, int g, const char *name, const part_t *parts, int nparts, DWORD drain_timeout)
+/* Writes one item (or, for "cancel", cancels the child's pending read), then waits for the reads
+ * it causes: the first within first_ms, each further one within quiet_ms of the previous. The
+ * reads seen are recorded by ring index; the analysis attributes reads to items by time. */
+static void feed(feed_t *f, int g, const char *name, const part_t *parts, int nparts, DWORD first_ms, DWORD quiet_ms)
 {
     arm_t *a = f->a;
-    char prefix[48];
-    LONG64 t0, t1, tw, idx = 0;
+    LONG64 t0, t1, tw, first, last = 0, idx;
     unsigned long h = 2166136261UL;
     size_t total = 0;
-    int i, retired = 0;
+    int i, n = 0, cancel = nparts == 0 && strcmp(name, "cancel") == 0;
     unsigned char small[256];
     size_t nsmall = 0;
 
-    if (f->pend) {
-        SetEvent(a->ev.go);
-        snprintf(prefix, sizeof prefix, "enter g=%d ", g);
-        idx = ring_wait(&a->rh, prefix, f->cursor, 5000);
-        if (!idx) {
-            rec_begin("item");
-            rec_str("name", name);
-            rec_int("g", g);
-            rec_bool("entered", 0);
-            rec_end();
-            return 0;
-        }
-        f->cursor = idx + 1;
-        Sleep(30);
-    }
     t0 = ticks();
+    if (cancel)
+        SetEvent(a->ev.challenge);
     for (i = 0; i < nparts; i++) {
         if (parts[i].delay_ms)
             Sleep((DWORD)parts[i].delay_ms);
@@ -253,17 +253,21 @@ static int feed(feed_t *f, int g, const char *name, const part_t *parts, int npa
         total += (size_t)parts[i].n;
     }
     t1 = ticks();
-    if (!f->pend) {
+    if (!f->pend && !cancel) {
         Sleep(100);
         SetEvent(a->ev.go);
     }
     tw = ticks();
-    snprintf(prefix, sizeof prefix, "drained g=%d ", g);
-    idx = ring_wait(&a->rh, prefix, f->cursor, drain_timeout);
-    if (idx)
-        f->cursor = idx + 1;
-    else
-        retired = ring_find_last(&a->rh, "retired", NULL, 0) != 0;
+    first = ring_wait(&a->rh, "rd ", f->cursor, first_ms);
+    if (first) {
+        n = 1;
+        last = first;
+        while ((idx = ring_wait(&a->rh, "rd ", last + 1, quiet_ms)) != 0) {
+            n++;
+            last = idx;
+        }
+        f->cursor = last + 1;
+    }
     rec_begin("item");
     rec_str("name", name);
     rec_int("g", g);
@@ -274,12 +278,11 @@ static int feed(feed_t *f, int g, const char *name, const part_t *parts, int npa
     rec_hex("h", h);
     if (total <= sizeof small)
         rec_bytes("bytes", small, nsmall);
-    rec_bool("drained", idx != 0);
+    rec_int("reads", n);
+    rec_int("first_seq", first);
+    rec_int("last_seq", last);
     rec_int("wait_ms", (ticks() - tw) * 1000 / g_qpf.QuadPart);
-    if (!idx)
-        rec_bool("retired", retired);
     rec_end();
-    return idx != 0;
 }
 
 static const item_t *find_item(const char *name, const char *group)
@@ -299,22 +302,21 @@ static int nparts_of(const item_t *it)
     return n;
 }
 
-static int feed_item(feed_t *f, int g, const item_t *it)
+static void feed_item(feed_t *f, int g, const item_t *it)
 {
-    return feed(f, g, it->name, it->p, nparts_of(it), 8000);
+    feed(f, g, it->name, it->p, nparts_of(it), 1500, 250);
 }
 
 /* A large item: a 64 KiB bracketed paste or a 1 MiB burst of printable bytes. */
-static int feed_big(feed_t *f, int g, const char *which)
+static void feed_big(feed_t *f, int g, const char *which)
 {
     int paste = strcmp(which, "paste64k") == 0;
     size_t body = paste ? 65536 : 1048576, n = body + (paste ? 12 : 0), i;
     unsigned char *b = malloc(n);
     part_t p;
-    int ok;
 
     if (!b)
-        return 0;
+        return;
     i = 0;
     if (paste) {
         memcpy(b, CSI "200~", 6);
@@ -327,9 +329,8 @@ static int feed_big(feed_t *f, int g, const char *which)
     p.b = (const char *)b;
     p.n = (int)n;
     p.delay_ms = 0;
-    ok = feed(f, g, paste ? "paste64k" : "burst1m", &p, 1, 180000);
+    feed(f, g, paste ? "paste64k" : "burst1m", &p, 1, 60000, 2000);
     free(b);
-    return ok;
 }
 
 int probe_input(const char *arm)
@@ -339,7 +340,7 @@ int probe_input(const char *arm)
     arm_t a;
     sess_opts o;
     feed_t f;
-    int g = 0, ok = 1, i, big;
+    int g = 0, i, big;
 
     if (sscanf(arm, "%7[a-z].%11[a-z]-%7[a-z]-%47s", api, mode, regime, group) != 4) {
         rec_begin("unsupported");
@@ -349,7 +350,7 @@ int probe_input(const char *arm)
     }
     apin = strcmp(api, "rf") == 0 ? "readfile" : strcmp(api, "rc") == 0 ? "readconsole" : "readinput";
     big = strncmp(group, "big-", 4) == 0;
-    snprintf(args, sizeof args, "read api=%s mode=%s regime=%s first=1500 drain=200%s", apin, mode, regime,
+    snprintf(args, sizeof args, "read api=%s mode=%s regime=%s%s", apin, mode, regime,
              !big ? "" : strcmp(api, "ri") == 0 ? " cap=512" : " cap=4096");
     sess_default_opts(&o);
     if (!arm_start(&a, &o, args, 1, FALSE)) {
@@ -372,7 +373,7 @@ int probe_input(const char *arm)
     rec_str("group", group);
     rec_end();
     if (big) {
-        ok = feed_big(&f, ++g, group + 4);
+        feed_big(&f, ++g, group + 4);
     } else if (strncmp(group, "m-", 2) == 0) {
         const item_t *it = find_item(group + 2, "mand");
         if (!it) {
@@ -382,17 +383,16 @@ int probe_input(const char *arm)
             arm_finish(&a);
             return ST_UNSUPPORTED;
         }
-        ok = feed_item(&f, ++g, it);
-        if (ok)
-            ok = feed_item(&f, ++g, find_item(strcmp(mode, "cooked") == 0 ? "follow-cr" : "follow", "follow"));
+        feed_item(&f, ++g, it);
+        feed_item(&f, ++g, find_item(strcmp(mode, "cooked") == 0 ? "follow-cr" : "follow", "follow"));
     } else {
-        for (i = 0; i < NITEMS && ok; i++)
+        for (i = 0; i < NITEMS; i++)
             if (strcmp(items[i].group, group) == 0)
-                ok = feed_item(&f, ++g, &items[i]);
+                feed_item(&f, ++g, &items[i]);
     }
+    Sleep(300); /* late reads */
     rec_begin("input-end");
     rec_int("items", g);
-    rec_bool("completed", ok);
     rec_end();
     SetEvent(a.ev.stop);
     arm_wait_child(&a, 10000, 500, "child-run");

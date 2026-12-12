@@ -556,7 +556,8 @@
       "repeats": 1,
       "est_s": 70,
       "claim": "behaviour",
-      "about": "The input catalogue (control keys, cursor and function keys in their common forms, modified keys, win32-input-mode, SGR, X10 and urxvt mouse, focus, bracketed paste, kitty and modifyOtherKeys reports, malformed UTF-8 and stray sequences) through every read API and mode, one session per cell."
+      "about": "The input catalogue (control keys, cursor and function keys in their common forms, modified keys, win32-input-mode, SGR, X10 and urxvt mouse, focus, bracketed paste, kitty and modifyOtherKeys reports, malformed UTF-8 and stray sequences) through every read API and mode, one session per cell.",
+      "watchdog_s": 300
     },
     "input-big": {
       "probe": "input",
@@ -579,6 +580,20 @@
       "claim": "behaviour",
       "about": "A 64 KiB bracketed paste and a 1 MiB burst, each in a fresh session: totals, hashes and read sizes."
     },
+    "input-cancel": {
+      "probe": "input",
+      "set": "core+mixed2",
+      "repeats": 1,
+      "est_s": 6,
+      "claim": "behaviour",
+      "arms": [
+        "rf.raw-pend-cancelseq",
+        "rc.raw-pend-cancelseq",
+        "rf.cooked-pend-cancelseq",
+        "ri.rec-pend-cancelseq"
+      ],
+      "about": "CancelSynchronousIo on a pending console read, once and then twice in a row, between plain keys: what the cancelled read returns and which later keys reach later reads."
+    },
     "input-smoke": {
       "probe": "input",
       "set": "core+mixed2",
@@ -596,7 +611,9 @@
         "rf.cooked-queue-m-ctrlz-lead",
         "rc.raw-pend-cat",
         "ri.rec-pend-big-burst1m",
-        "rf.raw-pend-big-paste64k"
+        "rf.raw-pend-big-paste64k",
+        "rf.raw-pend-cancelseq",
+        "ri.rec-pend-cancelseq"
       ],
       "claim": "behaviour",
       "about": "A few input arms, run only when named, to check the input harness on real hosts."
