@@ -654,6 +654,7 @@ typedef struct {
     int tail;                 /* record the last 64 bytes of reads over 64 bytes (rt) */
     volatile LONG nreads;
     HANDLE cancel_done;       /* sync=1: set when CancelSynchronousIo returns */
+    volatile LONG cancelling; /* sync=1: 1 while the main thread is inside CancelSynchronousIo */
 } reader_t;
 
 static unsigned long fnv(unsigned long h, const void *p, size_t n)
@@ -793,8 +794,9 @@ static DWORD WINAPI reader_thread(LPVOID p)
         QueryPerformanceCounter(&t1);
         err = ok ? 0 : GetLastError();
         emit_read(r, k, ok, n, err, t0.QuadPart, t1.QuadPart);
-        if (r->cancel_done && !ok && err == ERROR_OPERATION_ABORTED) {
-            /* sync=1: the next read starts only after the cancelling call has returned */
+        if (r->cancel_done && InterlockedCompareExchange(&r->cancelling, 0, 0)) {
+            /* sync=1: while a CancelSynchronousIo is in progress, the next read waits for it to return
+             * (whatever this read returned: a cancelled ReadConsoleW succeeds with 0 characters) */
             LARGE_INTEGER w0, w1;
             DWORD wr;
             QueryPerformanceCounter(&w0);
@@ -949,11 +951,17 @@ static int mode_read(void)
         if (w == WAIT_OBJECT_0 + 1) {
             LARGE_INTEGER t;
             BOOL c;
+            if (r.cancel_done) {
+                ResetEvent(r.cancel_done);
+                InterlockedExchange(&r.cancelling, 1);
+            }
             QueryPerformanceCounter(&t);
             c = CancelSynchronousIo(thread);
-            emit(1, "cancel ok=%d err=%lu t=%lld", c, (unsigned long)(c ? 0 : GetLastError()), t.QuadPart);
-            if (r.cancel_done)
+            if (r.cancel_done) {
+                InterlockedExchange(&r.cancelling, 0);
                 SetEvent(r.cancel_done);
+            }
+            emit(1, "cancel ok=%d err=%lu t=%lld", c, (unsigned long)(c ? 0 : GetLastError()), t.QuadPart);
             continue;
         }
         emit(1, "%s total=%llu H=%08lx reads=%ld", w == WAIT_OBJECT_0 ? "stop" : "timeout", r.total, r.hash,

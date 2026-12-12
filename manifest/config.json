@@ -1601,6 +1601,21 @@
         "ri-entryx-c20": 15
       },
       "about": "Follow-up: entry-timed wake trials on the inbox host; each stall is given, at random, a 5 s wait, a resize, ESC[I, ESC[0n or a second byte: which of them release the stalled byte."
+    },
+    "fu-cancelsync": {
+      "probe": "input",
+      "set": "order",
+      "on_request": true,
+      "repeats": 3,
+      "est_s": 30,
+      "watchdog_s": 150,
+      "claim": "behaviour",
+      "arms": [
+        "rf.cooked-pend-cancelsync",
+        "rc.cooked-pend-cancelsync",
+        "rf.raw-pend-cancelsync"
+      ],
+      "about": "Follow-up: cancelhang with the reader starting no read while the main thread is inside CancelSynchronousIo (for any read API)."
     }
   },
   "pilot": {

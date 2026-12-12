@@ -88,6 +88,7 @@ declaration the wrapper does not recognise is not called.
 | `fu-query` (probe `query`), only when named | inbox + matched + dll-newest | 5 | 1 | behaviour | Follow-up: the start-up CPR never answered with the cursor inherited, Close, then a late answer, the child killed, the input pipe closed, the output pipe closed, or a 60 s wait: does the host exit. |
 | `fu-input` (probe `input`), only when named | inbox + matched + dll-newest | 6 | 3 | behaviour | Follow-up: four cancellations in a row of a pending read, a line end 8 s later, then lines: how long each CancelSynchronousIo takes and what releases a late one; cancelsync: the reader starts its next read only after the cancelling call has returned. |
 | `fu-wake` (probe `wake`), only when named | inbox + dll-newest | 40 | 1 | behaviour | Follow-up: entry-timed wake trials on the inbox host; each stall is given, at random, a 5 s wait, a resize, ESC[I, ESC[0n or a second byte: which of them release the stalled byte. |
+| `fu-cancelsync` (probe `input`), only when named | inbox + matched + dll-newest | 3 | 3 | behaviour | Follow-up: cancelhang with the reader starting no read while the main thread is inside CancelSynchronousIo (for any read API). |
 
 <!-- end of generated part -->
 
