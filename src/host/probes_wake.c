@@ -40,7 +40,7 @@ typedef struct {
 
 typedef struct {
     int got_orig, got_down, got_up, got_rescue, foreign, nreads;
-    LONG64 t_complete_return, t_complete_enter, t_first_enter;
+    LONG64 t_complete_return, t_complete_enter, t_first_enter, t_first_armed;
     wake_read reads[12];
 } trial_t;
 
@@ -66,8 +66,10 @@ static void absorb(wk_t *w, trial_t *tr, const wake_read *rd, unsigned char c)
     if (tr->nreads < 12)
         tr->reads[tr->nreads] = *rd;
     tr->nreads++;
-    if (!tr->t_first_enter)
+    if (!tr->t_first_enter) {
         tr->t_first_enter = rd->t_enter;
+        tr->t_first_armed = rd->t_armed;
+    }
     if (!rd->ok)
         return;
     if (w->api == 2) {
@@ -354,8 +356,8 @@ int probe_wake(const char *arm)
             long long lw = (tr.t_complete_return - tw1) * 1000000 / g_qpf.QuadPart;
             long long le = (tr.t_complete_return - tr.t_complete_enter) * 1000000 / g_qpf.QuadPart;
             int bkt = 0;
-            if (w.regime == RG_CPR)
-                lw = (tr.t_complete_return - tr.t_first_enter) * 1000000 / g_qpf.QuadPart;
+            if (w.regime == RG_CPR) /* from just before the query write */
+                lw = (tr.t_complete_return - tr.t_first_armed) * 1000000 / g_qpf.QuadPart;
             lat_w[nlat] = lw;
             lat_e[nlat] = le;
             nlat++;
