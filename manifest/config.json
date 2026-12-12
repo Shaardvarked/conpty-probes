@@ -1630,6 +1630,16 @@
       "set": "core",
       "repeats": 2,
       "est_s": 8,
+      "impossible": [
+        {
+          "cell": "a client reading zero clients in GetConsoleProcessList",
+          "why": "the calling client is always attached, so the list it reads holds at least itself"
+        },
+        {
+          "cell": "AttachConsole to a console after its last process has exited",
+          "why": "AttachConsole names a process attached to the console; once the last one has exited there is none to name (released: the host has also exited)"
+        }
+      ],
       "watchdog_s": 150,
       "claim": "behaviour",
       "arms": [

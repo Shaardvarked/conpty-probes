@@ -171,6 +171,9 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
                 continue
             out_jobs.append({"id": f"j{len(out_jobs):03d}", "runner": runner, "docker": True, "kind": "docker",
                              "est_s": 900, "rows": []})
+    # cells the plan marks structurally impossible: listed with their reason, never run
+    impossible = {key: p["impossible"] for key, p in cfg["probes"].items()
+                  if p.get("impossible") and (not probes or p.get("probe", key) in probes or key in probes)}
     if len(out_jobs) > 256:
         raise SystemExit(f"{len(out_jobs)} jobs: more than one dispatch is needed")
     return {
@@ -180,6 +183,7 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
         "adaptive": bool(adaptive),
         "versions": sorted(versions, key=version_key),
         "watchdog_s": cfg["watchdog_s"],
+        "impossible": impossible,
         "jobs": out_jobs,
         "totals": {
             "rows": len(rows),
