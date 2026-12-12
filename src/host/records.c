@@ -27,11 +27,23 @@ void rec_set_context(const char *row, const char *probe, const char *arm)
     snprintf(ctx_arm, sizeof ctx_arm, "%s", arm ? arm : "-");
 }
 
-static void key(const char *k)
+static void header_key(const char *k)
 {
     sb_puts(&line, ",");
     sb_json_str(&line, k, strlen(k));
     sb_puts(&line, ":");
+}
+
+/* A field named like a header key would make the line invalid for strict readers: such a record
+ * marks the file incomplete (records_complete false in arm-end). */
+static void key(const char *k)
+{
+    static const char *reserved[] = {"schema", "rec", "row", "probe", "arm", "n"};
+    size_t i;
+    for (i = 0; i < sizeof reserved / sizeof *reserved; i++)
+        if (strcmp(k, reserved[i]) == 0)
+            any_failed = 1;
+    header_key(k);
 }
 
 void rec_begin(const char *type)
@@ -41,13 +53,13 @@ void rec_begin(const char *type)
     sb_init(&line);
     sb_puts(&line, "{\"schema\":2,\"rec\":");
     sb_json_str(&line, type, strlen(type));
-    key("row");
+    header_key("row");
     sb_json_str(&line, ctx_row, strlen(ctx_row));
-    key("probe");
+    header_key("probe");
     sb_json_str(&line, ctx_probe, strlen(ctx_probe));
-    key("arm");
+    header_key("arm");
     sb_json_str(&line, ctx_arm, strlen(ctx_arm));
-    key("n");
+    header_key("n");
     sb_printf(&line, "%lld", ++rec_n);
 }
 

@@ -1762,7 +1762,35 @@
         "region-prim-fast-sample",
         "overwrite-acked"
       ],
-      "about": "Output under load: 10,000 numbered lines, one line overwritten 10,000 times, 1,000 lines of mixed-width text and 2,000 rewrites of 20 fixed rows, written one item per write (counters only, or every write timed) or 64 per write, read fast or on slow schedules (16 KiB after 50 ms, 4 KiB after 10 ms) with every read logged; the child's writes, the bytes on the pipe, the console's own last rows (sample arms) and four end points timed separately; a paced control that writes each state only after the previous one is seen."
+      "about": "Output under load: 10,000 numbered lines, one line overwritten 10,000 times, 1,000 lines of mixed-width text and 2,000 rewrites of 20 fixed rows, written one item per write (counters only, or every write timed) or 64 per write, read fast or on slow schedules (16 KiB after 50 ms, 4 KiB after 10 ms) with every read logged; the child's writes, the bytes on the pipe, the console's own last rows (sample arms) and four end points timed separately; a paced control that writes each state only after the previous one is seen.",
+      "est_arm_s": {
+        "lines-prim-fast": 3,
+        "lines-prim-slow16": 10,
+        "lines-prim-slow4": 4,
+        "lines-timed-fast": 3,
+        "lines-timed-slow16": 10,
+        "lines-timed-slow4": 4,
+        "lines-batch-fast": 3,
+        "lines-batch-slow16": 10,
+        "lines-batch-slow4": 4,
+        "overwrite-prim-fast": 3,
+        "overwrite-prim-slow16": 6,
+        "overwrite-prim-slow4": 3,
+        "overwrite-timed-fast": 3,
+        "overwrite-timed-slow16": 6,
+        "overwrite-timed-slow4": 3,
+        "overwrite-batch-fast": 3,
+        "overwrite-batch-slow16": 5,
+        "overwrite-batch-slow4": 3,
+        "mixed-prim-fast": 3,
+        "mixed-prim-slow16": 3,
+        "region-prim-fast": 3,
+        "region-prim-slow16": 3,
+        "lines-prim-fast-sample": 3,
+        "overwrite-prim-fast-sample": 3,
+        "region-prim-fast-sample": 3,
+        "overwrite-acked": 8
+      }
     },
     "legacy": {
       "set": "render-full",
@@ -1811,7 +1839,48 @@
         "scroll-noop-da61",
         "scroll-noop-da6128"
       ],
-      "about": "Old-style console calls in the child, one per session, each checked with its getter: text attributes, cursor position, WriteConsoleOutputW, the fill functions, cursor visibility, a second screen buffer (fresh CONOUT$ after each switch, and a resize while it is active), the title and WriteConsoleA with the input and output code pages set independently, character widths under the glyph-width creation flags, and ScrollConsoleScreenBuffer with clipping, overlap and no-op controls under two DA1 replies."
+      "about": "Old-style console calls in the child, one per session, each checked with its getter: text attributes, cursor position, WriteConsoleOutputW, the fill functions, cursor visibility, a second screen buffer (fresh CONOUT$ after each switch, and a resize while it is active), the title and WriteConsoleA with the input and output code pages set independently, character widths under the glyph-width creation flags, and ScrollConsoleScreenBuffer with clipping, overlap and no-op controls under two DA1 replies.",
+      "est_arm_s": {
+        "attr": 3,
+        "cursorpos": 4,
+        "wcout": 3,
+        "fill": 3,
+        "cursorinfo": 4,
+        "altbuf": 4,
+        "altbuf-resize": 6,
+        "titlea-in437-out65001": 4,
+        "titlea-in65001-out437": 4,
+        "titlea-in1252-out1252": 4,
+        "titlea-in65001-out65001": 4,
+        "titlew": 4,
+        "wca-in437-out65001": 3,
+        "wca-in65001-out437": 3,
+        "wca-in1252-out1252": 4,
+        "wca-in65001-out65001": 3,
+        "wcw": 3,
+        "width-0": 3,
+        "width-graphemes": 3,
+        "width-wcswidth": 3,
+        "width-console": 3,
+        "scroll-basic-da61": 4,
+        "scroll-basic-da6128": 4,
+        "scroll-fill-da61": 4,
+        "scroll-fill-da6128": 4,
+        "scroll-clipl-da61": 4,
+        "scroll-clipl-da6128": 4,
+        "scroll-clipr-da61": 4,
+        "scroll-clipr-da6128": 4,
+        "scroll-clipt-da61": 4,
+        "scroll-clipt-da6128": 4,
+        "scroll-clipb-da61": 4,
+        "scroll-clipb-da6128": 4,
+        "scroll-clip2-da61": 4,
+        "scroll-clip2-da6128": 4,
+        "scroll-overlap-da61": 4,
+        "scroll-overlap-da6128": 4,
+        "scroll-noop-da61": 4,
+        "scroll-noop-da6128": 4
+      }
     },
     "resize": {
       "set": "render-full",
@@ -1827,7 +1896,15 @@
         "reflow-alt-wrap",
         "reflow-wide-wrap"
       ],
-      "about": "Resizes: 20 paced resizes each acknowledged by the child's size event; a storm of 1,000 ending at a third size, waited until stable, then a liveness challenge; reflow of indexed lines (hard breaks, soft wraps, wide characters, main and alternate screen, wrap at end of line on and off) in the console's cells after each of three resizes."
+      "about": "Resizes: 20 paced resizes each acknowledged by the child's size event; a storm of 1,000 ending at a third size, waited until stable, then a liveness challenge; reflow of indexed lines (hard breaks, soft wraps, wide characters, main and alternate screen, wrap at end of line on and off) in the console's cells after each of three resizes.",
+      "est_arm_s": {
+        "paced": 3,
+        "storm": 4,
+        "reflow-main-wrap": 8,
+        "reflow-main-nowrap": 8,
+        "reflow-alt-wrap": 8,
+        "reflow-wide-wrap": 8
+      }
     }
   },
   "pilot": {

@@ -158,7 +158,7 @@ int probe_load(const char *arm)
     rec_str("work", work);
     rec_str("prod", prod);
     rec_str("reader", reader);
-    rec_int("n", n);
+    rec_int("items", n);
     rec_bool("sample", sample);
     rec_bool("acked", acked);
     rec_int("acks_missed", missed);
@@ -370,7 +370,7 @@ int probe_resize(const char *arm)
         }
         sb_puts(&b, "]");
         rec_begin("storm");
-        rec_int("n", 1000);
+        rec_int("resizes", 1000);
         rec_int("t_start", ts0);
         rec_int("t_end", ticks());
         rec_int("max_call_ticks", tmax);

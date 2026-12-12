@@ -47,6 +47,8 @@
  *                      one old-style console call checked with its getter (see mode_legacy)
  *   reflow kind=main|alt|wide wrap=1|0
  *                      indexed lines, then snapshots of the console's cells on BASE-snapshot
+ *   envcheck           report ring access, handles, integrity level and AppContainer through the
+ *                      console, then echo one cooked line (see mode_envcheck)
  *   tree role=R|D|G|N|A cmd=NAME [kids=LETTERS] [goptin=1] [optin=1] [proc=on|off|keep] [reader=1] [attach=PID]
  *                      one process of a process-tree arm, commanded through src/common/tree.h (see
  *                      mode_tree)
@@ -1870,6 +1872,46 @@ static int mode_reflow(void)
     }
 }
 
+/* ---------- envcheck: a client with a restricted token (plan §5.8) ---------- */
+
+/* envcheck: reports through the console itself, since a restricted client may be unable to open
+ * the record ring: "<<ENV ring=0|1 out=.. in=.. il=0x.. appc=0|1>>", then reads one cooked line
+ * and writes "<<ECHO line>>". Exit 0. */
+static int mode_envcheck(void)
+{
+    HANDLE tok = NULL;
+    union {
+        TOKEN_MANDATORY_LABEL l;
+        char pad[128];
+    } b;
+    DWORD len = 0, isac = 0, il = 0, n = 0, i;
+    char line[200], in[128];
+    BOOL ok;
+
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        if (GetTokenInformation(tok, TokenIntegrityLevel, &b, sizeof b, &len))
+            il = *GetSidSubAuthority(b.l.Label.Sid, *GetSidSubAuthorityCount(b.l.Label.Sid) - 1);
+        GetTokenInformation(tok, TokenIsAppContainer, &isac, sizeof isac, &len);
+        CloseHandle(tok);
+    }
+    snprintf(line, sizeof line, "<<ENV ring=%d out=%s in=%s il=0x%lx appc=%lu>>\r\n", ring != NULL, out_src, in_src,
+             (unsigned long)il, (unsigned long)isac);
+    ok = out(line);
+    emit(1, "envcheck written=%d il=0x%lx appc=%lu", ok, (unsigned long)il, (unsigned long)isac);
+    ok = ReadFile(con_in, in, sizeof in - 1, &n, NULL);
+    if (!ok)
+        n = 0;
+    for (i = 0; i < n; i++)
+        if (in[i] == '\r' || in[i] == '\n' || (unsigned char)in[i] < 32)
+            in[i] = '.';
+    in[n] = 0;
+    snprintf(line, sizeof line, "<<ECHO ok=%d %s>>\r\n", ok, in);
+    out(line);
+    emit(1, "envcheck read ok=%d n=%lu", ok, (unsigned long)n);
+    Sleep(200);
+    return 0;
+}
+
 /* ---------- tree: lifetime, process groups, jobs (see src/common/tree.h) ---------- */
 
 static char tree_role = 'R';
@@ -2138,6 +2180,8 @@ int main(int argc, char **argv)
         return mode_legacy();
     if (strcmp(mode, "reflow") == 0)
         return mode_reflow();
+    if (strcmp(mode, "envcheck") == 0)
+        return mode_envcheck();
     if (strcmp(mode, "short") == 0) {
         out_logged("SHORT-MARKER", "SHORT-MARKER\r\n");
         return 0;

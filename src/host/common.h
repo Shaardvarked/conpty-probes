@@ -343,6 +343,8 @@ int probe_nest(const char *arm);
 int probe_load(const char *arm);
 int probe_legacy(const char *arm);
 int probe_resize(const char *arm);
+int probe_ident(const char *arm);
+int probe_restrict(const char *arm);
 int run_owner(void);
 int run_jobworker(void);
 int run_relay(void);

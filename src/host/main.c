@@ -71,6 +71,7 @@ static const struct {
     {"shutdown", probe_shutdown},         {"order", probe_order},
     {"duplex", probe_duplex},     {"tree", probe_tree},             {"nest", probe_nest},
     {"load", probe_load},         {"legacy", probe_legacy},         {"resize", probe_resize},
+    {"ident", probe_ident},       {"restrict", probe_restrict},
 };
 
 static const char *status_name(int st)

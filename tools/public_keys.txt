@@ -490,3 +490,14 @@ tail_b64
 tail_disp
 tail_len
 work
+resizes
+# identities and restricted clients (ident, restrict)
+app_container
+integrity_rid
+native_machine
+process_machine
+session
+token_err
+token_ok
+token_session
+user_kind
