@@ -22,8 +22,10 @@ rule is the plan's own):
             that OpenConsole.
   split     (query, shutdown) an arm whose outcome signature splits the matched releases of one
             runner into more than one group gets two more repeats on every matched release there.
-  limit     (shutdown) a Close that hit its limit, a rescue, or a failed cleanup gets two more
-            repeats of that cell.
+  limit     (shutdown) a Close that hit its limit, a rescue of a blocked Close, or a failed cleanup
+            gets two more repeats of that cell. (Version 1.1: since the probe also rescues sessions
+            that linger after a returned Close, only a rescue with close_was_blocked counts; the
+            rule's meaning is unchanged.)
   order     (order) a session in which either source's keys arrive out of order, or the acknowledged
             alternation is broken, gets five more repeats of that cell.
 Caps: 4,000 rows and 120 jobs' worth of estimated time; rows past the cap are listed as deferred,
@@ -220,6 +222,8 @@ def rules(rows, cfg, versions):
         if r.probe != "shutdown":
             continue
         cl, rs, cu = r.one("close") or {}, r.one("rescue"), r.one("cleanup") or {}
+        if rs is not None and "close_was_blocked" in rs:
+            rs = rs if rs.get("close_was_blocked") else None
         if cl.get("timed_out") or rs or cu.get("ok") is False:
             more("limit", r, 2, f"close limit {bool(cl.get('timed_out'))}, rescue {bool(rs)}, cleanup {cu.get('ok')}")
 
@@ -312,7 +316,7 @@ def main():
             est += e
         else:
             deferred.append(row)
-    doc = {"schema": 2, "rules_version": 1, "sources": sources, "rows": out, "deferred": deferred}
+    doc = {"schema": 2, "rules_version": "1.1", "sources": sources, "rows": out, "deferred": deferred}
     Path(a.out).write_text(json.dumps(doc, indent=1) + "\n")
     counts = defaultdict(int)
     for r in out:

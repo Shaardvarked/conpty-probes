@@ -136,24 +136,36 @@ static void rec_procs(arm_t *a, const char *label)
     rec_end();
 }
 
-/* Close with a limit; if it has not returned, the rescue runs and the Close thread gets 10 s more. */
+/* Close with a limit. With a rescue (the arms that block I/O): if Close has not returned, the rescue
+ * runs and the Close thread gets 10 s more; if it returned but the child or the host is still running
+ * 3 s after it began (waits "linger"), the rescue runs too. Either way, what follows the rescue is
+ * recorded (waits "after-rescue"). */
 static void close_and_rescue(arm_t *a, DWORD limit_ms, void (*rescue)(void *), void *ctx)
 {
     int returned = sess_close(&a->s, limit_ms);
+    LONG64 t0;
+    DWORD w = WAIT_OBJECT_0, code;
 
     rec_procs(a, "after-close");
-    if (!returned && rescue) {
-        LONG64 t0 = ticks();
-        DWORD w;
-        rescue(ctx);
-        w = a->s.close_thread ? WaitForSingleObject(a->s.close_thread, 10000) : WAIT_FAILED;
-        rec_begin("rescue");
-        rec_int("t_start", t0);
-        rec_bool("close_returned", w == WAIT_OBJECT_0);
-        rec_int("t", ticks());
-        rec_end();
-        rec_procs(a, "after-rescue");
+    if (!rescue)
+        return;
+    if (returned) {
+        arm_wait3(a, a->s.t_close_start, 3000, 0, "linger");
+        if (proc_state(&a->s.child, 0, &code) != PS_LIVE && proc_state(&a->s.host, 0, &code) != PS_LIVE)
+            return;
     }
+    t0 = ticks();
+    rescue(ctx);
+    if (!returned)
+        w = a->s.close_thread ? WaitForSingleObject(a->s.close_thread, 10000) : WAIT_FAILED;
+    rec_begin("rescue");
+    rec_int("t_start", t0);
+    rec_bool("close_was_blocked", !returned);
+    rec_bool("close_returned", w == WAIT_OBJECT_0);
+    rec_int("t", ticks());
+    rec_end();
+    arm_wait3(a, t0, 5000, 0, "after-rescue");
+    rec_procs(a, "after-rescue");
 }
 
 typedef struct {

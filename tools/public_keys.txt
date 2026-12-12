@@ -42,6 +42,7 @@ client_type
 close_input
 close_returned
 close_thread_left
+close_was_blocked
 closed
 col_answered
 cols
