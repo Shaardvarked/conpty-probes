@@ -83,6 +83,7 @@ declaration the wrapper does not recognise is not called.
 | `query-smoke` (probe `query`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few query arms, run only when named, to check the harness on real hosts. |
 | `shutdown-smoke` (probe `shutdown`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The shutdown arms on the pilot combinations, run only when named. |
 | `order-smoke` (probe `order`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The order arms on the pilot combinations, run only when named. |
+| `shutdown-inblock` (probe `shutdown`), only when named | inbox + matched + dll | 1 | 1 | behaviour | The inblock arm alone, rerun after its idle child was given a 10-minute hold. |
 
 <!-- end of generated part -->
 

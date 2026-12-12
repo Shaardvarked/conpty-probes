@@ -1321,10 +1321,10 @@ int main(int argc, char **argv)
         return mode_emit();
     if (strcmp(mode, "scroll") == 0)
         return mode_scroll();
-    if (strcmp(mode, "idle") == 0) {
+    if (strcmp(mode, "idle") == 0) { /* idle [hold=MS]: exit code 4 means the hold ran out */
         SetConsoleCtrlHandler(on_ctrl, TRUE);
         emit(1, "READY idle");
-        Sleep(60000);
+        Sleep((DWORD)atoi(arg("hold", "60000")));
         return 4;
     }
     if (strcmp(mode, "stdin") == 0)

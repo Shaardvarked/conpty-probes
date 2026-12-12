@@ -9,9 +9,10 @@
  *                   Close thread is given 10 s more.
  *   broken[-rel]    the child floods; the host parks its reader and closes its end of the output
  *                   pipe; 1 s later the child's write state, then Close.
- *   inblock         the child never reads input; the host writes 64 KiB blocks to the input pipe
- *                   from its own thread until none completes for 1 s (or 64 MiB), cancels the
- *                   blocked write, then Close.
+ *   inblock         the child never reads input (it idles for 10 minutes); the host writes 64 KiB
+ *                   blocks to the input pipe from its own thread until none completes for 1 s, or
+ *                   64 MiB are written, or 60 s pass; cancels a blocked write; then Close. (The
+ *                   child once held only 60 s, so its own exit could fall inside the arm.)
  *   both            the child floods and never reads input; the output reader parked and the input
  *                   writer blocked, then Close; the rescue resumes the reader and cancels the writer.
  *   noclient        Close with no child ever created.
@@ -311,7 +312,8 @@ int probe_shutdown(const char *arm)
         HANDLE iwt = NULL;
         int blocked;
 
-        if (!arm_start(&a, &o, "idle", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
+        /* the idle child holds 10 minutes, so only Close can end it within the arm */
+        if (!arm_start(&a, &o, "idle hold=600000", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
             ret = ST_SETUP_FAILED;
             goto done;
         }

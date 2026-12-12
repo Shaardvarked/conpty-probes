@@ -1122,7 +1122,7 @@
         "full-rel": 18,
         "broken": 9,
         "broken-rel": 9,
-        "inblock": 8,
+        "inblock": 75,
         "both": 20,
         "noclient": 2,
         "nego": 3,
@@ -1380,7 +1380,7 @@
         "full-rel": 18,
         "broken": 9,
         "broken-rel": 9,
-        "inblock": 8,
+        "inblock": 75,
         "both": 20,
         "noclient": 2,
         "nego": 3,
@@ -1417,6 +1417,22 @@
         "rf.vt-inject-mfp"
       ],
       "about": "The order arms on the pilot combinations, run only when named."
+    },
+    "shutdown-inblock": {
+      "probe": "shutdown",
+      "set": "core",
+      "repeats": 1,
+      "est_s": 8,
+      "watchdog_s": 150,
+      "claim": "behaviour",
+      "arms": [
+        "inblock"
+      ],
+      "est_arm_s": {
+        "inblock": 75
+      },
+      "about": "The inblock arm alone, rerun after its idle child was given a 10-minute hold.",
+      "on_request": true
     }
   },
   "pilot": {
