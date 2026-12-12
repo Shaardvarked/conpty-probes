@@ -298,6 +298,7 @@ int probe_ops(const char *arm);
 int probe_signals(const char *arm);
 int probe_clearcompat(const char *arm);
 int probe_pack(const char *arm);
+int probe_input(const char *arm);
 int run_owner(void);
 int run_stdio_inner(void);
 int run_attach_helper(void);

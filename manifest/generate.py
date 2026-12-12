@@ -68,6 +68,8 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None):
             probe = p.get("probe", key)
             if probes and probe not in probes and key not in probes:
                 continue
+            if p.get("on_request") and not (probes and key in probes):
+                continue
             for combo in expand(p["set"], cfg["sets"], sets):
                 if pilot and combo not in pilot_combos:
                     continue
@@ -76,15 +78,18 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None):
                     reps = cfg["pilot"]["repeats"]
                 for arm in p["arms"]:
                     for rep in range(1, reps + 1):
-                        rows.append({
+                        row = {
                             "row": row_id(runner, combo, probe, arm, str(rep)),
                             "runner": runner,
                             "combo": combo,
                             "probe": probe,
                             "arm": arm,
                             "repeat": rep,
-                            "est_s": p["est_s"],
-                        })
+                            "est_s": p.get("est_arm_s", {}).get(arm, p["est_s"]),
+                        }
+                        if "watchdog_s" in p:
+                            row["watchdog_s"] = p["watchdog_s"]
+                        rows.append(row)
     ids = [r["row"] for r in rows]
     if len(ids) != len(set(ids)):
         raise SystemExit("duplicate row ids")

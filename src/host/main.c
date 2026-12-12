@@ -67,6 +67,7 @@ static const struct {
     {"stdio", probe_stdio},       {"leak", probe_leak},             {"ownerdeath", probe_ownerdeath},
     {"shmtest", probe_shmtest},   {"render", probe_render},         {"ops", probe_ops},
     {"signals", probe_signals},   {"clearcompat", probe_clearcompat}, {"pack", probe_pack},
+    {"input", probe_input},
 };
 
 static const char *status_name(int st)
@@ -196,6 +197,8 @@ static int run_one(const char *line, const char *outdir, DWORD watchdog_s)
 
     if (r)
         sscanf(r + 4, "%63[^ \t\r\n]", row);
+    if (strstr(line, " watchdog=")) /* a per-row watchdog from the manifest */
+        watchdog_s = (DWORD)atoi(strstr(line, " watchdog=") + 10);
     if (!row[0])
         return 0;
     snprintf(outp, sizeof outp, "%s\\%s.jsonl", outdir, row);

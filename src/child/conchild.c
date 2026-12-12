@@ -27,6 +27,10 @@
  *                      (window) window state and rows 0-1, (poll) also the screen buffer info,
  *                      every 25 ms; on BASE-challenge write CHALLENGE-n; on BASE-snapshot record
  *                      the screen buffer info and rows 0-15; exit 8 on BASE-stop or after 60 s
+ *   read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt [regime=pend|queue]
+ *        [cp=N|keep] [cap=N] [first=ms] [drain=ms]
+ *                      READY, then on each BASE-go read one item's input with timed, cancellable
+ *                      reads and record every read (see mode_read); exit 0 on BASE-stop
  *   shmtest n=N [die=POINT:K]
  *                      write N records; with die, kill itself at POINT of record K (points:
  *                      before-reserve after-reserve mid-payload before-publish); exit 0
@@ -623,6 +627,268 @@ static int mode_watch(void)
     return 8;
 }
 
+/* ---------- read: what each read API returns for terminal input ---------- */
+
+enum { API_READFILE = 0, API_READCONSOLE, API_READINPUT };
+
+typedef struct {
+    int api;
+    DWORD cap;
+    HANDLE start, done, thread;
+    unsigned char *buf;
+    DWORD n, err;
+    BOOL ok;
+    LARGE_INTEGER t0, t1;
+} reader_t;
+
+static DWORD WINAPI reader_thread(LPVOID p)
+{
+    reader_t *r = p;
+
+    for (;;) {
+        WaitForSingleObject(r->start, INFINITE);
+        r->n = 0;
+        QueryPerformanceCounter(&r->t0);
+        if (r->api == API_READFILE)
+            r->ok = ReadFile(con_in, r->buf, r->cap, &r->n, NULL);
+        else if (r->api == API_READCONSOLE)
+            r->ok = ReadConsoleW(con_in, r->buf, r->cap, &r->n, NULL);
+        else
+            r->ok = ReadConsoleInputW(con_in, (INPUT_RECORD *)r->buf, r->cap, &r->n);
+        QueryPerformanceCounter(&r->t1);
+        r->err = r->ok ? 0 : GetLastError();
+        SetEvent(r->done);
+    }
+}
+
+static unsigned long fnv(unsigned long h, const void *p, size_t n)
+{
+    const unsigned char *b = p;
+    while (n--)
+        h = ((h ^ *b++) * 16777619UL) & 0xffffffffUL;
+    return h;
+}
+
+static void hexs(char *out, size_t cap, const unsigned char *b, size_t n)
+{
+    static const char d[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < n && 2 * i + 2 < cap; i++) {
+        out[2 * i] = d[b[i] >> 4];
+        out[2 * i + 1] = d[b[i] & 15];
+    }
+    out[2 * i] = 0;
+}
+
+/* The data of one read, in records: the first 64 bytes (32 UTF-16 units) in the rd record, the
+ * rest in rx records of 96 bytes each. UTF-16 units appear little-endian in the hex. */
+static void emit_data(int g, int k, const unsigned char *b, size_t nbytes, const char *head)
+{
+    char hx[200];
+    size_t first = nbytes < 64 ? nbytes : 64, off;
+
+    hexs(hx, sizeof hx, b, first);
+    emit(1, "%s x=%s", head, hx);
+    for (off = first; off < nbytes; off += 96) {
+        size_t m = nbytes - off < 96 ? nbytes - off : 96;
+        hexs(hx, sizeof hx, b + off, m);
+        emit(1, "rx g=%d k=%d o=%lu x=%s", g, k, (unsigned long)off, hx);
+    }
+}
+
+static void emit_record(int g, int k, int i, const INPUT_RECORD *r)
+{
+    switch (r->EventType) {
+    case KEY_EVENT:
+        emit(1, "ev g=%d k=%d i=%d key d=%d r=%u vk=0x%x sc=0x%x ch=0x%x cks=0x%lx", g, k, i, r->Event.KeyEvent.bKeyDown,
+             r->Event.KeyEvent.wRepeatCount, r->Event.KeyEvent.wVirtualKeyCode, r->Event.KeyEvent.wVirtualScanCode,
+             r->Event.KeyEvent.uChar.UnicodeChar, (unsigned long)r->Event.KeyEvent.dwControlKeyState);
+        break;
+    case MOUSE_EVENT:
+        emit(1, "ev g=%d k=%d i=%d mouse x=%d y=%d b=0x%lx cks=0x%lx f=0x%lx", g, k, i,
+             r->Event.MouseEvent.dwMousePosition.X, r->Event.MouseEvent.dwMousePosition.Y,
+             (unsigned long)r->Event.MouseEvent.dwButtonState, (unsigned long)r->Event.MouseEvent.dwControlKeyState,
+             (unsigned long)r->Event.MouseEvent.dwEventFlags);
+        break;
+    case WINDOW_BUFFER_SIZE_EVENT:
+        emit(1, "ev g=%d k=%d i=%d size %dx%d", g, k, i, r->Event.WindowBufferSizeEvent.dwSize.X,
+             r->Event.WindowBufferSizeEvent.dwSize.Y);
+        break;
+    case FOCUS_EVENT:
+        emit(1, "ev g=%d k=%d i=%d focus %d", g, k, i, r->Event.FocusEvent.bSetFocus);
+        break;
+    case MENU_EVENT:
+        emit(1, "ev g=%d k=%d i=%d menu %u", g, k, i, r->Event.MenuEvent.dwCommandId);
+        break;
+    default:
+        emit(1, "ev g=%d k=%d i=%d type=%u", g, k, i, r->EventType);
+    }
+}
+
+/* What a record contributes to the item's hash: the fields that carry input. */
+static unsigned long record_hash(unsigned long h, const INPUT_RECORD *r)
+{
+    WORD t = r->EventType;
+    h = fnv(h, &t, sizeof t);
+    if (t == KEY_EVENT) {
+        const KEY_EVENT_RECORD *k = &r->Event.KeyEvent;
+        h = fnv(h, &k->bKeyDown, sizeof k->bKeyDown);
+        h = fnv(h, &k->wRepeatCount, sizeof k->wRepeatCount);
+        h = fnv(h, &k->wVirtualKeyCode, sizeof k->wVirtualKeyCode);
+        h = fnv(h, &k->uChar.UnicodeChar, sizeof k->uChar.UnicodeChar);
+        h = fnv(h, &k->dwControlKeyState, sizeof k->dwControlKeyState);
+    } else if (t == MOUSE_EVENT) {
+        h = fnv(h, &r->Event.MouseEvent, sizeof r->Event.MouseEvent);
+    } else if (t == FOCUS_EVENT) {
+        h = fnv(h, &r->Event.FocusEvent.bSetFocus, sizeof r->Event.FocusEvent.bSetFocus);
+    }
+    return h;
+}
+
+static DWORD read_mode_bits(const char *mode, DWORD dflt)
+{
+    const DWORD base = ENABLE_EXTENDED_FLAGS; /* QuickEdit off */
+    if (strcmp(mode, "raw") == 0 || strcmp(mode, "rec") == 0)
+        return base;
+    if (strcmp(mode, "vt") == 0 || strcmp(mode, "recvt") == 0)
+        return base | ENABLE_VIRTUAL_TERMINAL_INPUT;
+    if (strcmp(mode, "proc") == 0)
+        return base | ENABLE_PROCESSED_INPUT;
+    if (strcmp(mode, "cooked") == 0)
+        return (dflt & ~(DWORD)(ENABLE_QUICK_EDIT_MODE | ENABLE_VIRTUAL_TERMINAL_INPUT)) | base | ENABLE_PROCESSED_INPUT |
+               ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+    if (strcmp(mode, "recmw") == 0)
+        return base | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT;
+    return dflt;
+}
+
+/* read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt
+ *      [regime=pend|queue] [cp=65001|keep] [cap=N] [first=ms] [drain=ms]
+ * Each go event starts one item. In regime pend the child announces "enter g=N " and enters a
+ * read before the host writes; in regime queue the host has written before the go. The item's
+ * first read times out after first= ms, later ones after drain= ms; a read that times out is
+ * cancelled (CancelSynchronousIo) and the item ends ("drained g=N "). A read that cannot be
+ * cancelled retires the session. */
+static int mode_read(void)
+{
+    const char *apis = arg("api", "readfile"), *mode = arg("mode", "raw"), *regime = arg("regime", "pend");
+    const char *cps = arg("cp", "65001");
+    DWORD first_ms = (DWORD)atoi(arg("first", "1500")), drain_ms = (DWORD)atoi(arg("drain", "200"));
+    DWORD dflt = 0, want, after = 0, unit;
+    UINT cp0 = GetConsoleCP(), ocp0 = GetConsoleOutputCP();
+    BOOL got, set, cpset = TRUE;
+    reader_t r;
+    HANDLE ev[2];
+    int g, pend = strcmp(regime, "pend") == 0;
+
+    memset(&r, 0, sizeof r);
+    r.api = strcmp(apis, "readconsole") == 0 ? API_READCONSOLE
+            : strcmp(apis, "readinput") == 0 ? API_READINPUT
+                                             : API_READFILE;
+    unit = r.api == API_READFILE ? 1 : r.api == API_READCONSOLE ? sizeof(WCHAR) : sizeof(INPUT_RECORD);
+    r.cap = (DWORD)atoi(arg("cap", r.api == API_READINPUT ? "64" : "256"));
+    r.buf = calloc(r.cap ? r.cap : 1, unit);
+    r.start = CreateEventW(NULL, FALSE, FALSE, NULL);
+    r.done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (strcmp(cps, "keep") != 0)
+        cpset = SetConsoleCP((UINT)atoi(cps));
+    got = GetConsoleMode(con_in, &dflt);
+    want = read_mode_bits(mode, dflt);
+    set = SetConsoleMode(con_in, want);
+    GetConsoleMode(con_in, &after);
+    emit(1, "inmode api=%s mode=%s regime=%s get_ok=%d default=0x%lx want=0x%lx set_ok=%d err=%lu after=0x%lx", apis,
+         mode, regime, got, (unsigned long)dflt, (unsigned long)want, set, (unsigned long)(set ? 0 : GetLastError()),
+         (unsigned long)after);
+    emit(1, "cp default=%u out_default=%u set=%s set_ok=%d now=%u cap=%lu first=%lu drain=%lu", cp0, ocp0, cps, cpset,
+         GetConsoleCP(), (unsigned long)r.cap, (unsigned long)first_ms, (unsigned long)drain_ms);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    r.thread = CreateThread(NULL, 0, reader_thread, &r, 0, NULL);
+    ev[0] = open_ev("go");
+    ev[1] = open_ev("stop");
+    if (!r.buf || !r.start || !r.done || !r.thread || !ev[0] || !ev[1]) {
+        emit(1, "read-setup-failed err=%lu", (unsigned long)GetLastError());
+        return 11;
+    }
+    emit(1, "READY read");
+    for (g = 1;; g++) {
+        DWORD w = WaitForMultipleObjects(2, ev, FALSE, 120000);
+        unsigned long h = 2166136261UL;
+        unsigned long long total = 0;
+        int k, reads = 0, zero = 0, errors = 0, late = 0, cancelled = 0, details = 0;
+        LONG64 tf = 0, tl = 0;
+
+        if (w != WAIT_OBJECT_0) {
+            emit(1, w == WAIT_OBJECT_0 + 1 ? "stop" : "timeout");
+            return w == WAIT_OBJECT_0 + 1 ? 0 : 12;
+        }
+        if (pend)
+            emit(1, "enter g=%d ", g);
+        for (k = 1;; k++) {
+            DWORD wd;
+            int is_late = 0;
+            char head[160];
+
+            SetEvent(r.start);
+            wd = WaitForSingleObject(r.done, k == 1 ? first_ms : drain_ms);
+            if (wd == WAIT_TIMEOUT) {
+                BOOL c = CancelSynchronousIo(r.thread);
+                DWORD cerr = c ? 0 : GetLastError(), w2 = WaitForSingleObject(r.done, 2000);
+                if (w2 != WAIT_OBJECT_0) {
+                    emit(1, "unresolved g=%d k=%d cancel_ok=%d cancel_err=%lu", g, k, c, (unsigned long)cerr);
+                    emit(1, "drained g=%d reads=%d n=%llu h=%08lx zero=%d errors=%d late=%d unresolved=1 ", g, reads,
+                         total, h, zero, errors, late);
+                    emit(1, "retired");
+                    WaitForSingleObject(ev[1], 120000);
+                    return 10;
+                }
+                cancelled = 1;
+                if (!(r.ok && r.n > 0)) {
+                    emit(1, "cancel g=%d k=%d cancel_ok=%d cancel_err=%lu read_ok=%d read_err=%lu n=%lu t0=%lld t1=%lld",
+                         g, k, c, (unsigned long)cerr, r.ok, (unsigned long)r.err, (unsigned long)r.n, r.t0.QuadPart,
+                         r.t1.QuadPart);
+                    break;
+                }
+                is_late = 1; /* completed with data after the cancellation was requested */
+                late++;
+            }
+            reads++;
+            if (!tf)
+                tf = r.t1.QuadPart;
+            tl = r.t1.QuadPart;
+            if (!r.ok)
+                errors++;
+            else if (r.n == 0)
+                zero++;
+            if (r.ok && r.api != API_READINPUT) {
+                h = fnv(h, r.buf, (size_t)r.n * unit);
+                total += r.n;
+            } else if (r.ok) {
+                DWORD i;
+                for (i = 0; i < r.n; i++)
+                    h = record_hash(h, (INPUT_RECORD *)r.buf + i);
+                total += r.n;
+            }
+            if (details < 48) {
+                details++;
+                snprintf(head, sizeof head, "rd g=%d k=%d ok=%d n=%lu err=%lu late=%d t0=%lld t1=%lld", g, k, r.ok,
+                         (unsigned long)r.n, (unsigned long)r.err, is_late, r.t0.QuadPart, r.t1.QuadPart);
+                if (r.ok && r.api != API_READINPUT) {
+                    emit_data(g, k, r.buf, (size_t)r.n * unit, head);
+                } else {
+                    DWORD i;
+                    emit(1, "%s", head);
+                    for (i = 0; r.ok && i < r.n && i < 128; i++)
+                        emit_record(g, k, (int)i, (INPUT_RECORD *)r.buf + i);
+                }
+            }
+            if (is_late || (!r.ok && errors >= 3))
+                break;
+        }
+        emit(1, "drained g=%d reads=%d n=%llu h=%08lx zero=%d errors=%d late=%d cancelled=%d tf=%lld tl=%lld ", g,
+             reads, total, h, zero, errors, late, cancelled, tf, tl);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -698,6 +964,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "watch") == 0)
         return mode_watch();
+    if (strcmp(mode, "read") == 0)
+        return mode_read();
     emit(1, "unknown-mode");
     return 2;
 }

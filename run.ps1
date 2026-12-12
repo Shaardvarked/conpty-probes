@@ -96,7 +96,10 @@ foreach ($combo in ($entry.rows | ForEach-Object { $_.combo } | Sort-Object -Uni
 
 # ---------- run ----------
 
-$rows = foreach ($r in $entry.rows) { "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])" }
+$rows = foreach ($r in $entry.rows) {
+    $wd = if ($r.watchdog_s) { " watchdog=$($r.watchdog_s)" } else { "" }
+    "probe=$($r.probe) arm=$($r.arm) row=$($r.row)$($comboArgs[$r.combo])$wd"
+}
 $rowsFile = Join-Path $root "rows.txt"
 Set-Content -Path $rowsFile -Value $rows -Encoding ascii
 $log = Join-Path $raw "batch.log"

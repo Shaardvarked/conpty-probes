@@ -14,8 +14,10 @@ def render(cfg):
     for key, p in cfg["probes"].items():
         sets = " + ".join(cfg["sets"].get(p["set"], [p["set"]]))
         reps = str(p["repeats"]) + (f" ({p['repeats_mixed2']} on mixed2)" if "repeats_mixed2" in p else "")
-        name = key if p.get("probe", key) == key else f"{key} (`{p['probe']}`)"
-        lines.append(f"| `{name}` | {sets} | {len(p['arms'])} | {reps} | {p['claim']} | {p['about']} |")
+        name = f"`{key}`" if p.get("probe", key) == key else f"`{key}` (probe `{p['probe']}`)"
+        if p.get("on_request"):
+            name += ", only when named"
+        lines.append(f"| {name} | {sets} | {len(p['arms'])} | {reps} | {p['claim']} | {p['about']} |")
     return "\n".join([BEGIN, "", *lines, "", END])
 
 

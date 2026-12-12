@@ -28,6 +28,7 @@ close_input
 close_thread_left
 col_answered
 cols
+completed
 conhost_sha256
 conhost_version
 created
@@ -51,12 +52,14 @@ dll_file
 dll_load_err
 dll_sha256
 dll_version
+drained
 dropped
 dropped_actions
 e
 edition
 elevated
 elevation_ok
+entered
 eof
 eof_err
 eof_observable
@@ -68,6 +71,9 @@ events_ok
 exit_code
 failed
 flags
+g
+group
+h
 handle_delta
 handles
 handles_left
@@ -103,6 +109,7 @@ inner_exit_code
 inner_setup_failed
 installation_type
 is_close
+items
 kernel32_ClearPseudoConsole
 kernel32_ClosePseudoConsole
 kernel32_CreatePseudoConsole
@@ -125,11 +132,14 @@ last_state
 leftover_images
 leftover_processes
 leftover_wait_ticks
+len
 line
 marker
+mode
 model_invalid_reason
 model_valid
 n
+name
 native_arch
 note
 nth
@@ -150,6 +160,7 @@ owner_is_window
 owner_open_err
 owner_state
 owner_t
+parts
 phase
 pid
 poll1ms
@@ -163,6 +174,7 @@ reader_cancelled
 rec
 records
 records_complete
+regime
 release
 release_first
 reopenable_after_teardown
@@ -173,6 +185,7 @@ reported
 req
 reserved
 result
+retired
 ring
 ring_index
 ring_ok
@@ -201,6 +214,8 @@ t1
 t_end
 t_queued
 t_start
+t_w0
+t_w1
 t_waited_from
 tag
 terminated_any
@@ -209,6 +224,7 @@ torn
 ubr
 unknown_sequences
 version
+wait_ms
 watchdog_fired
 watchdog_s
 what
