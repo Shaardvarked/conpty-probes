@@ -76,10 +76,12 @@ declaration the wrapper does not recognise is not called.
 | `input-parse` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 15 | 1 | behaviour | Parser state: eight sequences whole, split at their significant points 50 ms apart, split 600 ms apart, and twice in one write, in a cold session and after one win32-input-mode key; and one write in which a sequence straddles byte 4,095, 4,096 or 4,097. |
 | `input-conv` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 33 | 1 | behaviour | Conversion: UTF-8 input of each length, a combining sequence and a mix, read with the input code page 437, 1252 or 65001 and capacities of 1-4 units and 256; line input with each output code page; the default code pages and keyboard layout recorded. |
 | `input-mfp` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 9 | 1 | behaviour | Mouse (SGR, X10, urxvt, wheel, two buttons, batches, clicks 100 and 700 ms apart), focus and paste reports, forced and after the child's own mode requests, as records and as VT input. |
+| `order` | inbox + matched + dll-newest | 15 | 3 | behaviour | Input through the pipe and through a helper attached to the console with WriteConsoleInputW: each alone, with an idle helper, alternating with acknowledgement, unfenced together, and the pipe after the helper detaches; and injected mouse and focus records. |
 | `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 10 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
 | `wake-smoke` (probe `wake`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The wake trials at 500 per session, run only when named, to time them before the full allocation. |
 | `query-smoke` (probe `query`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few query arms, run only when named, to check the harness on real hosts. |
 | `shutdown-smoke` (probe `shutdown`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The shutdown arms on the pilot combinations, run only when named. |
+| `order-smoke` (probe `order`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The order arms on the pilot combinations, run only when named. |
 
 <!-- end of generated part -->
 

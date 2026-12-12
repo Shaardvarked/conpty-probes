@@ -37,6 +37,7 @@ REQUIRED = {
     "signals": {"op": 1, "sample": 1, "output": 1, "ring": 1},
     "clearcompat": {"op": 2, "sample": 1, "output": 1, "ring": 1, "cleanup": 1},
     "pack": {"layout": 1, "output": 1, "ring": 1},
+    "order": {"ready": 1, "order-arm": 1, "order-end": 1, "output": 1, "ring": 1, "cleanup": 1},
     "shutdown": {"shutdown-arm": 1, "close": 1, "output": 1, "ring": 1, "cleanup": 1},
     "query": {"ready": 1, "output": 1, "ring": 1, "cleanup": 1},
     "wake": {"ready": 1, "wake-chunk": 1, "output": 1, "ring": 1, "cleanup": 1},

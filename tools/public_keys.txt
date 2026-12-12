@@ -1,6 +1,7 @@
 # Keys allowed in published records (tools/publish.py). Every key the host can write must be
 # listed here, or publication drops it and the test in tests/test_publish.py fails. Add a key
 # only after deciding which class it belongs to in publish.py (token, path, text or plain).
+acked
 actions_total
 api
 api_loaded
@@ -8,6 +9,7 @@ args
 arm
 assign
 assign_err
+attached
 available
 backlog
 blocked
@@ -52,6 +54,7 @@ deadline_ms
 decision
 delayed
 delta_us
+detached
 die
 display_version
 dll_ConptyClearPseudoConsole
@@ -133,6 +136,7 @@ inner_exit_code
 inner_setup_failed
 installation_type
 is_close
+item
 items
 k_begun
 k_done
@@ -263,6 +267,8 @@ sha256
 showhide_abi
 size
 spawn_ok
+spawned
+src
 started
 status
 stderr_mark_in_host_file

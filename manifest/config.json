@@ -89,6 +89,11 @@
     "wake-base": [
       "matched-middle",
       "dll-newest"
+    ],
+    "order": [
+      "inbox",
+      "matched",
+      "dll-newest"
     ]
   },
   "probes": {
@@ -1234,6 +1239,31 @@
       ],
       "about": "Mouse (SGR, X10, urxvt, wheel, two buttons, batches, clicks 100 and 700 ms apart), focus and paste reports, forced and after the child's own mode requests, as records and as VT input."
     },
+    "order": {
+      "probe": "order",
+      "set": "order",
+      "repeats": 3,
+      "est_s": 5,
+      "claim": "behaviour",
+      "arms": [
+        "rf.raw-pipe",
+        "rf.raw-pipe-idle",
+        "rf.raw-inject",
+        "rf.raw-both-ack",
+        "rf.raw-both-unfenced",
+        "rf.raw-pipe-after-detach",
+        "ri.rec-pipe",
+        "ri.rec-pipe-idle",
+        "ri.rec-inject",
+        "ri.rec-both-ack",
+        "ri.rec-both-unfenced",
+        "ri.rec-pipe-after-detach",
+        "ri.recmw-inject-mfp",
+        "ri.rec-inject-mfp",
+        "rf.vt-inject-mfp"
+      ],
+      "about": "Input through the pipe and through a helper attached to the console with WriteConsoleInputW: each alone, with an idle helper, alternating with acknowledgement, unfenced together, and the pipe after the helper detaches; and injected mouse and focus records."
+    },
     "input-smoke": {
       "probe": "input",
       "set": "core+mixed2",
@@ -1350,6 +1380,32 @@
         "handler-rel": 6
       },
       "about": "The shutdown arms on the pilot combinations, run only when named."
+    },
+    "order-smoke": {
+      "probe": "order",
+      "set": "core+mixed2",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 5,
+      "claim": "behaviour",
+      "arms": [
+        "rf.raw-pipe",
+        "rf.raw-pipe-idle",
+        "rf.raw-inject",
+        "rf.raw-both-ack",
+        "rf.raw-both-unfenced",
+        "rf.raw-pipe-after-detach",
+        "ri.rec-pipe",
+        "ri.rec-pipe-idle",
+        "ri.rec-inject",
+        "ri.rec-both-ack",
+        "ri.rec-both-unfenced",
+        "ri.rec-pipe-after-detach",
+        "ri.recmw-inject-mfp",
+        "ri.rec-inject-mfp",
+        "rf.vt-inject-mfp"
+      ],
+      "about": "The order arms on the pilot combinations, run only when named."
     }
   },
   "pilot": {

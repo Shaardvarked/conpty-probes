@@ -38,6 +38,9 @@
  *                      writes output as fast as the console takes it, each write published in a
  *                      shared table (see mode_flood); never reads input
  *   handler [hold=ms]  idle; its close handler writes <<CLOSE-MARKER>> and records the write
+ *   inject pid=N plan=ITEMS [burst=1]
+ *                      a helper without a console: attaches to process N's console and injects
+ *                      input records on BASE-go (see mode_inject)
  *   shmtest n=N [die=POINT:K]
  *                      write N records; with die, kill itself at POINT of record K (points:
  *                      before-reserve after-reserve mid-payload before-publish); exit 0
@@ -1156,6 +1159,118 @@ static BOOL WINAPI on_close_marker(DWORD type)
     return TRUE;
 }
 
+/* ---------- inject: a helper outside the pseudoconsole ---------- */
+
+static int inject_item(HANDLE conin, const char *item, int i)
+{
+    INPUT_RECORD r[2];
+    DWORD n = 0, w = 0;
+    LARGE_INTEGER t0, t1;
+    BOOL ok;
+
+    memset(r, 0, sizeof r);
+    if (strcmp(item, "M1") == 0 || strcmp(item, "M0") == 0 || strcmp(item, "MV") == 0) {
+        r[0].EventType = MOUSE_EVENT;
+        r[0].Event.MouseEvent.dwMousePosition.X = item[1] == 'V' ? 12 : 10;
+        r[0].Event.MouseEvent.dwMousePosition.Y = item[1] == 'V' ? 6 : 5;
+        r[0].Event.MouseEvent.dwButtonState = item[1] == '1' ? FROM_LEFT_1ST_BUTTON_PRESSED : 0;
+        r[0].Event.MouseEvent.dwEventFlags = item[1] == 'V' ? MOUSE_MOVED : 0;
+        n = 1;
+    } else if (strcmp(item, "F1") == 0 || strcmp(item, "F0") == 0) {
+        r[0].EventType = FOCUS_EVENT;
+        r[0].Event.FocusEvent.bSetFocus = item[1] == '1';
+        n = 1;
+    } else {
+        WCHAR c = (WCHAR)(unsigned char)item[0];
+        SHORT vk = VkKeyScanW(c);
+        int k;
+        for (k = 0; k < 2; k++) {
+            r[k].EventType = KEY_EVENT;
+            r[k].Event.KeyEvent.bKeyDown = k == 0;
+            r[k].Event.KeyEvent.wRepeatCount = 1;
+            r[k].Event.KeyEvent.wVirtualKeyCode = (WORD)(vk & 0xff);
+            r[k].Event.KeyEvent.wVirtualScanCode = (WORD)MapVirtualKeyW((UINT)(vk & 0xff), MAPVK_VK_TO_VSC);
+            r[k].Event.KeyEvent.uChar.UnicodeChar = c;
+            r[k].Event.KeyEvent.dwControlKeyState = (vk >> 8) & 1 ? SHIFT_PRESSED : 0;
+        }
+        n = 2;
+    }
+    QueryPerformanceCounter(&t0);
+    ok = WriteConsoleInputW(conin, r, n, &w);
+    QueryPerformanceCounter(&t1);
+    emit(5, "H inj i=%d item=%s ok=%d n=%lu written=%lu err=%lu t0=%lld t1=%lld", i, item, ok, (unsigned long)n,
+         (unsigned long)w, (unsigned long)(ok ? 0 : GetLastError()), t0.QuadPart, t1.QuadPart);
+    return ok;
+}
+
+/* inject pid=N plan=ITEMS [burst=1]
+ * A helper started without a console. On the first BASE-go it attaches to process N's console,
+ * records the console's process list and opens a fresh CONIN$ (H attached); each further BASE-go
+ * injects the next plan item (all the rest with burst=1) with WriteConsoleInputW and records it
+ * (H inj, the acknowledgement). BASE-challenge detaches (H detached); BASE-stop exits. Plan items,
+ * comma-separated: a character (its key press and release), M1 or M0 (left button pressed or
+ * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out). */
+static int mode_inject(void)
+{
+    DWORD pid = (DWORD)atoi(arg("pid", "0")), list[64], n;
+    char plan[512], *items[64], *tok;
+    int burst = atoi(arg("burst", "0")), attached = 0, i = 0, nitems = 0, k;
+    HANDLE ev[3], conin = INVALID_HANDLE_VALUE;
+
+    snprintf(plan, sizeof plan, "%s", arg("plan", ""));
+    for (tok = strtok(plan, ","); tok && nitems < 64; tok = strtok(NULL, ","))
+        items[nitems++] = tok;
+    ev[0] = open_ev("go");
+    ev[1] = open_ev("challenge");
+    ev[2] = open_ev("stop");
+    FreeConsole();
+    emit(5, "H start pid=%lu target=%lu items=%d", (unsigned long)GetCurrentProcessId(), (unsigned long)pid, nitems);
+    if (!ev[0] || !ev[1] || !ev[2])
+        return 11;
+    for (;;) {
+        DWORD w = WaitForMultipleObjects(3, ev, FALSE, 120000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_OBJECT_0 + 1) { /* stop, timeout or failure */
+            emit(5, "H exit");
+            return 0;
+        }
+        if (w == WAIT_OBJECT_0 + 1) {
+            BOOL f;
+            if (conin != INVALID_HANDLE_VALUE)
+                CloseHandle(conin);
+            conin = INVALID_HANDLE_VALUE;
+            f = FreeConsole();
+            emit(5, "H detached ok=%d err=%lu", f, (unsigned long)(f ? 0 : GetLastError()));
+            attached = 0;
+            continue;
+        }
+        if (!attached) {
+            BOOL a = AttachConsole(pid);
+            DWORD e = a ? 0 : GetLastError(), ce = 0;
+            int has_child = 0, has_self = 0;
+            n = a ? GetConsoleProcessList(list, 64) : 0;
+            for (k = 0; k < (int)n && k < 64; k++) {
+                has_child |= list[k] == pid;
+                has_self |= list[k] == GetCurrentProcessId();
+            }
+            if (a) {
+                conin = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                    OPEN_EXISTING, 0, NULL);
+                ce = conin == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+            }
+            attached = a;
+            emit(5, "H attached ok=%d err=%lu members=%lu has_child=%d has_self=%d conin=%d conin_err=%lu", a,
+                 (unsigned long)e, (unsigned long)n, has_child, has_self, conin != INVALID_HANDLE_VALUE,
+                 (unsigned long)ce);
+            continue;
+        }
+        do {
+            if (i < nitems)
+                inject_item(conin, items[i], i + 1);
+            i++;
+        } while (burst && i < nitems);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -1184,6 +1299,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(mode, "stdio") == 0)
         return mode_stdio();
+    if (strcmp(mode, "inject") == 0)
+        return mode_inject();
     open_console();
     if (strcmp(mode, "short") == 0) {
         out_logged("SHORT-MARKER", "SHORT-MARKER\r\n");

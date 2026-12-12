@@ -316,6 +316,7 @@ int probe_input(const char *arm);
 int probe_wake(const char *arm);
 int probe_query(const char *arm);
 int probe_shutdown(const char *arm);
+int probe_order(const char *arm);
 int run_owner(void);
 int run_stdio_inner(void);
 int run_attach_helper(void);

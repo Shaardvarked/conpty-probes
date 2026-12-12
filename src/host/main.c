@@ -68,7 +68,7 @@ static const struct {
     {"shmtest", probe_shmtest},   {"render", probe_render},         {"ops", probe_ops},
     {"signals", probe_signals},   {"clearcompat", probe_clearcompat}, {"pack", probe_pack},
     {"input", probe_input},       {"wake", probe_wake},           {"query", probe_query},
-    {"shutdown", probe_shutdown},
+    {"shutdown", probe_shutdown},         {"order", probe_order},
 };
 
 static const char *status_name(int st)
