@@ -300,7 +300,7 @@ static void test_replies(void)
     static const struct {
         const char *q, *a, *b;
     } t[] = {
-        {"\x1b[>c", "\x1b[>0;10;1c", "\x1b[>41;380;0c"},
+        {"\x1b[>c", "\x1b[>1;95;0c", "\x1b[>41;380;0c"},
         {"\x1b[=c", "\x1bP!|00000000\x1b\\", "\x1bP!|7E565445\x1b\\"},
         {"\x1b[5n", "\x1b[0n", "\x1b[3n"},
         {"\x1b[?25$p", "\x1b[?25;1$y", "\x1b[?25;2$y"},
@@ -309,7 +309,7 @@ static void test_replies(void)
         {"\x1b[?u", "\x1b[?0u", "\x1b[?1u"},
         {"\x1b]11;?\x1b\\", "\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b]11;rgb:1234/5678/9abc\x1b\\"},
         {"\x1b]10;?\x07", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\", "\x1b]10;rgb:1234/5678/9abc\x1b\\"},
-        {"\x1bP$qm\x1b\\", "\x1bP1$r0m\x1b\\", "\x1bP1$r0;1m\x1b\\"},
+        {"\x1bP$qm\x1b\\", "\x1bP1$r0;4m\x1b\\", "\x1bP1$r0;1m\x1b\\"},
         {"\x1bP+q544e\x1b\\", "\x1bP1+r544e=70726f62652d61\x1b\\", "\x1bP1+r544e=70726f62652d62\x1b\\"},
     };
     size_t i;

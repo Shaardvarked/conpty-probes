@@ -207,6 +207,10 @@ typedef struct {
     /* export: at most export_cap action, write and chunk entries (0: all) */
     size_t export_cap;
 
+    /* reader pause (sess_pause_reader); the child executable override (NULL: conchild) */
+    volatile LONG reader_pause, reader_parked;
+    const WCHAR *exe;
+
     /* close */
     int closed;
     LONG64 t_close_start, t_close_end;
@@ -231,6 +235,13 @@ int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const cha
 void sess_write(session *s, const void *data, size_t n, const char *tag, int wait_done);
 void sess_close_input(session *s, int wait_done);
 HRESULT sess_resize(session *s, int cols, int rows, LONG64 *t0, LONG64 *t1);
+/* Parks the output reader before its next read; returns whether it parked within timeout_ms. */
+int sess_pause_reader(session *s, DWORD timeout_ms);
+void sess_resume_reader(session *s);
+/* Bytes waiting in the output pipe (-1 if unknown); only while the reader is parked. */
+long sess_backlog(session *s);
+/* Closes the host's read end of the output pipe while the reader is parked. */
+int sess_break_output(session *s);
 /* ClosePseudoConsole on its own thread; returns 1 if it returned within timeout_ms. */
 int sess_close(session *s, DWORD timeout_ms);
 int sess_wait_eof(session *s, DWORD timeout_ms);

@@ -30,4 +30,15 @@ typedef struct {
     wake_read reads[WAKE_SLOTS];
 } wake_ctl;
 
+/* flood: the child's output writes, for the shutdown probe. k_begun and t_begun are stored before
+ * each WriteFile, k_done, t_done, last_ok and last_err after it; a write is outstanding while
+ * k_begun > k_done. */
+#define FLOOD_MAGIC 0x444f4c46L /* "FLOD" */
+
+typedef struct {
+    LONG magic;
+    volatile LONG last_ok, last_err;
+    volatile LONG64 k_begun, t_begun, k_done, t_done;
+} flood_ctl;
+
 #endif

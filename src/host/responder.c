@@ -114,7 +114,8 @@ static void cpr_reply(resp_action *a, int row, int col)
 
 /* Two distinct valid replies, A (v 1) and B (v 2), for the requests other than CPR and DA1. Called
  * while the request's parameters (CSI) or string (OSC, DCS) are still in the parser. DECRQSS and
- * XTGETTCAP replies answer the queries the probes send (SGR, and the capability TN). */
+ * XTGETTCAP replies answer the queries the probes send (SGR, and the capability TN). Neither reply
+ * equals a host's own local answer (the inbox conhost answers DA2 >0;10;1c and DECRQSS 0m). */
 static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
 {
     char s[64];
@@ -123,7 +124,7 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
     s[0] = 0;
     switch (kind) {
     case REQ_DA2:
-        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[>0;10;1c" : "\x1b[>41;380;0c");
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[>1;95;0c" : "\x1b[>41;380;0c");
         break;
     case REQ_DA3:
         snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP!|00000000\x1b\\" : "\x1bP!|7E565445\x1b\\");
@@ -146,7 +147,7 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
         snprintf(s, sizeof s, "\x1b]%d;rgb:%s\x1b\\", ps, v == 1 ? "ffff/ffff/ffff" : "1234/5678/9abc");
         break;
     case REQ_DECRQSS:
-        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0;4m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
         break;
     case REQ_XTGETTCAP:
         snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r544e=70726f62652d61\x1b\\" : "\x1bP1+r544e=70726f62652d62\x1b\\");

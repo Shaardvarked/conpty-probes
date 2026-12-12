@@ -159,9 +159,16 @@ static DWORD WINAPI reader_main(LPVOID p)
 
     for (;;) {
         DWORD n = 0, err;
-        BOOL ok = ReadFile(s->out_r, tmp, sizeof tmp, &n, NULL);
+        BOOL ok;
         LONG64 t;
         int na, i;
+
+        while (InterlockedCompareExchange(&s->reader_pause, 0, 0)) {
+            InterlockedExchange(&s->reader_parked, 1);
+            Sleep(1);
+        }
+        InterlockedExchange(&s->reader_parked, 0);
+        ok = ReadFile(s->out_r, tmp, sizeof tmp, &n, NULL);
 
         err = ok ? 0 : GetLastError();
         t = ticks();
@@ -336,7 +343,7 @@ int sess_spawn(session *s, const char *mode_args, const ring_host *rh, const cha
         HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
         goto record;
     }
-    swprintf(cmd, 2048, L"\"%ls\" %ls", g_child_exe, wargs);
+    swprintf(cmd, 2048, L"\"%ls\" %ls", s->exe ? s->exe : g_child_exe, wargs);
     ok = CreateProcessW(NULL, cmd, NULL, NULL, inherit, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &si.StartupInfo,
                         &s->pi);
     s->spawn_err = ok ? 0 : GetLastError();
@@ -364,6 +371,36 @@ record:
 }
 
 /* ---------- operations ---------- */
+
+int sess_pause_reader(session *s, DWORD timeout_ms)
+{
+    LONG64 end = ticks() + (LONG64)timeout_ms * g_qpf.QuadPart / 1000;
+
+    InterlockedExchange(&s->reader_pause, 1);
+    while (!InterlockedCompareExchange(&s->reader_parked, 0, 0) && ticks() < end)
+        Sleep(1);
+    return InterlockedCompareExchange(&s->reader_parked, 0, 0) != 0;
+}
+
+void sess_resume_reader(session *s) { InterlockedExchange(&s->reader_pause, 0); }
+
+long sess_backlog(session *s)
+{
+    DWORD avail = 0;
+    if (!s->out_r || !InterlockedCompareExchange(&s->reader_parked, 0, 0))
+        return -1;
+    return PeekNamedPipe(s->out_r, NULL, 0, NULL, &avail, NULL) ? (long)avail : -1;
+}
+
+int sess_break_output(session *s)
+{
+    if (!s->out_r || !InterlockedCompareExchange(&s->reader_parked, 0, 0))
+        return 0;
+    CloseHandle(s->out_r);
+    s->out_r = NULL;
+    ledger(s, -1);
+    return 1;
+}
 
 HRESULT sess_resize(session *s, int cols, int rows, LONG64 *t0, LONG64 *t1)
 {
@@ -580,6 +617,7 @@ int sess_end(session *s)
 
     if (!s->lock_ok)
         return 1;
+    InterlockedExchange(&s->reader_pause, 0); /* a parked reader must be able to finish */
     /* the child's state as teardown begins, before anything here changes it */
     rec_begin("teardown");
     rec_proc("child", &s->child, 0);
