@@ -653,6 +653,7 @@ typedef struct {
     int quiet;                /* after this many reads, record only every 64th (0: all) */
     int tail;                 /* record the last 64 bytes of reads over 64 bytes (rt) */
     volatile LONG nreads;
+    HANDLE cancel_done;       /* sync=1: set when CancelSynchronousIo returns */
 } reader_t;
 
 static unsigned long fnv(unsigned long h, const void *p, size_t n)
@@ -792,6 +793,15 @@ static DWORD WINAPI reader_thread(LPVOID p)
         QueryPerformanceCounter(&t1);
         err = ok ? 0 : GetLastError();
         emit_read(r, k, ok, n, err, t0.QuadPart, t1.QuadPart);
+        if (r->cancel_done && !ok && err == ERROR_OPERATION_ABORTED) {
+            /* sync=1: the next read starts only after the cancelling call has returned */
+            LARGE_INTEGER w0, w1;
+            DWORD wr;
+            QueryPerformanceCounter(&w0);
+            wr = WaitForSingleObject(r->cancel_done, 5000);
+            QueryPerformanceCounter(&w1);
+            emit(1, "sync-wait k=%d got=%d t0=%lld t1=%lld", k, wr == WAIT_OBJECT_0, w0.QuadPart, w1.QuadPart);
+        }
         bad = ok && n > 0 ? 0 : bad + 1;
         if (bad >= 200) {
             emit(1, "reader-stopped k=%d", k);
@@ -879,6 +889,8 @@ static int mode_read(void)
     r.quiet = atoi(arg("quiet", "0"));
     r.tail = atoi(arg("tail", "0"));
     r.go = open_ev("go");
+    if (strcmp(arg("sync", "0"), "1") == 0)
+        r.cancel_done = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (strcmp(cps, "keep") != 0)
         cpset = SetConsoleCP((UINT)atoi(cps));
     if (atoi(arg("ocp", "0")))
@@ -940,6 +952,8 @@ static int mode_read(void)
             QueryPerformanceCounter(&t);
             c = CancelSynchronousIo(thread);
             emit(1, "cancel ok=%d err=%lu t=%lld", c, (unsigned long)(c ? 0 : GetLastError()), t.QuadPart);
+            if (r.cancel_done)
+                SetEvent(r.cancel_done);
             continue;
         }
         emit(1, "%s total=%llu H=%08lx reads=%ld", w == WAIT_OBJECT_0 ? "stop" : "timeout", r.total, r.hash,
@@ -1348,9 +1362,20 @@ int main(int argc, char **argv)
         return mode_emit();
     if (strcmp(mode, "scroll") == 0)
         return mode_scroll();
-    if (strcmp(mode, "idle") == 0) { /* idle [hold=MS]: exit code 4 means the hold ran out */
+    if (strcmp(mode, "idle") == 0) { /* idle [hold=MS] [mark=1]: exit code 4 means the hold ran out */
         SetConsoleCtrlHandler(on_ctrl, TRUE);
         emit(1, "READY idle");
+        if (strcmp(arg("mark", "0"), "1") == 0) {
+            /* which console is this: a marker written to it, its process list and window */
+            static const char mk[] = "<<IDLE-MARK>>";
+            DWORD wr = 0, plist[16], np;
+            BOOL ok = WriteFile(con_out, mk, sizeof mk - 1, &wr, NULL);
+            DWORD werr = ok ? 0 : GetLastError();
+            np = GetConsoleProcessList(plist, 16);
+            emit(1, "idle-mark ok=%d written=%lu err=%lu procs=%lu procs_err=%lu window=%d", ok, (unsigned long)wr,
+                 (unsigned long)werr, (unsigned long)np, (unsigned long)(np ? 0 : GetLastError()),
+                 GetConsoleWindow() != NULL);
+        }
         Sleep((DWORD)atoi(arg("hold", "60000")));
         return 4;
     }

@@ -447,7 +447,7 @@ int probe_shutdown(const char *arm)
         int before = strcmp(kind, "relbefore") == 0, ready;
         if (!g_api.release)
             return unsupported("no ReleasePseudoConsole");
-        if (!arm_start(&a, &o, before ? NULL : "idle hold=600000", 1, FALSE)) {
+        if (!arm_start(&a, &o, before ? NULL : "idle hold=600000 mark=1", 1, FALSE)) {
             ret = ST_SETUP_FAILED;
             goto done;
         }
@@ -455,7 +455,7 @@ int probe_shutdown(const char *arm)
             do_release(&a, 1);
             Sleep(300);
             rec_procs(&a, "after-release");
-            sess_spawn(&a.s, "idle hold=600000", &a.rh, a.ev.base, 1, FALSE);
+            sess_spawn(&a.s, "idle hold=600000 mark=1", &a.rh, a.ev.base, 1, FALSE);
         }
         ready = arm_wait_ready(&a, 5000) != 0;
         if (!before)
@@ -467,6 +467,14 @@ int probe_shutdown(const char *arm)
         rec_int("t", ticks());
         rec_end();
         Sleep(300);
+        {
+            size_t off = 0;
+            LONG64 tm = 0;
+            rec_begin("idle-mark");
+            rec_bool("in_output", sess_output_has(&a.s, "<<IDLE-MARK>>", &off, &tm));
+            rec_int("t", ticks());
+            rec_end();
+        }
         rec_procs(&a, "before-close");
         close_and_rescue(&a, 10000, NULL, NULL);
     } else if (strcmp(kind, "inflow") == 0) {

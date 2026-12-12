@@ -16,7 +16,8 @@
  *                    two-outstanding, two-successive (two CPRs from the child, back to back or the
  *                    second after the first's reply, answered 5;7 then 7;7).
  *   sh-HOW           follow-up: CPR never answered with the cursor inherited, Close after 3 s, then
- *                    answer (a late CPR written to the input pipe), kill (the child terminated) or wait;
+ *                    answer (a late CPR written to the input pipe), kill (the child terminated), ineof
+ *                    (the input pipe closed), outeof (the output pipe's read end closed) or wait;
  *                    whether and when the host exits.
  * Outcomes (local, forwarded, transformed, doubled, intercepted, absent) are derived in analysis. */
 #include "common.h"
@@ -244,7 +245,8 @@ static int arm_sh(const char *how)
     DWORD code = 0, wr = 0;
     BOOL wok = FALSE;
 
-    if (strcmp(how, "answer") != 0 && strcmp(how, "kill") != 0 && strcmp(how, "wait") != 0)
+    if (strcmp(how, "answer") != 0 && strcmp(how, "kill") != 0 && strcmp(how, "wait") != 0 &&
+        strcmp(how, "ineof") != 0 && strcmp(how, "outeof") != 0)
         return unsupported("bad arm");
     sess_default_opts(&o);
     if (!start_policy(&o.start, "ans", "silent"))
@@ -267,6 +269,11 @@ static int arm_sh(const char *how)
         wok = WriteFile(a.s.in_w, "\x1b[1;1R", 6, &wr, NULL);
     else if (strcmp(how, "kill") == 0 && a.s.spawned)
         wok = TerminateProcess(a.s.pi.hProcess, 99);
+    else if (strcmp(how, "ineof") == 0) {
+        sess_close_input(&a.s, 1);
+        wok = TRUE;
+    } else if (strcmp(how, "outeof") == 0)
+        wok = sess_pause_reader(&a.s, 2000) && sess_break_output(&a.s);
     st = proc_state(&a.s.host, strcmp(how, "wait") == 0 ? 60000 : 10000, &code);
     rec_begin("hold-end");
     rec_str("how", how);

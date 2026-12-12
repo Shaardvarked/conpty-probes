@@ -1477,14 +1477,18 @@
       "arms": [
         "sh-answer",
         "sh-kill",
-        "sh-wait"
+        "sh-wait",
+        "sh-ineof",
+        "sh-outeof"
       ],
       "est_arm_s": {
         "sh-answer": 25,
         "sh-kill": 25,
-        "sh-wait": 75
+        "sh-wait": 75,
+        "sh-ineof": 25,
+        "sh-outeof": 25
       },
-      "about": "Follow-up: the start-up CPR never answered with the cursor inherited, Close, then a late answer, the child killed, or a 60 s wait: does the host exit."
+      "about": "Follow-up: the start-up CPR never answered with the cursor inherited, Close, then a late answer, the child killed, the input pipe closed, the output pipe closed, or a 60 s wait: does the host exit."
     },
     "fu-input": {
       "probe": "input",
@@ -1497,9 +1501,12 @@
       "arms": [
         "rf.cooked-pend-cancelhang",
         "rc.cooked-pend-cancelhang",
-        "rf.raw-pend-cancelhang"
+        "rf.raw-pend-cancelhang",
+        "rf.cooked-pend-cancelsync",
+        "rc.cooked-pend-cancelsync",
+        "rf.raw-pend-cancelsync"
       ],
-      "about": "Follow-up: four cancellations in a row of a pending read, a line end 8 s later, then lines: whether a CancelSynchronousIo that did not return ever returns, and what releases it."
+      "about": "Follow-up: four cancellations in a row of a pending read, a line end 8 s later, then lines: how long each CancelSynchronousIo takes and what releases a late one; cancelsync: the reader starts its next read only after the cancelling call has returned."
     },
     "fu-wake": {
       "probe": "wake",

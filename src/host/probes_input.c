@@ -6,7 +6,8 @@
  *   MODE    raw | vt | proc | cooked (rf, rc); rec | recmw | recvt (ri)
  *   REGIME  pend (the read is entered before the write) | queue (written before the read)
  *   GROUP   diag | lines | cat | cancelseq | cancelhang (four cancellations, a line end 8 s later,
- *           then lines) | m-NAME (one mechanism item, then a follow-up item) |
+ *           then lines) | cancelsync (cancelhang, the reader starting its next read only after the
+ *           cancelling call returned) | m-NAME (one mechanism item, then a follow-up item) |
  *           big-paste64k | big-burst1m | split | split-primed (after one win32-input-mode key) |
  *           bound (a sequence across byte 4,095, 4,096 or 4,097 of one write) |
  *           conv-cpN[-ocpN]-capN (input and output code page, read capacity) |
@@ -532,6 +533,8 @@ int probe_input(const char *arm)
                                       "1b5b3f3130303468" "1b5b3f3230303468");
     } else if (strcmp(group, "bound") == 0) {
         snprintf(extra, sizeof extra, " cap=8192 tail=1");
+    } else if (strcmp(group, "cancelsync") == 0) {
+        snprintf(extra, sizeof extra, " sync=1");
     } else if (big) {
         snprintf(extra, sizeof extra, "%s", strcmp(api, "ri") == 0 ? " cap=512 detail=300 quiet=64"
                                                                    : " cap=4096 detail=300 quiet=64");
@@ -579,6 +582,7 @@ int probe_input(const char *arm)
     } else {
         const char *items_group = strncmp(group, "conv-", 5) == 0 ? (strcmp(mode, "cooked") == 0 ? "convl" : "conv")
                                   : strcmp(group, "mfpreq") == 0  ? "mfp"
+                                  : strcmp(group, "cancelsync") == 0 ? "cancelhang"
                                                                   : group;
         if (strcmp(group, "mfpreq") == 0) { /* the child's mode requests first */
             SetEvent(a.ev.snapshot);

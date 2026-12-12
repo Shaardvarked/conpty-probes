@@ -145,6 +145,7 @@ image_in_system32
 in_buffer
 in_job
 in_job_ok
+in_output
 inherit
 inner_exit_code
 inner_setup_failed
