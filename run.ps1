@@ -157,6 +157,7 @@ if ($Kind -eq "session0") {
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 45) -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
     $reg = $null; $started = $false; $hr = 0
+    $taskStart = Get-Date
     try { $reg = Register-ScheduledTask -TaskName $tn -Action $action -Principal $principal -Settings $settings -ErrorAction Stop }
     catch { $hr = $_.Exception.HResult }
     if ($reg) {
@@ -171,7 +172,10 @@ if ($Kind -eq "session0") {
         Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
     }
     $removed = -not (Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue)
-    $left = @(Get-Process -Name conprobe, conchild, OpenConsole -ErrorAction SilentlyContinue)
+    # Only processes the task could have started: session 0, started after registration. The windows-2025 image
+    # runs an OpenConsole of its own in the runner's session before the job starts.
+    $left = @(Get-Process -Name conprobe, conchild, OpenConsole -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq 0 -and $_.StartTime -ge $taskStart })
     $leftNames = ($left | ForEach-Object { "{0}:s{1}:{2:o}" -f $_.ProcessName, $_.SessionId, $_.StartTime.ToUniversalTime() }) -join ","
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
     Add-Env ([ordered]@{
