@@ -1,0 +1,406 @@
+{
+  "comment": "Inputs of manifest/generate.py. Combination sets: inbox; matched (every release's DLL with its own OpenConsole); dll (every release's DLL alone, so the inbox conhost runs); mixed2 (oldest DLL with newest OpenConsole and the reverse); ref-matched and ref-dll (reference releases); abi-dll (DLLs whose ShowHide declarations differ). Times are planning estimates in seconds, replaced by pilot measurements.",
+  "seed": 20261211,
+  "runners": [
+    "windows-2022",
+    "windows-2025",
+    "windows-11-arm"
+  ],
+  "docker_runners": [
+    "windows-2022",
+    "windows-2025"
+  ],
+  "job_budget_s": 1200,
+  "watchdog_s": 150,
+  "named_releases": {
+    "harness_ref": "1.25.260303002-preview",
+    "first_no_da1_wait": "1.25.260930003",
+    "abi_bool": "1.24.260303001",
+    "abi_BOOL_first_1_24": "1.24.260512001"
+  },
+  "sets": {
+    "core": [
+      "inbox",
+      "matched",
+      "dll"
+    ],
+    "core+mixed2": [
+      "inbox",
+      "matched",
+      "dll",
+      "mixed2"
+    ],
+    "all": [
+      "inbox",
+      "matched",
+      "dll",
+      "mixed"
+    ],
+    "inbox": [
+      "inbox"
+    ],
+    "matched": [
+      "matched"
+    ],
+    "packages": [
+      "matched",
+      "dll",
+      "mixed2"
+    ],
+    "render-full": [
+      "inbox",
+      "matched"
+    ],
+    "render-short": [
+      "dll",
+      "mixed2"
+    ],
+    "stdio": [
+      "inbox",
+      "ref-matched",
+      "ref-dll"
+    ],
+    "input-ref": [
+      "inbox",
+      "ref-matched",
+      "ref-dll"
+    ],
+    "ops": [
+      "inbox",
+      "matched",
+      "abi-dll",
+      "mixed2"
+    ],
+    "signals": [
+      "inbox",
+      "ref-matched",
+      "ref-dll"
+    ]
+  },
+  "probes": {
+    "env": {
+      "set": "all",
+      "arms": [
+        "-"
+      ],
+      "repeats": 1,
+      "est_s": 4,
+      "claim": "inventory",
+      "about": "Build, update revision, edition, architecture; conhost and kernelbase versions and hashes; which pseudoconsole functions kernel32, kernelbase and the DLL export; which host binary actually starts."
+    },
+    "precond": {
+      "set": "inbox",
+      "arms": [
+        "-"
+      ],
+      "repeats": 1,
+      "est_s": 6,
+      "claim": "inventory",
+      "about": "Preconditions for later probes: administrator rights, job membership, and whether a separate process can attach to a pseudoconsole child's console."
+    },
+    "shmtest": {
+      "set": "inbox",
+      "arms": [
+        "clean",
+        "die-before-reserve",
+        "die-after-reserve",
+        "die-mid-payload",
+        "die-before-publish"
+      ],
+      "repeats": 3,
+      "est_s": 1,
+      "claim": "instrument",
+      "about": "The record ring itself: a producer killed before reserving, after reserving, mid-payload or before publishing must leave a hole, never a record."
+    },
+    "eof": {
+      "set": "core+mixed2",
+      "arms": [
+        "no-release",
+        "release"
+      ],
+      "repeats": 3,
+      "repeats_mixed2": 1,
+      "est_s": 3,
+      "claim": "behaviour",
+      "about": "When the output pipe reaches end of file after a short-lived child exits, with and without ReleasePseudoConsole; child exit, host exit and EOF waited for separately before Close."
+    },
+    "closeinput": {
+      "set": "core+mixed2",
+      "arms": [
+        "readfile",
+        "readconsole"
+      ],
+      "repeats": 3,
+      "repeats_mixed2": 1,
+      "est_s": 8,
+      "claim": "behaviour",
+      "about": "A child blocked in ReadFile or ReadConsoleW when the host closes the input pipe: child exit, host exit and EOF, each from the same barrier."
+    },
+    "inputclose": {
+      "set": "input-ref",
+      "arms": [
+        "idle-closed-retained",
+        "idle-closed-released-closefirst",
+        "idle-closed-released-releasefirst",
+        "idle-open-retained",
+        "idle-open-released",
+        "readfile-closed-retained",
+        "readfile-closed-released-closefirst",
+        "readfile-closed-released-releasefirst",
+        "readfile-open-retained",
+        "readfile-open-released",
+        "readconsole-closed-retained",
+        "readconsole-closed-released-closefirst",
+        "readconsole-closed-released-releasefirst",
+        "readconsole-open-retained",
+        "readconsole-open-released",
+        "idle-closed-retained-exact",
+        "idle-closed-retained-exact-da1",
+        "idle-closed-retained-exact-events"
+      ],
+      "repeats": 1,
+      "est_s": 8,
+      "claim": "behaviour",
+      "about": "Factorial over child state (idle, ReadFile, ReadConsoleW), input closed or open, and the handle released or retained (two release orders), plus arms matching an earlier harness exactly."
+    },
+    "ctrl": {
+      "set": "core+mixed2",
+      "arms": [
+        "ctrl-c-then-close"
+      ],
+      "repeats": 3,
+      "repeats_mixed2": 1,
+      "est_s": 3,
+      "claim": "behaviour",
+      "about": "Which control events the child receives when the host types Ctrl+C, and what Close does to a running child."
+    },
+    "quickexit": {
+      "set": "core+mixed2",
+      "arms": [
+        "linger0-norelease",
+        "linger10-norelease",
+        "linger30-norelease",
+        "linger100-norelease",
+        "linger300-norelease",
+        "linger0-release",
+        "linger10-release",
+        "linger30-release",
+        "linger100-release",
+        "linger300-release",
+        "payload-norelease",
+        "payload-release"
+      ],
+      "repeats": 1,
+      "est_s": 2,
+      "claim": "behaviour",
+      "about": "Whether a child's last output survives when it exits 0-300 ms after writing, or after a 20-line payload, with and without ReleasePseudoConsole."
+    },
+    "asuser": {
+      "set": "core+mixed2",
+      "arms": [
+        "own-token"
+      ],
+      "repeats": 1,
+      "est_s": 2,
+      "claim": "behaviour",
+      "about": "CreatePseudoConsoleAsUser with the probe's own token: which host starts and whether output arrives."
+    },
+    "stdio": {
+      "set": "stdio",
+      "arms": [
+        "sample-noinherit",
+        "sample-inherit",
+        "nullstd-noinherit",
+        "nullstd-inherit"
+      ],
+      "repeats": 1,
+      "est_s": 4,
+      "claim": "behaviour",
+      "about": "Where a child's standard output and error land when the host's own are a file: the 2x2 of STARTF_USESTDHANDLES with NULL handles and handle inheritance."
+    },
+    "leak": {
+      "set": "core",
+      "arms": [
+        "close-after-exit"
+      ],
+      "repeats": 1,
+      "est_s": 15,
+      "claim": "behaviour",
+      "about": "Handles left in the host process, and hosts left running, after 20 create-run-close cycles."
+    },
+    "ownerdeath": {
+      "set": "core+mixed2",
+      "arms": [
+        "terminate-owner"
+      ],
+      "repeats": 3,
+      "repeats_mixed2": 1,
+      "est_s": 5,
+      "claim": "behaviour",
+      "about": "When the process owning a pseudoconsole is killed: whether its host and child keep running, sampled 0-2000 ms after the kill."
+    },
+    "render": {
+      "set": "render-full",
+      "arms": [
+        "item-01",
+        "item-02",
+        "item-03",
+        "item-04",
+        "item-05",
+        "item-06",
+        "item-07",
+        "item-08",
+        "item-09",
+        "item-10",
+        "item-11",
+        "item-12",
+        "item-13",
+        "item-14",
+        "item-15",
+        "item-16",
+        "item-17",
+        "item-01-unanswered",
+        "emit-plain",
+        "emit-answer",
+        "emit-inherit-cursor",
+        "scroll-da61",
+        "scroll-da61-28"
+      ],
+      "repeats": 1,
+      "est_s": 3,
+      "claim": "behaviour",
+      "about": "The exact bytes the host writes for each catalogue item in its own session (120x50), with requests answered and unanswered, PSEUDOCONSOLE_INHERIT_CURSOR, and a rectangular scroll under DA1 replies with and without conformance level 61."
+    },
+    "render-short": {
+      "probe": "render",
+      "set": "render-short",
+      "arms": [
+        "item-01",
+        "item-01-unanswered",
+        "scroll-da61",
+        "scroll-da61-28"
+      ],
+      "repeats": 1,
+      "est_s": 3,
+      "claim": "behaviour",
+      "about": "A subset of render for the DLL-alone and mixed combinations."
+    },
+    "ops": {
+      "set": "ops",
+      "arms": [
+        "hide-opfirst",
+        "hide-resizefirst",
+        "show-opfirst",
+        "show-resizefirst",
+        "hide-show-opfirst",
+        "hide-show-resizefirst",
+        "show-hide-opfirst",
+        "show-hide-resizefirst",
+        "reparent-opfirst",
+        "reparent-resizefirst",
+        "reparent-verify-null-opfirst",
+        "reparent-verify-null-resizefirst",
+        "reparent-null-opfirst",
+        "reparent-null-resizefirst",
+        "clear-keep-opfirst",
+        "clear-keep-resizefirst",
+        "clear-nokeep-opfirst",
+        "clear-nokeep-resizefirst",
+        "clear-keep-row0-opfirst",
+        "clear-keep-row0-resizefirst",
+        "clear-nokeep-row0-opfirst",
+        "clear-nokeep-row0-resizefirst",
+        "clear-keep-blank-opfirst",
+        "clear-keep-blank-resizefirst",
+        "clear-nokeep-blank-opfirst",
+        "clear-nokeep-blank-resizefirst",
+        "control-untouched-lines",
+        "control-untouched-clear-interior",
+        "control-untouched-clear-row0",
+        "control-untouched-clear-blank",
+        "control-resize-lines",
+        "control-resize-clear-interior",
+        "control-resize-clear-row0",
+        "control-resize-clear-blank",
+        "validate-clear-interior",
+        "validate-clear-row0",
+        "validate-clear-blank",
+        "chain"
+      ],
+      "repeats": 1,
+      "est_s": 7,
+      "claim": "behaviour",
+      "about": "Each operation (ShowHide, Reparent, Clear with and without keeping the cursor row, on interior, row-0 and blank rows) in fresh sessions in four arms (untouched, resize-only, operation-first, resize-first), then resize challenges, a child write that must arrive and process samples; one chained sequence last."
+    },
+    "signals": {
+      "set": "signals",
+      "arms": [
+        "preattach-resize3",
+        "preattach-show",
+        "preattach-reparent",
+        "preattach-clearkeep",
+        "negotiation-resize3",
+        "negotiation-show",
+        "negotiation-reparent",
+        "negotiation-clearkeep",
+        "postready-resize3",
+        "postready-show",
+        "postready-reparent",
+        "postready-clearkeep",
+        "noclient-resize3",
+        "noclient-show",
+        "noclient-reparent",
+        "noclient-clearkeep"
+      ],
+      "repeats": 1,
+      "est_s": 5,
+      "claim": "behaviour",
+      "about": "Signals sent before the child exists, while the host waits for its DA1 reply, and after the child is ready; and to a pseudoconsole that never gets a client."
+    },
+    "clearcompat": {
+      "set": "packages",
+      "arms": [
+        "keep-none",
+        "keep-resize",
+        "keep-show",
+        "keep-hide",
+        "keep-reparent",
+        "keep-clearkeep",
+        "keep-clearnokeep",
+        "nokeep-none",
+        "nokeep-resize",
+        "nokeep-show",
+        "nokeep-hide",
+        "nokeep-reparent",
+        "nokeep-clearkeep",
+        "nokeep-clearnokeep"
+      ],
+      "repeats": 1,
+      "est_s": 5,
+      "claim": "behaviour",
+      "about": "Clear(keep) and Clear(no keep) followed by nothing, a resize, Show, Hide, Reparent or another Clear: what the host does with the words that follow, compared with a reference decoder of two reader formats."
+    },
+    "pack": {
+      "set": "packages",
+      "arms": [
+        "control",
+        "dups-retained",
+        "packed-close-packed-first",
+        "packed-close-original-first"
+      ],
+      "repeats": 1,
+      "est_s": 6,
+      "claim": "implementation",
+      "about": "ConptyPackPseudoConsole from duplicated handles, only where the private HPCON layout is identified: resize through the packed handle and both close orders, against a no-Pack control."
+    }
+  },
+  "pilot": {
+    "combos": [
+      "inbox",
+      "newest-matched",
+      "oldest-dll",
+      "mixed2-first"
+    ],
+    "repeats": 1
+  }
+}

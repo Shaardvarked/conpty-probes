@@ -1,67 +1,107 @@
 # conpty-probes
 
-Small programs that measure how the Windows pseudoconsole (ConPTY) behaves on the machine they
-run on, so the behaviour of different Windows builds can be compared. They use only documented
-kernel32 functions, looked up at run time, so one binary runs on every build from Windows 10
-1809 on. `ReleasePseudoConsole` exists only on newer builds.
-
-The workflow runs them on GitHub's Windows runners: `windows-2022` (Windows Server 2022, build
-20348, x64), `windows-2025` (Windows Server 2025, build 26100, x64) and `windows-11-arm`
-(Windows 11, arm64). Each job uploads `results-<runner>--<group>.jsonl`; every line carries a `combo` field (`inbox`, or `<dll release>--<OpenConsole release or none>`).
+Programs that measure how the Windows pseudoconsole (ConPTY) behaves on the machine they run
+on, so that Windows builds and host implementations can be compared. The workflow runs them on
+GitHub's Windows runners: `windows-2022` (Windows Server 2022, build 20348, x64), `windows-2025`
+(Windows Server 2025, build 26100, x64) and `windows-11-arm` (Windows 11, arm64).
 
 ## Host combinations
 
-Besides the pseudoconsole built into Windows (kernel32 and the inbox `conhost.exe`), applications
-ship Microsoft's open-source host: a `conpty.dll` and the `OpenConsole.exe` it starts, published as
-the NuGet package `Microsoft.Windows.Console.ConPTY`. The DLL starts the `OpenConsole.exe` beside it,
-and the inbox `conhost.exe` when there is none. With `CONPROBE_DLL` set to a `conpty.dll`, conprobe
-uses that DLL's `Conpty*` functions, and `env` records which host process actually started.
+A pseudoconsole is either the one built into Windows (kernel32's functions and the inbox
+`conhost.exe`) or Microsoft's open-source host from the NuGet package
+`Microsoft.Windows.Console.ConPTY`: a `conpty.dll` that starts the `OpenConsole.exe` beside it,
+or the inbox `conhost.exe` when there is none. A combination is named `inbox`, or
+`<DLL release>--<OpenConsole release>`, or `<DLL release>--none` for the DLL alone.
 
-The workflow lists every release on NuGet and runs, on each runner:
-
-| Group | Combinations |
+| Set | Combinations |
 | --- | --- |
-| `inbox` | the built-in pseudoconsole; every probe |
-| `matched:V` | release V's `conpty.dll` with release V's `OpenConsole.exe`; every probe |
-| `dll:V` | release V's `conpty.dll` with no `OpenConsole.exe`, then with every other release's; a shorter set (`env`, `eof`, `closeinput`, `ctrl`, `render1` with requests answered and unanswered, `ops`, `asuser`, `ownerdeath`), so that which half decides each behaviour shows |
+| `inbox` | the built-in pseudoconsole |
+| `matched` | each release's DLL with its own OpenConsole |
+| `dll` | each release's DLL alone |
+| `mixed` | each DLL with every other release's OpenConsole (`env` only) |
+| `mixed2` | the oldest DLL with the newest OpenConsole, and the reverse |
+| `ref-matched`, `ref-dll` | reference releases: the oldest, the newest, and releases named in `manifest/config.json` |
+| `abi-dll` | DLLs whose ShowHide declarations differ (`bool` or `BOOL`) |
 
-## What each probe measures
+Each DLL's functions are called through the declarations of its own package's `conpty.h`; a
+declaration the wrapper does not recognise is not called.
 
-| Probe | Question |
-| --- | --- |
-| `env` | The build and update revision, edition, architecture, conhost and kernelbase versions, and which pseudoconsole functions kernel32 and kernelbase export. |
-| `eof` | When the output pipe reaches end of file after the child exits: without `ReleasePseudoConsole`, and with it called right after the child starts. Also how long `ClosePseudoConsole` takes. |
-| `closeinput` | What happens to a child blocked reading its console input (with `ReadFile` and with `ReadConsoleW`) when the host closes the input pipe: does the read end, fail, or does the child end? |
-| `ctrl` | Which console control events the child receives when the host types Ctrl+C (byte 0x03), and then when the host calls `ClosePseudoConsole` while the child is still running. |
-| `render` | The exact bytes the host writes for a fixed catalogue of child output (colours, titles set by OSC 0 and by `SetConsoleTitleW`, OSC 8 links, an unknown OSC, mode 2027, combining marks, emoji, CJK, a ZWJ sequence, BEL, a long line, CR, cursor moves, the alternate screen, focus-event mode). It covers three cases: requests left unanswered; cursor-position and device-attribute requests answered; and `PSEUDOCONSOLE_INHERIT_CURSOR`. It also records when the child's first output arrived, so a host that waits for a reply shows up as a delay. Each item also runs alone in its own session (`item-…` variants) on a 120×50 screen, since the host repaints its screen and a whole catalogue can overpaint earlier items. |
-| `ops` | Every pseudoconsole operation in turn on a running child: resize to 100×30, 60×20, 0×0 (invalid) and back; clear, keeping the cursor row and not; show/hide; reparent to a window of the host's and back to none; duplicating the host process handle; and, with a `conpty.dll`, packing a new handle from the three underneath and resizing through it. After every operation that is not a resize, a check resize to 81×25 or 80×25 shows whether the host still handles signals. Each records whether the function exists, its result, and the bytes the host wrote; the child logs every change it sees in its window and buffer size, cursor, first rows, window visibility, owner and parent, and every input event (window-size, focus, key). |
-| `asuser` | `CreatePseudoConsoleAsUser` with the probe's own token: which host starts, and whether a child's output arrives. |
-| `quickexit` | A child that writes a marker and exits after 0, 10, 30, 100 or 300 ms, with and without `ReleasePseudoConsole`: does the marker reach the terminal? |
-| `ownerdeath` | When the process that owns a pseudoconsole is killed, whether its conhost and its child keep running, and which control events the child gets. |
-| `stdio` | With the host's own standard output redirected to a file, where a child writing to its standard output handle lands: in that file or in the pseudoconsole. Three ways of starting the child: as Microsoft's sample does (no standard handles given) with handle inheritance off and on, and with `STARTF_USESTDHANDLES` and NULL handles. |
-| `leak` | Whether each create-run-close cycle leaves a handle in the host process or a conhost running (20 cycles). |
+## Kinds of claim
 
-Every other probe starts the child with `STARTF_USESTDHANDLES` and NULL handles, and the child
-talks to its console through `CONIN$` and `CONOUT$` whenever its standard handles are not console
-handles, so a redirected host does not change what they measure.
+- **inventory**: what exists on the machine (builds, versions, exports, the host that starts).
+- **behaviour**: what documented functions do (`CreatePseudoConsole`, `ResizePseudoConsole`,
+  `ClosePseudoConsole`, `ReleasePseudoConsole`, `CreatePseudoConsoleAsUser`), and what the
+  functions exported by kernel32 or by the package without public documentation do
+  (`ClearPseudoConsole`, `ShowHidePseudoConsole`, `ReparentPseudoConsole`). The result
+  belongs to the combination measured, not to Windows in general.
+- **implementation**: experiments that depend on a private layout (`pack`); run only where the
+  layout is identified, and not a statement about any other implementation.
+- **instrument**: tests of the harness itself.
 
-The child, `conchild.exe`, writes what it observes (console modes, reads, control events, ticks) to
-a side log file with timestamps. conprobe puts those timestamps on its own timeline, so results
-show what the child saw even when nothing comes back through the pseudoconsole.
+## Probes
 
-## Output
+<!-- generated from manifest/config.json: do not edit -->
 
-One JSON object per line. Every line has `probe`, `variant` and `run` (each timing-sensitive
-probe runs three times). Times are milliseconds. In byte captures, every byte outside printable
-ASCII is written `\xNN`.
+| Probe | Combinations | Arms | Repeats | Claim | What it measures |
+| --- | --- | --- | --- | --- | --- |
+| `env` | inbox + matched + dll + mixed | 1 | 1 | inventory | Build, update revision, edition, architecture; conhost and kernelbase versions and hashes; which pseudoconsole functions kernel32, kernelbase and the DLL export; which host binary actually starts. |
+| `precond` | inbox | 1 | 1 | inventory | Preconditions for later probes: administrator rights, job membership, and whether a separate process can attach to a pseudoconsole child's console. |
+| `shmtest` | inbox | 5 | 3 | instrument | The record ring itself: a producer killed before reserving, after reserving, mid-payload or before publishing must leave a hole, never a record. |
+| `eof` | inbox + matched + dll + mixed2 | 2 | 3 (1 on mixed2) | behaviour | When the output pipe reaches end of file after a short-lived child exits, with and without ReleasePseudoConsole; child exit, host exit and EOF waited for separately before Close. |
+| `closeinput` | inbox + matched + dll + mixed2 | 2 | 3 (1 on mixed2) | behaviour | A child blocked in ReadFile or ReadConsoleW when the host closes the input pipe: child exit, host exit and EOF, each from the same barrier. |
+| `inputclose` | inbox + ref-matched + ref-dll | 18 | 1 | behaviour | Factorial over child state (idle, ReadFile, ReadConsoleW), input closed or open, and the handle released or retained (two release orders), plus arms matching an earlier harness exactly. |
+| `ctrl` | inbox + matched + dll + mixed2 | 1 | 3 (1 on mixed2) | behaviour | Which control events the child receives when the host types Ctrl+C, and what Close does to a running child. |
+| `quickexit` | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | Whether a child's last output survives when it exits 0-300 ms after writing, or after a 20-line payload, with and without ReleasePseudoConsole. |
+| `asuser` | inbox + matched + dll + mixed2 | 1 | 1 | behaviour | CreatePseudoConsoleAsUser with the probe's own token: which host starts and whether output arrives. |
+| `stdio` | inbox + ref-matched + ref-dll | 4 | 1 | behaviour | Where a child's standard output and error land when the host's own are a file: the 2x2 of STARTF_USESTDHANDLES with NULL handles and handle inheritance. |
+| `leak` | inbox + matched + dll | 1 | 1 | behaviour | Handles left in the host process, and hosts left running, after 20 create-run-close cycles. |
+| `ownerdeath` | inbox + matched + dll + mixed2 | 1 | 3 (1 on mixed2) | behaviour | When the process owning a pseudoconsole is killed: whether its host and child keep running, sampled 0-2000 ms after the kill. |
+| `render` | inbox + matched | 23 | 1 | behaviour | The exact bytes the host writes for each catalogue item in its own session (120x50), with requests answered and unanswered, PSEUDOCONSOLE_INHERIT_CURSOR, and a rectangular scroll under DA1 replies with and without conformance level 61. |
+| `render-short (`render`)` | dll + mixed2 | 4 | 1 | behaviour | A subset of render for the DLL-alone and mixed combinations. |
+| `ops` | inbox + matched + abi-dll + mixed2 | 38 | 1 | behaviour | Each operation (ShowHide, Reparent, Clear with and without keeping the cursor row, on interior, row-0 and blank rows) in fresh sessions in four arms (untouched, resize-only, operation-first, resize-first), then resize challenges, a child write that must arrive and process samples; one chained sequence last. |
+| `signals` | inbox + ref-matched + ref-dll | 16 | 1 | behaviour | Signals sent before the child exists, while the host waits for its DA1 reply, and after the child is ready; and to a pseudoconsole that never gets a client. |
+| `clearcompat` | matched + dll + mixed2 | 14 | 1 | behaviour | Clear(keep) and Clear(no keep) followed by nothing, a resize, Show, Hide, Reparent or another Clear: what the host does with the words that follow, compared with a reference decoder of two reader formats. |
+| `pack` | matched + dll + mixed2 | 4 | 1 | implementation | ConptyPackPseudoConsole from duplicated handles, only where the private HPCON layout is identified: resize through the packed handle and both close orders, against a no-Pack control. |
+
+<!-- end of generated part -->
+
+## How a run works
+
+1. The `manifest` job lists the package's releases and generates the manifest
+   (`manifest/generate.py`): every row is one runner, combination, probe, arm and repeat, and
+   rows are shuffled with a fixed seed and packed into jobs. A run is defined by its manifest.
+2. Each probe job regenerates the same manifest, builds the programs (`build.cmd`, which also
+   runs the portable tests), stages its combinations under `C:\cp` and runs `run.ps1`.
+3. `conprobe batch` runs each row as its own process in its own job object, with a watchdog;
+   after the arm exits it waits for every process the arm started (host, child, helpers) to
+   end, and records and contains any that remain.
+4. `tools/validate.py` checks every expected row's records; `tools/publish.py` filters them for
+   publication (below). The job fails if records are incomplete or publication is refused.
+
+## Records
+
+JSON lines, schema 2. Every record has `schema`, `rec` (its type), `row`, `probe`, `arm` and `n`
+(1, 2, ... in its file). Times are raw QueryPerformanceCounter ticks (`qpf` is in `arm-start`).
+Byte data is base64 (`*_b64`) with its length (`*_len`) and a lossy display string (`*_disp`)
+that is for reading only. The child's own records come from a shared-memory ring (`child`
+records, with `child-hole` for a slot a killed producer reserved but never published).
+
+## Publication
+
+Results are uploaded only after `tools/publish.py`: keys not in `tools/public_keys.txt` are
+dropped; process ids become per-job tokens; absolute paths become root tokens (`$CP`, `$WIN`,
+...); and every string, including decoded output bytes, is scanned for the runner's user and
+machine names and for token-shaped strings. One hit refuses publication. Output bytes are never
+rewritten. `tests/test_publish.py` checks this with synthetic secrets.
 
 ## Running it yourself
 
-From a Visual Studio developer prompt or any shell with Visual Studio installed:
+With Visual Studio and Python installed:
 
 ```
 build.cmd
-pwsh ./run.ps1 -Out results.jsonl
+python manifest\generate.py --versions 1.24.260303001,... --pilot --out manifest.json
+pwsh ./run.ps1 -Manifest manifest.json -Job j000 -Runner windows-2022
 ```
 
-`bin\conprobe.exe PROBE` runs one probe (`all` runs every probe once).
+`bin\conprobe.exe run probe=eof arm=release row=x out=x.jsonl` runs one arm.

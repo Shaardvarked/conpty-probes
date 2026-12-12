@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Generates the run manifest: every row (runner, combination, probe, arm, repeat) and the jobs
+they are packed into. Deterministic: the same config, release list and options give the same
+manifest, so a run is defined by its manifest.
+
+  generate.py --versions 1.24.260303001,... [--pilot] [--probes eof,ops] [--runners windows-2022]
+              [--out manifest.json]
+
+Combinations: "inbox", "V--V" (matched), "V--none" (V's DLL alone), "V--W" (mixed).
+"""
+import argparse
+import hashlib
+import json
+import random
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def version_key(v):
+    base, _, pre = v.partition("-")
+    return tuple(int(x) for x in base.split(".")), pre == "", pre
+
+
+def combo_sets(versions, named):
+    vs = sorted(versions, key=version_key)
+    oldest, newest = vs[0], vs[-1]
+    sets = {
+        "inbox": ["inbox"],
+        "matched": [f"{v}--{v}" for v in vs],
+        "dll": [f"{v}--none" for v in vs],
+        "mixed": [f"{d}--{h}" for d in vs for h in vs if d != h],
+        "mixed2": [f"{oldest}--{newest}", f"{newest}--{oldest}"],
+    }
+    ref = [oldest, named.get("harness_ref"), named.get("first_no_da1_wait"), newest]
+    sets["ref-matched"] = [f"{v}--{v}" for v in dict.fromkeys(r for r in ref if r in vs)]
+    sets["ref-dll"] = [f"{v}--none" for v in dict.fromkeys([oldest, newest])]
+    abi = [named.get("abi_bool"), named.get("abi_BOOL_first_1_24"), newest]
+    sets["abi-dll"] = [f"{v}--none" for v in dict.fromkeys(a for a in abi if a in vs)]
+    pilot = {
+        "inbox": "inbox",
+        "newest-matched": f"{newest}--{newest}",
+        "oldest-dll": f"{oldest}--none",
+        "mixed2-first": sets["mixed2"][0],
+    }
+    return sets, pilot
+
+
+def expand(set_name, cfg_sets, sets):
+    out = []
+    for part in cfg_sets.get(set_name, [set_name]):
+        out += sets[part]
+    return list(dict.fromkeys(out))
+
+
+def row_id(*parts):
+    return "r" + hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
+
+
+def generate(cfg, versions, pilot=False, probes=None, runners=None):
+    sets, pilot_map = combo_sets(versions, cfg.get("named_releases", {}))
+    mixed2 = set(sets["mixed2"])
+    pilot_combos = {pilot_map[k] for k in cfg["pilot"]["combos"]}
+    rows = []
+    for runner in runners or cfg["runners"]:
+        for key, p in cfg["probes"].items():
+            probe = p.get("probe", key)
+            if probes and probe not in probes and key not in probes:
+                continue
+            for combo in expand(p["set"], cfg["sets"], sets):
+                if pilot and combo not in pilot_combos:
+                    continue
+                reps = p.get("repeats_mixed2", p["repeats"]) if combo in mixed2 else p["repeats"]
+                if pilot:
+                    reps = cfg["pilot"]["repeats"]
+                for arm in p["arms"]:
+                    for rep in range(1, reps + 1):
+                        rows.append({
+                            "row": row_id(runner, combo, probe, arm, str(rep)),
+                            "runner": runner,
+                            "combo": combo,
+                            "probe": probe,
+                            "arm": arm,
+                            "repeat": rep,
+                            "est_s": p["est_s"],
+                        })
+    ids = [r["row"] for r in rows]
+    if len(ids) != len(set(ids)):
+        raise SystemExit("duplicate row ids")
+    rng = random.Random(cfg["seed"])
+    jobs = []
+    for runner in runners or cfg["runners"]:
+        mine = [r for r in rows if r["runner"] == runner]
+        rng.shuffle(mine)
+        job, used = [], 0
+        for r in mine:
+            if job and used + r["est_s"] > cfg["job_budget_s"]:
+                jobs.append((runner, job))
+                job, used = [], 0
+            job.append(r)
+            used += r["est_s"]
+        if job:
+            jobs.append((runner, job))
+    out_jobs = []
+    for i, (runner, job) in enumerate(jobs):
+        out_jobs.append({
+            "id": f"j{i:03d}",
+            "runner": runner,
+            "docker": False,
+            "est_s": sum(r["est_s"] for r in job),
+            "rows": job,
+        })
+    if not probes or "precond" in probes:
+        for runner in cfg["docker_runners"]:
+            if runners and runner not in runners:
+                continue
+            out_jobs.append({"id": f"j{len(out_jobs):03d}", "runner": runner, "docker": True, "est_s": 900, "rows": []})
+    if len(out_jobs) > 256:
+        raise SystemExit(f"{len(out_jobs)} jobs: more than one dispatch is needed")
+    return {
+        "schema": 2,
+        "seed": cfg["seed"],
+        "pilot": pilot,
+        "versions": sorted(versions, key=version_key),
+        "watchdog_s": cfg["watchdog_s"],
+        "jobs": out_jobs,
+        "totals": {
+            "rows": len(rows),
+            "jobs": len(out_jobs),
+            "est_s": sum(r["est_s"] for r in rows),
+            "by_probe": {p: sum(1 for r in rows if r["probe"] == p) for p in sorted({r["probe"] for r in rows})},
+        },
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=str(HERE / "config.json"))
+    ap.add_argument("--versions", required=True, help="comma-separated NuGet releases")
+    ap.add_argument("--pilot", action="store_true")
+    ap.add_argument("--probes", default="", help="comma-separated probe names (default: all)")
+    ap.add_argument("--runners", default="", help="comma-separated runners (default: all)")
+    ap.add_argument("--out", default="manifest.json")
+    ap.add_argument("--matrix", default="", help="also write the job matrix JSON here")
+    a = ap.parse_args()
+    cfg = json.loads(Path(a.config).read_text())
+    versions = [v for v in a.versions.split(",") if v]
+    m = generate(cfg, versions, a.pilot, [p for p in a.probes.split(",") if p] or None,
+                 [r for r in a.runners.split(",") if r] or None)
+    Path(a.out).write_text(json.dumps(m, indent=1))
+    if a.matrix:
+        Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"]}
+                                               for j in m["jobs"]], separators=(",", ":")))
+    t = m["totals"]
+    print(f"{t['rows']} rows, {t['jobs']} jobs, ~{t['est_s'] / 3600:.1f} runner-hours of probes", file=sys.stderr)
+    for p, n in t["by_probe"].items():
+        print(f"  {p}: {n}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

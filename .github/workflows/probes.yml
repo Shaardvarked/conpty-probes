@@ -1,56 +1,109 @@
 name: conpty-probes
 
+# Dispatch only. smoke: a few probes on the pilot combinations; pilot: every probe on four
+# combinations (inbox, the newest release matched, the oldest DLL alone, one mixed pair) plus the
+# Docker preconditions; full: the whole manifest. See README.md.
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+    inputs:
+      mode:
+        description: "smoke, pilot or full"
+        type: choice
+        options: [smoke, pilot, full]
+        default: smoke
+      probes:
+        description: "comma-separated probes (empty: the mode's own set)"
+        type: string
+        default: ""
+      runners:
+        description: "comma-separated runners (empty: all three)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
-  versions:
+  manifest:
     runs-on: ubuntu-latest
     outputs:
-      groups: ${{ steps.v.outputs.groups }}
       versions: ${{ steps.v.outputs.versions }}
+      args: ${{ steps.m.outputs.args }}
+      matrix: ${{ steps.m.outputs.matrix }}
     steps:
+      - uses: actions/checkout@v7
+      - name: Test the tools
+        run: |
+          python3 tests/test_publish.py
+          python3 tests/test_clear_decoder.py
+          python3 tools/readme.py --check
+          cc -std=c11 -Wall -Isrc/common -Isrc/host tests/test_portable.c src/common/fmt.c src/host/responder.c \
+            -o "$RUNNER_TEMP/test_portable"
+          "$RUNNER_TEMP/test_portable"
       - id: v
         name: List the releases of Microsoft.Windows.Console.ConPTY
         run: |
-          v=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json | jq -c '.versions')
-          echo "versions=$(echo "$v" | jq -r 'join(",")')" >> "$GITHUB_OUTPUT"
-          echo "groups=$(echo "$v" | jq -c '["inbox"] + map("matched:" + .) + map("dll:" + .)')" >> "$GITHUB_OUTPUT"
+          v=$(curl -fsSL https://api.nuget.org/v3-flatcontainer/microsoft.windows.console.conpty/index.json \
+            | jq -r '.versions | join(",")')
+          echo "versions=$v" >> "$GITHUB_OUTPUT"
+      - id: m
+        name: Generate the manifest
+        env:
+          MODE: ${{ inputs.mode }}
+          PROBES: ${{ inputs.probes }}
+          RUNNERS: ${{ inputs.runners }}
+          VERSIONS: ${{ steps.v.outputs.versions }}
+        run: |
+          [[ "$PROBES$RUNNERS" =~ ^[a-z0-9,-]*$ ]] || { echo "bad probes or runners input"; exit 1; }
+          case "$MODE" in
+            smoke) args="--pilot --probes ${PROBES:-env,precond,shmtest,eof,stdio}" ;;
+            pilot) args="--pilot${PROBES:+ --probes $PROBES}" ;;
+            full)  args="${PROBES:+--probes $PROBES}" ;;
+            *) echo "bad mode"; exit 1 ;;
+          esac
+          [ -n "$RUNNERS" ] && args="$args --runners $RUNNERS"
+          python3 manifest/generate.py --versions "$VERSIONS" $args --out manifest.json --matrix matrix.json
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
 
   probe:
-    needs: versions
+    needs: manifest
+    name: ${{ matrix.id }} ${{ matrix.runner }}${{ matrix.docker && ' docker' || '' }}
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
-        runner: [windows-2022, windows-2025, windows-11-arm]
-        group: ${{ fromJSON(needs.versions.outputs.groups) }}
+        include: ${{ fromJSON(needs.manifest.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v7
+      - name: Regenerate the manifest
+        shell: pwsh
+        env:
+          VERSIONS: ${{ needs.manifest.outputs.versions }}
+          ARGS: ${{ needs.manifest.outputs.args }}
+        run: |
+          $a = @($env:ARGS -split ' ' | Where-Object { $_ })
+          python manifest/generate.py --versions $env:VERSIONS @a --out manifest.json
+          if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Build
+        if: ${{ !matrix.docker }}
         shell: cmd
         run: build.cmd
       - name: Run the probes
+        if: ${{ !matrix.docker }}
         shell: pwsh
-        run: ./run.ps1 -Group "${{ matrix.group }}" -Versions "${{ needs.versions.outputs.versions }}" -Out results.jsonl
-      - name: Name the results
-        id: name
-        if: always()
+        run: ./run.ps1 -Manifest manifest.json -Job ${{ matrix.id }} -Runner ${{ matrix.runner }} -Out out
+      - name: Docker preconditions
+        if: ${{ matrix.docker }}
         shell: pwsh
-        run: |
-          $n = "${{ matrix.runner }}--${{ matrix.group }}" -replace ':', '-'
-          "name=$n" >> $env:GITHUB_OUTPUT
-          if (Test-Path results.jsonl) { Rename-Item results.jsonl "results-$n.jsonl" }
-      - name: Upload the results
+        run: ./tools/precond-docker.ps1 -Runner ${{ matrix.runner }} -Out out
+      - name: Upload the public results
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: results-${{ steps.name.outputs.name }}
-          path: results-*.jsonl
+          name: results-${{ matrix.id }}-${{ matrix.runner }}
+          path: out/public
           retention-days: 1
+          if-no-files-found: warn
