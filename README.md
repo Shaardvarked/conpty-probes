@@ -67,7 +67,10 @@ declaration the wrapper does not recognise is not called.
 | `input-cat` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 9 | 1 | behaviour | The input catalogue (control keys, cursor and function keys in their common forms, modified keys, win32-input-mode, SGR, X10 and urxvt mouse, focus, bracketed paste, kitty and modifyOtherKeys reports, malformed UTF-8 and stray sequences) through every read API and mode, one session per cell. |
 | `input-big` (probe `input`) | inbox + ref-matched + ref-dll + mixed2 | 10 | 1 | behaviour | A 64 KiB bracketed paste and a 1 MiB burst, each in a fresh session: totals, hashes and read sizes. |
 | `input-cancel` (probe `input`) | inbox + matched + dll + mixed2 | 4 | 1 | behaviour | CancelSynchronousIo on a pending console read, once and then twice in a row, between plain keys: what the cancelled read returns and which later keys reach later reads. |
+| `wake-hp` (probe `wake`) | inbox + matched-ends | 150 | 1 | behaviour | Single bytes written while a child reads its console, 50,000 trials per read API and regime (written before the read; at its entry; at a random offset within 1 ms of it; 3 ms into it; or a cursor-position request the child sends itself), in sessions of 5,000: stalls, delayed returns, rescues and lost bytes. |
+| `wake` | matched-middle + dll-newest | 30 | 1 | behaviour | As wake-hp, 10,000 trials per read API and regime, on the other matched releases and the newest DLL alone. |
 | `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
+| `wake-smoke` (probe `wake`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The wake trials at 500 per session, run only when named, to time them before the full allocation. |
 
 <!-- end of generated part -->
 

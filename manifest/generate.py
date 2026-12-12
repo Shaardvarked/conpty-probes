@@ -36,6 +36,9 @@ def combo_sets(versions, named):
     ref = [oldest, named.get("harness_ref"), named.get("first_no_da1_wait"), newest]
     sets["ref-matched"] = [f"{v}--{v}" for v in dict.fromkeys(r for r in ref if r in vs)]
     sets["ref-dll"] = [f"{v}--none" for v in dict.fromkeys([oldest, newest])]
+    sets["matched-ends"] = [f"{oldest}--{oldest}", f"{newest}--{newest}"]
+    sets["matched-middle"] = [f"{v}--{v}" for v in vs[1:-1]]
+    sets["dll-newest"] = [f"{newest}--none"]
     abi = [named.get("abi_bool"), named.get("abi_BOOL_first_1_24"), newest]
     sets["abi-dll"] = [f"{v}--none" for v in dict.fromkeys(a for a in abi if a in vs)]
     pilot = {

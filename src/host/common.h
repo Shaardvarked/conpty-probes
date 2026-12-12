@@ -204,6 +204,9 @@ typedef struct {
     LONG64 t_spawn;
     proc_t child, host;
 
+    /* export: at most export_cap action, write and chunk entries (0: all) */
+    size_t export_cap;
+
     /* close */
     int closed;
     LONG64 t_close_start, t_close_end;
@@ -299,6 +302,7 @@ int probe_signals(const char *arm);
 int probe_clearcompat(const char *arm);
 int probe_pack(const char *arm);
 int probe_input(const char *arm);
+int probe_wake(const char *arm);
 int run_owner(void);
 int run_stdio_inner(void);
 int run_attach_helper(void);

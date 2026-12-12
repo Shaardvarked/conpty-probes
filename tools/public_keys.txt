@@ -1,10 +1,12 @@
 # Keys allowed in published records (tools/publish.py). Every key the host can write must be
 # listed here, or publication drops it and the test in tests/test_publish.py fails. Add a key
 # only after deciding which class it belongs to in publish.py (token, path, text or plain).
+actions_total
 api
 api_loaded
 args
 arm
+assign
 assign_err
 available
 build
@@ -22,7 +24,9 @@ child_open_err
 child_state
 child_t
 child_terminated
+chunk
 chunks
+chunks_total
 cleanup_ok
 close_input
 close_thread_left
@@ -35,6 +39,8 @@ cycles
 da1_held
 deadline_ms
 decision
+delayed
+delta_us
 die
 display_version
 dll_ConptyClearPseudoConsole
@@ -55,6 +61,7 @@ dropped
 dropped_actions
 e
 edition
+elapsed_ms
 elevated
 elevation_ok
 eof
@@ -66,9 +73,12 @@ eof_t
 err
 events_ok
 exit_code
+export_cap
 failed
 first_seq
 flags
+foreign
+foreign_reads
 g
 group
 h
@@ -81,6 +91,7 @@ has_console_window
 has_pack
 has_release
 has_reparent
+hist_log2_us
 holes
 host_exit_code
 host_exit_observable
@@ -128,6 +139,18 @@ kernelbase_version
 label
 last_seq
 last_state
+lat_e_max_us
+lat_e_min_us
+lat_e_p50_us
+lat_e_p90_us
+lat_e_p999_us
+lat_e_p99_us
+lat_w_max_us
+lat_w_min_us
+lat_w_p50_us
+lat_w_p90_us
+lat_w_p999_us
+lat_w_p99_us
 leftover_images
 leftover_processes
 leftover_wait_ticks
@@ -140,19 +163,25 @@ model_valid
 n
 name
 native_arch
+not_armed
 note
 nth
 null_std
 offset
+offset_bins
 offset_ms
+offset_outside
 ok
 op
 openconsole_beside_dll
 openconsole_sha256
 openconsole_version
+original_lost
+outcome
 output_len
 overflow
 overflow_bytes
+overruns
 owner_exit_code
 owner_exited_us_ago
 owner_is_window
@@ -160,6 +189,7 @@ owner_open_err
 owner_state
 owner_t
 parts
+payload
 phase
 pid
 poll1ms
@@ -168,6 +198,7 @@ producer
 product
 pseq
 qpf
+read_list
 reader_abandoned
 reader_cancelled
 reads
@@ -183,8 +214,11 @@ reply_disp
 reply_len
 reported
 req
+rescued_both
+rescued_original
 reserved
 result
+retired
 ring
 ring_index
 ring_ok
@@ -220,8 +254,12 @@ tag
 terminated_any
 timed_out
 torn
+trial
+trials_planned
+trials_run
 ubr
 unknown_sequences
+unresolved
 version
 wait_ms
 watchdog_fired
@@ -230,5 +268,6 @@ what
 why
 writer_abandoned
 writer_cancelled
+writes_total
 written
 zero_reads

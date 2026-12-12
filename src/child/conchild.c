@@ -31,6 +31,9 @@
  *        [cp=N|keep] [cap=N]
  *                      READY, then record every read: always one pending (pend) or one per
  *                      BASE-go (queue); BASE-challenge cancels the pending read; exit 0 on BASE-stop
+ *   wake api=readfile|readconsole|readinput regime=queue|entry|offset|settled|cpr wake=NAME [hold_us=N]
+ *                      single reads published in a shared table for the host's wake trials
+ *                      (see mode_wake and src/common/wake.h); exit 0 on BASE-stop
  *   shmtest n=N [die=POINT:K]
  *                      write N records; with die, kill itself at POINT of record K (points:
  *                      before-reserve after-reserve mid-payload before-publish); exit 0
@@ -43,6 +46,7 @@
 #include <string.h>
 
 #include "../common/ring.h"
+#include "../common/wake.h"
 
 static ring_header *ring;
 static volatile LONG pseq[8];
@@ -864,6 +868,138 @@ static int mode_read(void)
     }
 }
 
+/* ---------- wake: single-byte reads, timed by the host ---------- */
+
+static HANDLE wake_stop;
+
+static DWORD WINAPI wake_watch(LPVOID unused)
+{
+    (void)unused;
+    WaitForSingleObject(wake_stop, INFINITE);
+    emit(1, "stop");
+    ExitProcess(0);
+}
+
+/* wake api=readfile|readconsole|readinput regime=queue|entry|offset|settled|cpr wake=NAME [hold_us=N]
+ * Reads one at a time and publishes each in the shared table (src/common/wake.h). Before each read
+ * it stores the read number and time in armed_r and t_armed and sets BASE-challenge ("armed");
+ * after it, fills the slot, publishes last_r and sets BASE-snapshot ("done"). Regime queue: one
+ * read per BASE-go. Regime offset: enters the read hold_us after arming. Regime cpr (VT input and
+ * output on): on each BASE-go writes ESC[6n, then reads until a read holds the reply's final R
+ * (or the host's rescue byte Z). Exits on BASE-stop. */
+static int mode_wake(void)
+{
+    const char *apis = arg("api", "readfile"), *regime = arg("regime", "entry");
+    WCHAR wname[200];
+    HANDLE m, armed, done, go;
+    wake_ctl *ctl;
+    int api = strcmp(apis, "readconsole") == 0 ? API_READCONSOLE : strcmp(apis, "readinput") == 0 ? API_READINPUT
+                                                                                                    : API_READFILE;
+    int queue = strcmp(regime, "queue") == 0, offset = strcmp(regime, "offset") == 0, cpr = strcmp(regime, "cpr") == 0;
+    int need_query = 1;
+    LARGE_INTEGER qpf;
+    LONG64 hold, r;
+    DWORD want, after = 0, omode = 0;
+    BOOL set, oset = TRUE;
+    static unsigned char buf[64 * sizeof(INPUT_RECORD)];
+
+    QueryPerformanceFrequency(&qpf);
+    hold = (LONG64)atoi(arg("hold_us", "1000")) * qpf.QuadPart / 1000000;
+    MultiByteToWideChar(CP_UTF8, 0, arg("wake", ""), -1, wname, 200);
+    m = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, wname);
+    ctl = m ? (wake_ctl *)MapViewOfFile(m, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(wake_ctl)) : NULL;
+    armed = open_ev("challenge");
+    done = open_ev("snapshot");
+    go = open_ev("go");
+    wake_stop = open_ev("stop");
+    if (!ctl || ctl->magic != WAKE_MAGIC || !armed || !done || !go || !wake_stop) {
+        emit(1, "wake-setup-failed err=%lu", (unsigned long)GetLastError());
+        return 11;
+    }
+    SetConsoleCP(65001);
+    want = ENABLE_EXTENDED_FLAGS | (cpr ? ENABLE_VIRTUAL_TERMINAL_INPUT : 0);
+    set = SetConsoleMode(con_in, want);
+    GetConsoleMode(con_in, &after);
+    if (cpr) {
+        SetConsoleOutputCP(65001);
+        GetConsoleMode(con_out, &omode);
+        oset = SetConsoleMode(con_out, omode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    emit(1, "wakemode api=%s regime=%s set_ok=%d after=0x%lx out_set_ok=%d hold=%lld", apis, regime, set,
+         (unsigned long)after, oset, hold);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    CreateThread(NULL, 0, wake_watch, NULL, 0, NULL);
+    emit(1, "READY wake");
+    for (r = 1;; r++) {
+        LARGE_INTEGER ta, t0, t1, now;
+        DWORD n = 0, err, i;
+        BOOL ok;
+        wake_read *w = &ctl->reads[r % WAKE_SLOTS];
+
+        if (queue || (cpr && need_query))
+            WaitForSingleObject(go, INFINITE);
+        QueryPerformanceCounter(&ta);
+        InterlockedExchange64(&ctl->t_armed, ta.QuadPart);
+        InterlockedExchange64(&ctl->armed_r, r);
+        SetEvent(armed);
+        if (offset)
+            do
+                QueryPerformanceCounter(&now);
+            while (now.QuadPart < ta.QuadPart + hold);
+        if (cpr && need_query) {
+            DWORD wr = 0;
+            WriteFile(con_out, "\x1b[6n", 4, &wr, NULL);
+            need_query = 0;
+        }
+        QueryPerformanceCounter(&t0);
+        if (api == API_READFILE)
+            ok = ReadFile(con_in, buf, 64, &n, NULL);
+        else if (api == API_READCONSOLE)
+            ok = ReadConsoleW(con_in, buf, 32, &n, NULL);
+        else
+            ok = ReadConsoleInputW(con_in, (INPUT_RECORD *)buf, 16, &n);
+        QueryPerformanceCounter(&t1);
+        err = ok ? 0 : GetLastError();
+        w->r = r;
+        w->t_armed = ta.QuadPart;
+        w->t_enter = t0.QuadPart;
+        w->t_return = t1.QuadPart;
+        w->ok = ok;
+        w->err = (LONG)err;
+        w->n = (LONG)n;
+        if (!ok) {
+            w->len = 0;
+        } else if (api == API_READINPUT) {
+            for (i = 0; i < n && 4 * i + 4 <= WAKE_DATA; i++) {
+                INPUT_RECORD *ir = (INPUT_RECORD *)buf + i;
+                w->data[4 * i] = (unsigned char)ir->EventType;
+                w->data[4 * i + 1] = ir->EventType == KEY_EVENT ? (unsigned char)ir->Event.KeyEvent.bKeyDown : 0;
+                w->data[4 * i + 2] = ir->EventType == KEY_EVENT ? (unsigned char)(ir->Event.KeyEvent.uChar.UnicodeChar & 0xff) : 0;
+                w->data[4 * i + 3] = ir->EventType == KEY_EVENT ? (unsigned char)(ir->Event.KeyEvent.uChar.UnicodeChar >> 8) : 0;
+            }
+            w->len = (LONG)(4 * i);
+        } else {
+            DWORD nb = api == API_READCONSOLE ? 2 * n : n;
+            w->len = (LONG)(nb < WAKE_DATA ? nb : WAKE_DATA);
+            memcpy(w->data, buf, (size_t)w->len);
+        }
+        if (cpr && ok)
+            for (i = 0; i < (DWORD)w->len; i++) {
+                unsigned char ch = w->data[i];
+                if (api == API_READINPUT && ((i & 3) != 2 || !w->data[i - 1]))
+                    continue; /* records: the character of a key-down */
+                if (api == API_READCONSOLE && (i & 1))
+                    continue;
+                if (ch == 'R' || ch == 'Z')
+                    need_query = 1;
+            }
+        InterlockedExchange64(&ctl->last_r, r);
+        SetEvent(done);
+        if (!ok && err != ERROR_OPERATION_ABORTED)
+            Sleep(20);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -941,6 +1077,8 @@ int main(int argc, char **argv)
         return mode_watch();
     if (strcmp(mode, "read") == 0)
         return mode_read();
+    if (strcmp(mode, "wake") == 0)
+        return mode_wake();
     emit(1, "unknown-mode");
     return 2;
 }

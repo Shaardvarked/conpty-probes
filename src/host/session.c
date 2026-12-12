@@ -498,7 +498,7 @@ int sess_output_has(session *s, const char *needle, size_t *offset, LONG64 *t)
 
 void sess_export(session *s, const char *what)
 {
-    size_t i;
+    size_t i, cap = s->export_cap ? s->export_cap : (size_t)-1;
     sbuf b;
 
     EnterCriticalSection(&s->lock);
@@ -508,7 +508,7 @@ void sess_export(session *s, const char *what)
     rec_int("overflow_bytes", (long long)s->overflow_bytes);
     sb_init(&b);
     sb_puts(&b, "[");
-    for (i = 0; i < s->nchunks; i++)
+    for (i = 0; i < s->nchunks && i < cap; i++)
         sb_printf(&b, "%s[%llu,%llu,%lld]", i ? "," : "", (unsigned long long)s->chunks[i].off,
                   (unsigned long long)s->chunks[i].len, (long long)s->chunks[i].t);
     sb_puts(&b, "]");
@@ -524,8 +524,14 @@ void sess_export(session *s, const char *what)
     rec_str("model_invalid_reason", s->resp.invalid_reason);
     rec_int("unknown_sequences", (long long)s->resp.unknown_sequences);
     rec_int("dropped_actions", s->resp.dropped_actions);
+    if (s->export_cap) {
+        rec_int("chunks_total", (long long)s->nchunks);
+        rec_int("actions_total", (long long)s->nalog);
+        rec_int("writes_total", (long long)s->nwlog);
+        rec_int("export_cap", (long long)s->export_cap);
+    }
     rec_end();
-    for (i = 0; i < s->nalog; i++) {
+    for (i = 0; i < s->nalog && i < cap; i++) {
         resp_action *a = &s->alog[i].a;
         rec_begin("action");
         rec_str("req", req_name(a->kind));
@@ -542,7 +548,7 @@ void sess_export(session *s, const char *what)
         rec_int("t", s->alog[i].t);
         rec_end();
     }
-    for (i = 0; i < s->nwlog; i++) {
+    for (i = 0; i < s->nwlog && i < cap; i++) {
         wlog_t *w = &s->wlog[i];
         rec_begin("write");
         rec_str("tag", w->tag);
