@@ -72,9 +72,11 @@ declaration the wrapper does not recognise is not called.
 | `query-app` (probe `query`) | inbox + matched + dll + mixed2 | 46 | 1 | behaviour | One query from the child after the negotiation checkpoint (CPR, DA1, DA2, DA3, DSR 5, DECRQM private and ANSI, XTVERSION, OSC 10 and 11, kitty, DECRQSS, XTGETTCAP), with the terminal silent or giving one of two distinct valid replies, and a no-query baseline: what the terminal sees and what reaches the child. |
 | `query-start` (probe `query`) | inbox + matched + dll + mixed2 | 14 | 1 | behaviour | Start-up negotiation with DA1 and CPR answered, answered 700 ms late or never, cursor inheritance off and on, answers sent once or twice: request order and timing, and when the child starts. |
 | `query-stale` (probe `query`) | inbox + matched + dll + mixed2 | 7 | 1 | behaviour | Stale cursor reports: a resize with CPR unanswered or answered, then a late CPR or a Shift+F3 typed 3 s later; and two cursor requests from the child, back to back or one after the other. |
+| `shutdown` | inbox + matched + dll | 15 | 1 | behaviour | ClosePseudoConsole with the output pipe undrained and full (an outstanding child write proven, the backlog measured, then a drain rescue), with the pipe broken, with the input writer blocked and cancelled, with both blocked; before any client, during unanswered negotiation, after a failed child creation, racing Release against attach, and with a close handler that writes; Release on and off where it exists, and a draining control. |
 | `input-smoke` (probe `input`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few input arms, run only when named, to check the input harness on real hosts. |
 | `wake-smoke` (probe `wake`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The wake trials at 500 per session, run only when named, to time them before the full allocation. |
 | `query-smoke` (probe `query`), only when named | inbox + matched + dll + mixed2 | 12 | 1 | behaviour | A few query arms, run only when named, to check the harness on real hosts. |
+| `shutdown-smoke` (probe `shutdown`), only when named | inbox + matched + dll + mixed2 | 15 | 1 | behaviour | The shutdown arms on the pilot combinations, run only when named. |
 
 <!-- end of generated part -->
 

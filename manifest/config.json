@@ -1086,6 +1086,49 @@
       ],
       "about": "Stale cursor reports: a resize with CPR unanswered or answered, then a late CPR or a Shift+F3 typed 3 s later; and two cursor requests from the child, back to back or one after the other."
     },
+    "shutdown": {
+      "probe": "shutdown",
+      "set": "core",
+      "repeats": 1,
+      "est_s": 8,
+      "watchdog_s": 150,
+      "claim": "behaviour",
+      "arms": [
+        "drain",
+        "drain-rel",
+        "full",
+        "full-rel",
+        "broken",
+        "broken-rel",
+        "inblock",
+        "both",
+        "noclient",
+        "nego",
+        "nego-rel",
+        "spawnfail",
+        "race",
+        "handler",
+        "handler-rel"
+      ],
+      "est_arm_s": {
+        "drain": 3,
+        "drain-rel": 3,
+        "full": 18,
+        "full-rel": 18,
+        "broken": 9,
+        "broken-rel": 9,
+        "inblock": 8,
+        "both": 20,
+        "noclient": 2,
+        "nego": 3,
+        "nego-rel": 3,
+        "spawnfail": 3,
+        "race": 4,
+        "handler": 6,
+        "handler-rel": 6
+      },
+      "about": "ClosePseudoConsole with the output pipe undrained and full (an outstanding child write proven, the backlog measured, then a drain rescue), with the pipe broken, with the input writer blocked and cancelled, with both blocked; before any client, during unanswered negotiation, after a failed child creation, racing Release against attach, and with a close handler that writes; Release on and off where it exists, and a draining control."
+    },
     "input-smoke": {
       "probe": "input",
       "set": "core+mixed2",
@@ -1160,6 +1203,50 @@
         "st-two-outstanding"
       ],
       "about": "A few query arms, run only when named, to check the harness on real hosts."
+    },
+    "shutdown-smoke": {
+      "probe": "shutdown",
+      "set": "core+mixed2",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 8,
+      "watchdog_s": 150,
+      "claim": "behaviour",
+      "arms": [
+        "drain",
+        "drain-rel",
+        "full",
+        "full-rel",
+        "broken",
+        "broken-rel",
+        "inblock",
+        "both",
+        "noclient",
+        "nego",
+        "nego-rel",
+        "spawnfail",
+        "race",
+        "handler",
+        "handler-rel"
+      ],
+      "est_arm_s": {
+        "drain": 3,
+        "drain-rel": 3,
+        "full": 18,
+        "full-rel": 18,
+        "broken": 9,
+        "broken-rel": 9,
+        "inblock": 8,
+        "both": 20,
+        "noclient": 2,
+        "nego": 3,
+        "nego-rel": 3,
+        "spawnfail": 3,
+        "race": 4,
+        "handler": 6,
+        "handler-rel": 6
+      },
+      "about": "The shutdown arms on the pilot combinations, run only when named."
     }
   },
   "pilot": {

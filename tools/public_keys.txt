@@ -9,10 +9,15 @@ arm
 assign
 assign_err
 available
+backlog
+blocked
+blocks
 build
 bytes_b64
 bytes_disp
 bytes_len
+cancel_err
+cancel_ok
 case
 child_exit_code
 child_exit_observable
@@ -31,7 +36,9 @@ chunks
 chunks_total
 cleanup_ok
 close_input
+close_returned
 close_thread_left
+closed
 col_answered
 cols
 conhost_sha256
@@ -127,6 +134,8 @@ inner_setup_failed
 installation_type
 is_close
 items
+k_begun
+k_done
 kernel32_ClearPseudoConsole
 kernel32_ClosePseudoConsole
 kernel32_CreatePseudoConsole
@@ -144,7 +153,10 @@ kernelbase_ReparentPseudoConsole
 kernelbase_ResizePseudoConsole
 kernelbase_ShowHidePseudoConsole
 kernelbase_version
+kind
 label
+last_err
+last_ok
 last_seq
 last_state
 lat_e_max_us
@@ -187,6 +199,7 @@ openconsole_version
 original_lost
 outcome
 output_len
+outstanding
 overflow
 overflow_bytes
 overruns
@@ -196,6 +209,7 @@ owner_is_window
 owner_open_err
 owner_state
 owner_t
+parked
 parts
 payload
 phase
@@ -216,8 +230,10 @@ rec
 records
 records_complete
 regime
+rel
 release
 release_first
+release_hr
 reopenable_after_teardown
 reply_b64
 reply_disp
@@ -246,6 +262,7 @@ session_id_ok
 sha256
 showhide_abi
 size
+spawn_ok
 started
 status
 stderr_mark_in_host_file
@@ -255,11 +272,15 @@ stdout_mark_in_pseudoconsole
 t
 t0
 t1
+t_begun
+t_done
 t_end
 t_open
 t_phase
 t_query
 t_queued
+t_release_call
+t_spawn_call
 t_start
 t_w0
 t_w1
@@ -282,6 +303,7 @@ what
 why
 writer_abandoned
 writer_cancelled
+writer_returned
 writes_total
 written
 zero_reads

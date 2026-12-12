@@ -34,6 +34,10 @@
  *   wake api=readfile|readconsole|readinput regime=queue|entry|offset|settled|cpr wake=NAME [hold_us=N]
  *                      single reads published in a shared table for the host's wake trials
  *                      (see mode_wake and src/common/wake.h); exit 0 on BASE-stop
+ *   flood wake=NAME [chunk=N]
+ *                      writes output as fast as the console takes it, each write published in a
+ *                      shared table (see mode_flood); never reads input
+ *   handler [hold=ms]  idle; its close handler writes <<CLOSE-MARKER>> and records the write
  *   shmtest n=N [die=POINT:K]
  *                      write N records; with die, kill itself at POINT of record K (points:
  *                      before-reserve after-reserve mid-payload before-publish); exit 0
@@ -1062,6 +1066,85 @@ static int mode_wake(void)
     }
 }
 
+/* ---------- flood and handler: for the shutdown probe ---------- */
+
+/* flood wake=NAME [chunk=N]
+ * Writes lines of text in chunks of N bytes (default 4096) as fast as the console takes them,
+ * never reading input. Each write is published in the shared flood_ctl (src/common/wake.h)
+ * before and after it; ring records only for the first four writes, every 1024th and failures.
+ * After 50 failed writes in a row it records flood-stop and waits. */
+static int mode_flood(void)
+{
+    WCHAR wname[200];
+    HANDLE m;
+    flood_ctl *c;
+    DWORD chunk = (DWORD)atoi(arg("chunk", "4096")), i;
+    char *buf;
+    LONG64 k;
+    int fails = 0;
+
+    MultiByteToWideChar(CP_UTF8, 0, arg("wake", ""), -1, wname, 200);
+    m = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, wname);
+    c = m ? (flood_ctl *)MapViewOfFile(m, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(flood_ctl)) : NULL;
+    buf = malloc(chunk ? chunk : 1);
+    if (!c || c->magic != FLOOD_MAGIC || !buf || chunk < 2) {
+        emit(1, "flood-setup-failed err=%lu", (unsigned long)GetLastError());
+        return 11;
+    }
+    for (i = 0; i < chunk; i++)
+        buf[i] = (char)('0' + i % 10);
+    for (i = 78; i < chunk; i += 80) {
+        buf[i] = '\r';
+        buf[i + 1 < chunk ? i + 1 : i] = '\n';
+    }
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    emit(1, "READY flood chunk=%lu", (unsigned long)chunk);
+    for (k = 1;; k++) {
+        LARGE_INTEGER t0, t1;
+        DWORD wr = 0, err;
+        BOOL ok;
+
+        QueryPerformanceCounter(&t0);
+        InterlockedExchange64(&c->t_begun, t0.QuadPart);
+        InterlockedExchange64(&c->k_begun, k);
+        ok = WriteFile(con_out, buf, chunk, &wr, NULL);
+        err = ok ? 0 : GetLastError();
+        QueryPerformanceCounter(&t1);
+        InterlockedExchange(&c->last_ok, ok);
+        InterlockedExchange(&c->last_err, (LONG)err);
+        InterlockedExchange64(&c->t_done, t1.QuadPart);
+        InterlockedExchange64(&c->k_done, k);
+        if (k <= 4 || k % 1024 == 0 || !ok)
+            emit(1, "fw k=%lld ok=%d wr=%lu err=%lu t0=%lld t1=%lld", k, ok, (unsigned long)wr, (unsigned long)err,
+                 t0.QuadPart, t1.QuadPart);
+        fails = ok ? 0 : fails + 1;
+        if (fails >= 50) {
+            emit(1, "flood-stop k=%lld err=%lu", k, (unsigned long)err);
+            Sleep(INFINITE);
+        }
+    }
+}
+
+static BOOL WINAPI on_close_marker(DWORD type)
+{
+    static const char marker[] = "<<CLOSE-MARKER>>\r\n";
+    LARGE_INTEGER t0, t1;
+    DWORD wr = 0;
+    BOOL ok;
+
+    QueryPerformanceCounter(&t0);
+    emit(3, "handler-enter type=%lu t=%lld", (unsigned long)type, t0.QuadPart);
+    if (type != CTRL_CLOSE_EVENT)
+        return TRUE;
+    ok = WriteFile(con_out, marker, sizeof marker - 1, &wr, NULL);
+    QueryPerformanceCounter(&t1);
+    emit(3, "handler-write ok=%d wr=%lu err=%lu t0=%lld t1=%lld", ok, (unsigned long)wr,
+         (unsigned long)(ok ? 0 : GetLastError()), t0.QuadPart, t1.QuadPart);
+    Sleep((DWORD)atoi(arg("hold", "1000")));
+    emit(3, "handler-return");
+    return TRUE;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -1141,6 +1224,14 @@ int main(int argc, char **argv)
         return mode_read();
     if (strcmp(mode, "wake") == 0)
         return mode_wake();
+    if (strcmp(mode, "flood") == 0)
+        return mode_flood();
+    if (strcmp(mode, "handler") == 0) {
+        SetConsoleCtrlHandler(on_close_marker, TRUE);
+        emit(1, "READY handler");
+        Sleep(60000);
+        return 4;
+    }
     emit(1, "unknown-mode");
     return 2;
 }

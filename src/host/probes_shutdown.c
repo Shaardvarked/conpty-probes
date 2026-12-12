@@ -1,0 +1,433 @@
+/* shutdown: ClosePseudoConsole when I/O is blocked, and around attach.
+ *
+ * Arms (a -rel suffix calls ReleasePseudoConsole right after the child is created; unsupported
+ * where the function does not exist):
+ *   drain[-rel]     the control: the child floods output, the host keeps reading, then Close.
+ *   full[-rel]      the child floods; the host parks its output reader until a child write has been
+ *                   outstanding for 500 ms (the backlog in the pipe recorded), then Close with a 5 s
+ *                   limit; if Close has not returned, the reader resumes (the drain rescue) and the
+ *                   Close thread is given 10 s more.
+ *   broken[-rel]    the child floods; the host parks its reader and closes its end of the output
+ *                   pipe; 1 s later the child's write state, then Close.
+ *   inblock         the child never reads input; the host writes 64 KiB blocks to the input pipe
+ *                   from its own thread until none completes for 1 s (or 64 MiB), cancels the
+ *                   blocked write, then Close.
+ *   both            the child floods and never reads input; the output reader parked and the input
+ *                   writer blocked, then Close; the rescue resumes the reader and cancels the writer.
+ *   noclient        Close with no child ever created.
+ *   nego[-rel]      DA1 never answered; the child created; Close 200 ms later.
+ *   spawnfail       creating the child fails (a missing executable); then Close.
+ *   race            the child created on one thread while another calls Release at the same moment.
+ *   handler[-rel]   the child's close handler writes a marker; Close with the reader running; handler
+ *                   entry, the write and its result (child records) and the marker's arrival (output).
+ * For every Close: its start and return (or the limit), the child's exit and the host's exit. */
+#include "common.h"
+#include "../common/wake.h"
+
+typedef struct {
+    HANDLE h;
+    volatile LONG64 written, t_last, blocks;
+    volatile LONG done, ok, err;
+    LONG64 limit;
+} inwriter_t;
+
+static int unsupported(const char *why)
+{
+    rec_begin("unsupported");
+    rec_str("why", why);
+    rec_end();
+    return ST_UNSUPPORTED;
+}
+
+static DWORD WINAPI inwriter_main(LPVOID p)
+{
+    inwriter_t *w = p;
+    static unsigned char block[65536];
+    DWORD n;
+
+    memset(block, 'k', sizeof block);
+    while (w->written < w->limit) {
+        BOOL ok = WriteFile(w->h, block, sizeof block, &n, NULL);
+        if (!ok) {
+            InterlockedExchange(&w->err, (LONG)GetLastError());
+            break;
+        }
+        InterlockedExchangeAdd64(&w->written, n);
+        InterlockedIncrement64(&w->blocks);
+        InterlockedExchange64(&w->t_last, ticks());
+    }
+    InterlockedExchange(&w->ok, w->written >= w->limit);
+    InterlockedExchange(&w->done, 1);
+    return 0;
+}
+
+/* Starts the input writer and waits until no block completes for 1 s, or it finishes. Returns 1 if
+ * the writer is blocked. */
+static int inwriter_block(inwriter_t *w, HANDLE in_w, HANDLE *thread)
+{
+    LONG64 start = ticks();
+
+    memset(w, 0, sizeof *w);
+    w->h = in_w;
+    w->limit = 64LL << 20;
+    w->t_last = start;
+    *thread = CreateThread(NULL, 0, inwriter_main, w, 0, NULL);
+    if (!*thread)
+        return 0;
+    for (;;) {
+        Sleep(50);
+        if (w->done)
+            return 0;
+        if (ticks() - w->t_last > g_qpf.QuadPart)
+            return 1;
+        if (ticks() - start > 60 * g_qpf.QuadPart)
+            return 0;
+    }
+}
+
+static void rec_inwriter(const char *what, inwriter_t *w, int blocked)
+{
+    rec_begin("inblock");
+    rec_str("what", what);
+    rec_bool("blocked", blocked);
+    rec_int("written", w->written);
+    rec_int("blocks", w->blocks);
+    rec_bool("done", w->done);
+    rec_bool("ok", w->ok);
+    rec_int("err", w->err);
+    rec_int("t", ticks());
+    rec_end();
+}
+
+static void rec_flood(const char *what, flood_ctl *c)
+{
+    rec_begin("flood");
+    rec_str("what", what);
+    rec_int("k_begun", c ? c->k_begun : -1);
+    rec_int("k_done", c ? c->k_done : -1);
+    rec_int("t_begun", c ? c->t_begun : 0);
+    rec_int("t_done", c ? c->t_done : 0);
+    rec_int("last_ok", c ? c->last_ok : -1);
+    rec_int("last_err", c ? c->last_err : -1);
+    rec_int("t", ticks());
+    rec_end();
+}
+
+/* Waits until a child write has been outstanding for 500 ms (up to 5 s). */
+static int outstanding(flood_ctl *c)
+{
+    LONG64 end = ticks() + 5 * g_qpf.QuadPart;
+    while (ticks() < end) {
+        LONG64 kb = c->k_begun, kd = c->k_done, tb = c->t_begun;
+        if (kb > kd && ticks() - tb > g_qpf.QuadPart / 2)
+            return 1;
+        Sleep(10);
+    }
+    return 0;
+}
+
+static void rec_procs(arm_t *a, const char *label)
+{
+    rec_begin("procs");
+    rec_str("label", label);
+    rec_proc("child", &a->s.child, 0);
+    rec_proc("host", &a->s.host, 0);
+    rec_int("t", ticks());
+    rec_end();
+}
+
+/* Close with a limit; if it has not returned, the rescue runs and the Close thread gets 10 s more. */
+static void close_and_rescue(arm_t *a, DWORD limit_ms, void (*rescue)(void *), void *ctx)
+{
+    int returned = sess_close(&a->s, limit_ms);
+
+    rec_procs(a, "after-close");
+    if (!returned && rescue) {
+        LONG64 t0 = ticks();
+        DWORD w;
+        rescue(ctx);
+        w = a->s.close_thread ? WaitForSingleObject(a->s.close_thread, 10000) : WAIT_FAILED;
+        rec_begin("rescue");
+        rec_int("t_start", t0);
+        rec_bool("close_returned", w == WAIT_OBJECT_0);
+        rec_int("t", ticks());
+        rec_end();
+        rec_procs(a, "after-rescue");
+    }
+}
+
+typedef struct {
+    session *s;
+    HANDLE writer;
+} rescue_ctx;
+
+static void rescue_drain(void *p) { sess_resume_reader(((rescue_ctx *)p)->s); }
+
+static void rescue_both(void *p)
+{
+    rescue_ctx *r = p;
+    sess_resume_reader(r->s);
+    if (r->writer)
+        CancelSynchronousIo(r->writer);
+}
+
+static void do_release(arm_t *a, int rel)
+{
+    HRESULT hr;
+    if (!rel)
+        return;
+    hr = g_api.release(a->s.pc);
+    rec_begin("release");
+    rec_hex("hr", (unsigned long)hr);
+    rec_int("t", ticks());
+    rec_end();
+}
+
+static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int rel)
+{
+    char name[160], args[260];
+    WCHAR wn[160];
+
+    unique_name(name, sizeof name, "flood");
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wn, 160);
+    *map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(flood_ctl), wn);
+    *ctl = *map ? (flood_ctl *)MapViewOfFile(*map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(flood_ctl)) : NULL;
+    if (!*ctl)
+        return 0;
+    InterlockedExchange(&(*ctl)->magic, FLOOD_MAGIC);
+    snprintf(args, sizeof args, "flood wake=%s", name);
+    if (!arm_start(a, o, args, 1, FALSE))
+        return 0;
+    do_release(a, rel);
+    return arm_wait_ready(a, 15000) != 0;
+}
+
+struct race_arg {
+    session *s;
+    const ring_host *rh;
+    const char *base;
+    HANDLE go;
+    int ok;
+    LONG64 t;
+};
+
+static DWORD WINAPI race_spawn(LPVOID p)
+{
+    struct race_arg *r = p;
+    WaitForSingleObject(r->go, INFINITE);
+    r->t = ticks();
+    r->ok = sess_spawn(r->s, "idle", r->rh, r->base, 1, FALSE);
+    return 0;
+}
+
+int probe_shutdown(const char *arm)
+{
+    char kind[16] = "", rel_s[8] = "";
+    int rel, ret;
+    arm_t a;
+    sess_opts o;
+    flood_ctl *ctl = NULL;
+    HANDLE map = NULL;
+
+    if (sscanf(arm, "%15[a-z]-%7s", kind, rel_s) < 1)
+        return unsupported("bad arm");
+    rel = strcmp(rel_s, "rel") == 0;
+    if (rel && !g_api.release)
+        return unsupported("no ReleasePseudoConsole");
+    sess_default_opts(&o);
+    rec_begin("shutdown-arm");
+    rec_str("kind", kind);
+    rec_bool("rel", rel);
+    rec_end();
+
+    if (strcmp(kind, "drain") == 0 || strcmp(kind, "full") == 0 || strcmp(kind, "broken") == 0 ||
+        strcmp(kind, "both") == 0) {
+        rescue_ctx rc = {0};
+        inwriter_t iw;
+        HANDLE iwt = NULL;
+        int parked = 0, out = 0, blocked = 0;
+
+        if (!start_flood(&a, &o, &ctl, &map, rel)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(300);
+        rec_flood("flooding", ctl);
+        rc.s = &a.s;
+        if (strcmp(kind, "drain") != 0) {
+            parked = sess_pause_reader(&a.s, 2000);
+            out = parked && outstanding(ctl);
+            rec_begin("block");
+            rec_bool("parked", parked);
+            rec_bool("outstanding", out);
+            rec_int("backlog", sess_backlog(&a.s));
+            rec_int("t", ticks());
+            rec_end();
+            rec_flood("blocked", ctl);
+        }
+        if (strcmp(kind, "both") == 0) {
+            blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+            rec_inwriter("before-close", &iw, blocked);
+            rc.writer = iwt;
+        }
+        if (strcmp(kind, "broken") == 0) {
+            rec_begin("break");
+            rec_bool("closed", sess_break_output(&a.s));
+            rec_int("t", ticks());
+            rec_end();
+            Sleep(1000);
+            rec_flood("after-break", ctl);
+            rec_procs(&a, "after-break");
+            sess_resume_reader(&a.s); /* its next read fails at once: the handle is gone */
+            close_and_rescue(&a, 5000, NULL, NULL);
+        } else if (strcmp(kind, "drain") == 0) {
+            close_and_rescue(&a, 10000, NULL, NULL);
+        } else {
+            close_and_rescue(&a, 5000, strcmp(kind, "both") == 0 ? rescue_both : rescue_drain, &rc);
+        }
+        rec_flood("end", ctl);
+        if (iwt) {
+            if (WaitForSingleObject(iwt, 3000) != WAIT_OBJECT_0) {
+                CancelSynchronousIo(iwt);
+                WaitForSingleObject(iwt, 3000);
+            }
+            rec_inwriter("end", &iw, blocked);
+            CloseHandle(iwt);
+        }
+    } else if (strcmp(kind, "inblock") == 0) {
+        inwriter_t iw;
+        HANDLE iwt = NULL;
+        int blocked;
+
+        if (!arm_start(&a, &o, "idle", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+        rec_inwriter("blocked", &iw, blocked);
+        if (blocked) {
+            BOOL c = CancelSynchronousIo(iwt);
+            DWORD w = WaitForSingleObject(iwt, 3000);
+            rec_begin("cancel");
+            rec_bool("cancel_ok", c);
+            rec_int("cancel_err", c ? 0 : GetLastError());
+            rec_bool("writer_returned", w == WAIT_OBJECT_0);
+            rec_int("t", ticks());
+            rec_end();
+            rec_inwriter("after-cancel", &iw, blocked);
+        }
+        close_and_rescue(&a, 10000, NULL, NULL);
+        if (iwt) {
+            WaitForSingleObject(iwt, 3000);
+            CloseHandle(iwt);
+        }
+    } else if (strcmp(kind, "noclient") == 0) {
+        if (!arm_start(&a, &o, NULL, 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(300);
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "nego") == 0) {
+        o.start.da1 = DA1_SILENT;
+        if (!arm_start(&a, &o, "idle", 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        do_release(&a, rel);
+        Sleep(200);
+        rec_procs(&a, "before-close");
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "spawnfail") == 0) {
+        a.s.exe = NULL;
+        if (!arm_start(&a, &o, NULL, 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        a.s.exe = L"C:\\conprobe-missing\\missing.exe";
+        sess_spawn(&a.s, "idle", &a.rh, a.ev.base, 1, FALSE);
+        a.s.exe = NULL;
+        Sleep(300);
+        rec_procs(&a, "after-spawn");
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "race") == 0) {
+        struct race_arg ra;
+        HANDLE th;
+        HRESULT hr = 0;
+        LONG64 t_rel = 0;
+
+        if (!g_api.release)
+            return unsupported("no ReleasePseudoConsole");
+        if (!arm_start(&a, &o, NULL, 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        memset(&ra, 0, sizeof ra);
+        ra.s = &a.s;
+        ra.rh = &a.rh;
+        ra.base = a.ev.base;
+        ra.go = CreateEventW(NULL, TRUE, FALSE, NULL);
+        th = ra.go ? CreateThread(NULL, 0, race_spawn, &ra, 0, NULL) : NULL;
+        if (!th) {
+            if (ra.go)
+                CloseHandle(ra.go);
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(50);
+        SetEvent(ra.go);
+        t_rel = ticks();
+        hr = g_api.release(a.s.pc);
+        WaitForSingleObject(th, 10000);
+        CloseHandle(th);
+        CloseHandle(ra.go);
+        rec_begin("race");
+        rec_bool("spawn_ok", ra.ok);
+        rec_int("t_spawn_call", ra.t);
+        rec_hex("release_hr", (unsigned long)hr);
+        rec_int("t_release_call", t_rel);
+        rec_bool("child_ready", arm_wait_ready(&a, 5000) != 0);
+        rec_end();
+        rec_procs(&a, "after-race");
+        close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "handler") == 0) {
+        size_t off = 0;
+        LONG64 t_marker = 0;
+        int seen;
+
+        if (!arm_start(&a, &o, "handler hold=1000", 1, FALSE)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        do_release(&a, rel);
+        if (!arm_wait_ready(&a, 15000)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(300);
+        close_and_rescue(&a, 10000, NULL, NULL);
+        arm_wait3(&a, a.s.t_close_start, 5000, 0, "after-close");
+        seen = sess_output_has(&a.s, "<<CLOSE-MARKER>>", &off, &t_marker);
+        rec_begin("marker");
+        rec_bool("seen", seen);
+        rec_int("offset", (long long)off);
+        rec_int("t", t_marker);
+        rec_end();
+    } else {
+        return unsupported("bad arm");
+    }
+    arm_wait3(&a, a.s.t_close_start ? a.s.t_close_start : ticks(), 5000, 0, "end");
+    ret = arm_finish(&a);
+    if (ctl)
+        UnmapViewOfFile(ctl);
+    if (map)
+        CloseHandle(map);
+    return ret;
+done:
+    arm_finish(&a);
+    if (ctl)
+        UnmapViewOfFile(ctl);
+    if (map)
+        CloseHandle(map);
+    return ret;
+}
