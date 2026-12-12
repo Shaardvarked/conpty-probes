@@ -15,7 +15,7 @@ for %%d in (bin bin\obj-host bin\obj-child bin\obj-test) do if not exist %%d mkd
 set FLAGS=/nologo /W3 /O2 /std:c11 /D_CRT_SECURE_NO_WARNINGS /Isrc\common /Isrc\host
 cl %FLAGS% /Fobin\obj-host\ src\host\*.c src\common\fmt.c /Fe:bin\conprobe.exe ^
     /link user32.lib advapi32.lib version.lib bcrypt.lib userenv.lib || exit /b 1
-cl %FLAGS% /Fobin\obj-child\ src\child\conchild.c /Fe:bin\conchild.exe /link user32.lib || exit /b 1
+cl %FLAGS% /Fobin\obj-child\ src\child\conchild.c /Fe:bin\conchild.exe /link user32.lib advapi32.lib || exit /b 1
 cl %FLAGS% /Fobin\obj-test\ tests\test_portable.c src\common\fmt.c src\host\responder.c ^
     /Fe:bin\test_portable.exe || exit /b 1
 rem consmoke: kernel32 alone and the static C runtime, for minimal images (nanoserver)
