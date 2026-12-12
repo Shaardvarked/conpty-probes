@@ -61,12 +61,34 @@ def row_id(*parts):
     return "r" + hashlib.sha1("|".join(parts).encode()).hexdigest()[:12]
 
 
-def generate(cfg, versions, pilot=False, probes=None, runners=None):
+def adaptive_rows(path, probes=None, runners=None):
+    """Stage two: the rows tools/triggers.py chose from stage one's results."""
+    doc = json.loads(Path(path).read_text())
+    rows = []
+    for a in doc["rows"]:
+        if (probes and a["probe"] not in probes) or (runners and a["runner"] not in runners):
+            continue
+        row = {
+            "row": row_id(a["runner"], a["combo"], a["probe"], a["arm"], str(a["repeat"]), "adaptive"),
+            "runner": a["runner"],
+            "combo": a["combo"],
+            "probe": a["probe"],
+            "arm": a["arm"],
+            "repeat": a["repeat"],
+            "est_s": a["est_s"],
+        }
+        if "watchdog_s" in a:
+            row["watchdog_s"] = a["watchdog_s"]
+        rows.append(row)
+    return rows
+
+
+def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=None):
     sets, pilot_map = combo_sets(versions, cfg.get("named_releases", {}))
     mixed2 = set(sets["mixed2"])
     pilot_combos = {pilot_map[k] for k in cfg["pilot"]["combos"]}
-    rows = []
-    for runner in runners or cfg["runners"]:
+    rows = adaptive_rows(adaptive, probes, runners) if adaptive else []
+    for runner in [] if adaptive else runners or cfg["runners"]:
         for key, p in cfg["probes"].items():
             probe = p.get("probe", key)
             if probes and probe not in probes and key not in probes:
@@ -119,7 +141,7 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None):
             "est_s": sum(r["est_s"] for r in job),
             "rows": job,
         })
-    if not probes or "precond" in probes:
+    if (not probes or "precond" in probes) and not adaptive:
         for runner in cfg["docker_runners"]:
             if runners and runner not in runners:
                 continue
@@ -130,6 +152,7 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None):
         "schema": 2,
         "seed": cfg["seed"],
         "pilot": pilot,
+        "adaptive": bool(adaptive),
         "versions": sorted(versions, key=version_key),
         "watchdog_s": cfg["watchdog_s"],
         "jobs": out_jobs,
@@ -151,11 +174,12 @@ def main():
     ap.add_argument("--runners", default="", help="comma-separated runners (default: all)")
     ap.add_argument("--out", default="manifest.json")
     ap.add_argument("--matrix", default="", help="also write the job matrix JSON here")
+    ap.add_argument("--adaptive", default="", help="stage two: the rows in this file (from tools/triggers.py)")
     a = ap.parse_args()
     cfg = json.loads(Path(a.config).read_text())
     versions = [v for v in a.versions.split(",") if v]
     m = generate(cfg, versions, a.pilot, [p for p in a.probes.split(",") if p] or None,
-                 [r for r in a.runners.split(",") if r] or None)
+                 [r for r in a.runners.split(",") if r] or None, a.adaptive or None)
     Path(a.out).write_text(json.dumps(m, indent=1))
     if a.matrix:
         Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"]}

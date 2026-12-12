@@ -91,6 +91,9 @@ declaration the wrapper does not recognise is not called.
 1. The `manifest` job lists the package's releases and generates the manifest
    (`manifest/generate.py`): every row is one runner, combination, probe, arm and repeat, and
    rows are shuffled with a fixed seed and packed into jobs. A run is defined by its manifest.
+   Stage one is the configured matrix; stage two (mode `adaptive`) is the rows that
+   `tools/triggers.py` chose from stage one's results by the rules in its header, checked in as
+   `manifest/adaptive.json` with the rule and evidence for each row.
 2. Each probe job regenerates the same manifest, builds the programs (`build.cmd`, which also
    runs the portable tests), stages its combinations under `C:\cp` and runs `run.ps1`.
 3. `conprobe batch` runs each row as its own process in its own job object, with a watchdog;

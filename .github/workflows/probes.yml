@@ -2,14 +2,15 @@ name: conpty-probes
 
 # Dispatch only. smoke: a few probes on the pilot combinations; pilot: every probe on four
 # combinations (inbox, the newest release matched, the oldest DLL alone, one mixed pair) plus the
-# Docker preconditions; full: the whole manifest. See README.md.
+# Docker preconditions; full: the whole manifest; adaptive: the stage-two rows in
+# manifest/adaptive.json (from tools/triggers.py). See README.md.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "smoke, pilot or full"
+        description: "smoke, pilot, full or adaptive"
         type: choice
-        options: [smoke, pilot, full]
+        options: [smoke, pilot, full, adaptive]
         default: smoke
       probes:
         description: "comma-separated probes (empty: the mode's own set)"
@@ -59,6 +60,7 @@ jobs:
             smoke) args="--pilot --probes ${PROBES:-env,precond,shmtest,eof,stdio}" ;;
             pilot) args="--pilot${PROBES:+ --probes $PROBES}" ;;
             full)  args="${PROBES:+--probes $PROBES}" ;;
+            adaptive) args="--adaptive manifest/adaptive.json${PROBES:+ --probes $PROBES}" ;;
             *) echo "bad mode"; exit 1 ;;
           esac
           [ -n "$RUNNERS" ] && args="$args --runners $RUNNERS"
