@@ -268,6 +268,11 @@ static const item_t items[] = {
     {"ss3-end", "mo-keys", {P("\x1bOF")}},
     {"shift-up", "mo-keys", {P(CSI "1;2A")}},
     {"ctrl-right", "mo-keys", {P(CSI "1;5C")}},
+    /* win32-input-mode events last in each group: with VT input on, ConPTY passes the VT forms above through
+     * unchanged, and only key events go through the console's own encoder, which the modes set */
+    {"w32-up", "mo-keys", {P(CSI "38;72;0;1;256;1_" CSI "38;72;0;0;256;1_")}},
+    {"w32-home", "mo-keys", {P(CSI "36;71;0;1;256;1_" CSI "36;71;0;0;256;1_")}},
+    {"w32-end", "mo-keys", {P(CSI "35;79;0;1;256;1_" CSI "35;79;0;0;256;1_")}},
     {"kp-0", "mo-keypad", {P("\x1bOp")}},
     {"kp-5", "mo-keypad", {P("\x1bOu")}},
     {"kp-enter", "mo-keypad", {P("\x1bOM")}},
@@ -275,10 +280,17 @@ static const item_t items[] = {
     {"kp-minus", "mo-keypad", {P("\x1bOm")}},
     {"digit-5", "mo-keypad", {P("5")}},
     {"plus", "mo-keypad", {P("+")}},
+    {"w32-kp-0", "mo-keypad", {P(CSI "96;82;48;1;32;1_" CSI "96;82;48;0;32;1_")}},
+    {"w32-kp-5", "mo-keypad", {P(CSI "101;76;53;1;32;1_" CSI "101;76;53;0;32;1_")}},
+    {"w32-kp-plus", "mo-keypad", {P(CSI "107;78;43;1;32;1_" CSI "107;78;43;0;32;1_")}},
+    {"w32-kp-minus", "mo-keypad", {P(CSI "109;74;45;1;32;1_" CSI "109;74;45;0;32;1_")}},
+    {"w32-kp-enter", "mo-keypad", {P(CSI "13;28;13;1;288;1_" CSI "13;28;13;0;288;1_")}},
     {"bs-08", "mo-bs", {P("\x08")}},
     {"bs-7f", "mo-bs", {P("\x7f")}},
     {"alt-bs", "mo-bs", {P("\x1b" "\x7f")}},
     {"after-bs", "mo-bs", {P("x")}},
+    {"w32-bs", "mo-bs", {P(CSI "8;14;8;1;0;1_" CSI "8;14;8;0;0;1_")}},
+    {"w32-after-bs", "mo-bs", {P(CSI "88;45;120;1;0;1_" CSI "88;45;120;0;0;1_")}},
     {"kitty-a", "mo-kitty", {P(CSI "97u")}},
     {"kitty-shift-a", "mo-kitty", {P(CSI "97;2u")}},
     {"kitty-ctrl-a", "mo-kitty", {P(CSI "97;5u")}},
@@ -286,10 +298,17 @@ static const item_t items[] = {
     {"kitty-enter", "mo-kitty", {P(CSI "13u")}},
     {"kitty-release", "mo-kitty", {P(CSI "97;1:3u")}},
     {"plain-a", "mo-kitty", {P("a")}},
+    {"w32-a", "mo-kitty", {P(CSI "65;30;97;1;0;1_" CSI "65;30;97;0;0;1_")}},
+    {"w32-esc", "mo-kitty", {P(CSI "27;1;27;1;0;1_" CSI "27;1;27;0;0;1_")}},
+    {"w32-enter", "mo-kitty", {P(CSI "13;28;13;1;0;1_" CSI "13;28;13;0;0;1_")}},
+    {"w32-ctrl-a", "mo-kitty", {P(CSI "17;29;0;1;8;1_" CSI "65;30;1;1;8;1_" CSI "65;30;1;0;8;1_" CSI "17;29;0;0;0;1_")}},
     {"mok-ctrl-a", "mo-mok", {P(CSI "27;5;97~")}},
     {"mok-ctrl-enter", "mo-mok", {P(CSI "27;5;13~")}},
     {"mok-shift-tab", "mo-mok", {P(CSI "27;2;9~")}},
     {"ctrl-a", "mo-mok", {P("\x01")}},
+    {"w32-ctrl-a", "mo-mok", {P(CSI "17;29;0;1;8;1_" CSI "65;30;1;1;8;1_" CSI "65;30;1;0;8;1_" CSI "17;29;0;0;0;1_")}},
+    {"w32-ctrl-enter", "mo-mok", {P(CSI "17;29;0;1;8;1_" CSI "13;28;10;1;8;1_" CSI "13;28;10;0;8;1_" CSI "17;29;0;0;0;1_")}},
+    {"w32-shift-tab", "mo-mok", {P(CSI "16;42;0;1;16;1_" CSI "9;15;9;1;16;1_" CSI "9;15;9;0;16;1_" CSI "16;42;0;0;0;1_")}},
     {"w32-press", "mo-w32", {P(CSI "65;30;97;1;0;1_")}},
     {"w32-release", "mo-w32", {P(CSI "65;30;97;0;0;1_")}},
     {"w32-up", "mo-w32", {P(CSI "38;72;0;1;256;1_" CSI "38;72;0;0;256;1_")}},
@@ -316,7 +335,8 @@ static const struct {
     {"mok1", CSI ">4;1m"},
     {"mok2", CSI ">4;2m"},
     {"w32", CSI "?9001h"},
-    {"mfpoff", CSI "?1000h" CSI "?1006h" CSI "?1004h" CSI "?2004h" CSI "?1000l" CSI "?1006l" CSI "?1004l" CSI "?2004l"},
+    {"mfpoff", CSI "?1000h" CSI "?1003h" CSI "?1006h" CSI "?1004h" CSI "?2004h" CSI "?1000l" CSI "?1003l" CSI "?1006l"
+               CSI "?1004l" CSI "?2004l"},
 };
 #define NMODEREQS ((int)(sizeof mode_reqs / sizeof mode_reqs[0]))
 
@@ -614,10 +634,17 @@ int probe_input(const char *arm)
         }
         mode_req = mode_reqs[ri].bytes;
         snprintf(mode_items, sizeof mode_items, strcmp(its, "mfp") == 0 ? "mfp" : "mo-%s", its);
-        if (*mode_req) {
-            hex_into(hx, mode_req, strlen(mode_req));
-            snprintf(extra, sizeof extra, " vtout=1 qhex=%s", hx);
+        for (i = 0; i < NITEMS && strcmp(items[i].group, mode_items) != 0; i++)
+            ;
+        if (i == NITEMS) {
+            rec_begin("unsupported");
+            rec_str("why", "bad arm");
+            rec_end();
+            return ST_UNSUPPORTED;
         }
+        /* the baseline (none) has the same output mode and the same snapshot step, with nothing written */
+        hex_into(hx, mode_req, strlen(mode_req));
+        snprintf(extra, sizeof extra, " vtout=1 qhex=%s", hx);
     } else if (strcmp(group, "mfpreq") == 0) {
         /* ESC[?1000h ESC[?1003h ESC[?1006h ESC[?1004h ESC[?2004h */
         snprintf(extra, sizeof extra, " vtout=1 qhex=1b5b3f3130303068" "1b5b3f3130303368" "1b5b3f3130303668"
@@ -676,7 +703,7 @@ int probe_input(const char *arm)
                                   : strcmp(group, "mfpreq") == 0  ? "mfp"
                                   : strcmp(group, "cancelsync") == 0 ? "cancelhang"
                                                                   : group;
-        if (strcmp(group, "mfpreq") == 0 || (mode_req && *mode_req)) { /* the child's mode requests first */
+        if (strcmp(group, "mfpreq") == 0 || mode_req) { /* the child's mode requests first */
             SetEvent(a.ev.snapshot);
             rec_begin("mode-request");
             rec_bool("done", ring_wait(&a.rh, "cursor after", 1, 3000) != 0);

@@ -73,16 +73,17 @@ int probe_render(const char *arm)
 /* ---------- vtout ---------- */
 
 /* Arms: vt-NAME, NAME an entry of the child's catalogue (src/child/vtitems.h). One item per session at
- * 120x50: the child turns VT processing on and writes <<ITEM NAME>>, the item, <<AFTER>>, then records the
- * console state (cursor, modes, title, colour table, rows and attributes) and writes <<END>>. The terminal's
- * bytes are the session's output record; requests are answered as in the render probe. */
+ * 120x50: the child turns VT processing on, clears the screen, writes <<ITEM NAME>>, records the console state
+ * (cursor, modes, title, colour table, rows and attributes), writes the item, records the state again, then
+ * writes <<AFTER>>, any recovery bytes and <<END>>, 300 ms apart (see mode_vtitem). The terminal's bytes are the
+ * session's output record; requests are answered as in the render probe. */
 int probe_vtout(const char *arm)
 {
     arm_t a;
     sess_opts o;
     char mode[64];
 
-    if (strncmp(arm, "vt-", 3) != 0 || strlen(arm) > 48)
+    if (strncmp(arm, "vt-", 3) != 0 || strlen(arm) < 4 || strlen(arm) > 48)
         return unsupported("bad arm");
     sess_default_opts(&o);
     o.cols = 120;

@@ -190,8 +190,8 @@ static void test_requests(void)
     feed("\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\\x1bP$qs\x1b\\\x1bP$qm\x1b\\");
     CHECK(R.nactions == 5 && strcmp(R.actions[0].reply, "\x1bP1$r1;24r\x1b\\") == 0, "DECRQSS DECSTBM");
     CHECK(strcmp(R.actions[1].reply, "\x1bP1$r2 q\x1b\\") == 0, "DECRQSS DECSCUSR");
-    CHECK(strcmp(R.actions[2].reply, "\x1bP1$r0\"q\x1b\\") == 0, "DECRQSS DECSCA");
-    CHECK(strcmp(R.actions[3].reply, "\x1bP1$r1;80s\x1b\\") == 0, "DECRQSS DECSLRM");
+    CHECK(strcmp(R.actions[2].reply, "\x1bP1$r2\"q\x1b\\") == 0, "DECRQSS DECSCA (not the local 0)");
+    CHECK(strcmp(R.actions[3].reply, "\x1bP1$r1;79s\x1b\\") == 0, "DECRQSS DECSLRM (not the local 1;80)");
     CHECK(strcmp(R.actions[4].reply, "\x1bP1$r0;4m\x1b\\") == 0, "DECRQSS SGR unchanged");
     setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
     R.policy[0].other = 2;
@@ -202,6 +202,22 @@ static void test_requests(void)
     CHECK(strcmp(R.actions[3].reply, "\x1b]4;12;rgb:1234/5678/9abc\x1b\\") == 0, "OSC 4 index echoed");
     CHECK(strcmp(R.actions[4].reply, "\x1b[8;33;103t") == 0, "CSI 18 t");
     CHECK(strcmp(R.actions[5].reply, "\x1bP2$u5/13\x1b\\") == 0, "DECTABSR");
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    R.policy[0].other = 1;
+    feed("\x1b[16t\x1bP+q436F\x1b\\\x1b]04;7;?\x07");
+    CHECK(R.nactions == 3 && strcmp(R.actions[0].reply, "\x1b[6;18;9t") == 0, "CSI 16 t (not the local 6;20;10)");
+    CHECK(strcmp(R.actions[1].reply, "\x1bP1+r436f=323536\x1b\\") == 0, "XTGETTCAP name in upper case");
+    CHECK(strcmp(R.actions[2].reply, "\x1b]4;7;rgb:ffff/0000/0000\x1b\\") == 0, "OSC 04: %s", R.actions[2].reply + 1);
+    /* near misses */
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    feed("\x1b]4;foo;?\x07\x1b]4;1;2;?\x07\x1b[1$$w");
+    CHECK(R.nactions == 0, "OSC 4 with a non-numeric or second index, DECRQPSR with two intermediates");
+    /* an empty DECRQSS after a longer string must not match the old string */
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    R.policy[0].other = 1;
+    feed("\x1bP$qr\x1b\\\x1bP$q\x1b\\");
+    CHECK(R.nactions == 2 && strcmp(R.actions[1].reply, "\x1bP1$r0;4m\x1b\\") == 0, "empty DECRQSS: %s",
+          R.actions[1].reply + 1);
     /* OSC 0 with a ? title is not a colour query */
     setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
     feed("\x1b]0;?\x07\x1b]110;?\x07");

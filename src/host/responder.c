@@ -117,6 +117,23 @@ static void cpr_reply(resp_action *a, int row, int col)
     set_reply(a, s);
 }
 
+static int eq_nocase(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+        if ((*a | 0x20) != (*b | 0x20))
+            return 0;
+    return *a == *b;
+}
+
+static int all_digits(const char *s, int n)
+{
+    int i;
+    for (i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return 0;
+    return n > 0;
+}
+
 /* Two distinct valid replies, A (v 1) and B (v 2), for the requests other than CPR and DA1. Called
  * while the request's parameters (CSI) or string (OSC, DCS) are still in the parser. DECRQSS and
  * XTGETTCAP replies answer the setting or capability asked for (SGR, DECSTBM, DECSCUSR, DECSCA, DECSLRM;
@@ -158,16 +175,16 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
         else if (strcmp(r->str, " q") == 0)
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r2 q\x1b\\" : "\x1bP1$r4 q\x1b\\");
         else if (strcmp(r->str, "\"q") == 0)
-            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0\"q\x1b\\" : "\x1bP1$r1\"q\x1b\\");
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r2\"q\x1b\\" : "\x1bP1$r1\"q\x1b\\");
         else if (strcmp(r->str, "s") == 0)
-            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r1;80s\x1b\\" : "\x1bP1$r2;70s\x1b\\");
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r1;79s\x1b\\" : "\x1bP1$r2;70s\x1b\\");
         else
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0;4m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
         break;
     case REQ_XTGETTCAP: /* by the capability asked for (hex) */
-        if (strcmp(r->str, "436f") == 0)
+        if (eq_nocase(r->str, "436f"))
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r436f=323536\x1b\\" : "\x1bP1+r436f=3838\x1b\\");
-        else if (strcmp(r->str, "524742") == 0)
+        else if (eq_nocase(r->str, "524742"))
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r524742=38\x1b\\" : "\x1bP1+r524742=382f382f38\x1b\\");
         else
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r544e=70726f62652d61\x1b\\" : "\x1bP1+r544e=70726f62652d62\x1b\\");
@@ -180,7 +197,7 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
         if (ps == 14)
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[4;600;960t" : "\x1b[4;700;1120t");
         else if (ps == 16)
-            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[6;20;10t" : "\x1b[6;24;12t");
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[6;18;9t" : "\x1b[6;24;12t");
         else if (ps == 18)
             snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[8;31;101t" : "\x1b[8;33;103t");
         else
@@ -194,7 +211,9 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
                                                : "\x1bP1$u8;10;1;@;@;@;0;2;@;BBBB\x1b\\");
         break;
     case REQ_OSC_PALETTE: /* OSC 4 ; Pc ; ? : the index is between the first two semicolons */
-        for (i = 2; i < r->nstr && r->str[i] >= '0' && r->str[i] <= '9'; i++)
+        for (i = 0; i < r->nstr && r->str[i] != ';'; i++)
+            ;
+        for (i++; i < r->nstr && r->str[i] >= '0' && r->str[i] <= '9'; i++)
             ps = ps * 10 + (r->str[i] - '0');
         snprintf(s, sizeof s, "\x1b]4;%d;rgb:%s\x1b\\", ps, v == 1 ? "ffff/0000/0000" : "1234/5678/9abc");
         break;
@@ -381,7 +400,7 @@ static void csi_dispatch(struct responder_s *r, unsigned char f)
         request(r, REQ_WINOPS);
         return;
     }
-    if (f == 'w' && !pv && in == '$' && r->nparams == 1 && (r->params[0] == 1 || r->params[0] == 2)) {
+    if (f == 'w' && !pv && in == '$' && r->ninter == 1 && r->nparams == 1 && (r->params[0] == 1 || r->params[0] == 2)) {
         request(r, REQ_DECRQPSR);
         return;
     }
@@ -508,7 +527,8 @@ static void str_dispatch(struct responder_s *r)
             int ptlen = r->nstr - (int)(semi - r->str) - 1;
             if ((ps == 10 || ps == 11 || ps == 12) && ptlen == 1 && semi[1] == '?')
                 request(r, REQ_OSC_COLOR);
-            else if (ps == 4 && ptlen >= 3 && semi[ptlen] == '?' && semi[ptlen - 1] == ';')
+            else if (ps == 4 && ptlen >= 3 && semi[ptlen] == '?' && semi[ptlen - 1] == ';' &&
+                     all_digits(semi + 1, ptlen - 2))
                 request(r, REQ_OSC_PALETTE);
         }
     } else if (r->str_kind == 2) {
@@ -535,6 +555,7 @@ static void start_str(struct responder_s *r, int kind)
     r->state = S_STR;
     r->str_kind = kind;
     r->nstr = 0;
+    r->str[0] = 0; /* an empty string must not match the last one */
 }
 
 static void start_dcs(struct responder_s *r)

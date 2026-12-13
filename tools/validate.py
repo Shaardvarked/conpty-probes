@@ -33,6 +33,7 @@ REQUIRED = {
     "leak": {"cycle": 20, "leak": 1},
     "ownerdeath": {"owner": 1, "terminate-owner": 1, "sample": 11, "ring": 1},
     "render": {"create": 1, "spawn": 1, "waits": 2, "output": 1, "ring": 1, "cleanup": 1},
+    "vtout": {"create": 1, "spawn": 1, "waits": 2, "output": 1, "ring": 1, "cleanup": 1},
     "ops": {"ready": 1, "op": 1, "sample": 1, "output": 1, "ring": 1, "cleanup": 1},
     "signals": {"op": 1, "sample": 1, "output": 1, "ring": 1},
     "clearcompat": {"op": 2, "sample": 1, "output": 1, "ring": 1, "cleanup": 1},
