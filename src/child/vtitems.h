@@ -45,8 +45,9 @@ typedef struct {
 /* the same with protected characters (DECSCA): abcde of row 3, and 1234 of row 2 */
 #define EDITP "row0\r\nrow1" CSI "1\"q" "abcde" CSI "0\"q" "fghij\r\nrow2\r\nrow3" CSI "3;5H"
 #define RECTP "0" CSI "1\"q" "1234" CSI "0\"q" "56789\r\n0123456789\r\n0123456789\r\n0123456789\r\n"
-/* ten columns, so left and right margins inside them show */
-#define ROWS4W "a123456789\r\nb123456789\r\nc123456789\r\nd123456789"
+/* ten columns, so left and right margins inside them show; columns 3-8 differ by row, so a scroll inside them
+ * shows as moved text, not as an erase */
+#define ROWS4W "a1aaaaaa89\r\nb1bbbbbb89\r\nc1cccccc89\r\nd1dddddd89"
 
 static const vtitem_t vtitems[] = {
     /* SGR: the attribute on X, then a reset */
@@ -143,8 +144,8 @@ static const vtitem_t vtitems[] = {
     V("mode-decawm-off-keep", CSI "?7l" W130),
     V("mode-decawm-on", CSI "?7h" W130),
     V("mode-irm", "abc" CSI "2;1H" CSI "4hX" CSI "4l"),
-    V("mode-lnm", "a\nb" CSI "20hc\nd"),
-    VM("mode-lnm-dnar", "a\nb" CSI "20hc\nd", 0x0008),
+    V("mode-lnm", "a\nb" CSI "20lc\nd" CSI "20he\nf"),
+    VM("mode-lnm-dnar", "a\nb" CSI "20hc\nd" CSI "20le\nf", 0x0008),
     V("mode-decscnm", CSI "?5hX"),
     V("mode-alt47", "main" CSI "?47hinalt" CSI "?47lafter"),
     V("mode-alt1047", "main" CSI "?1047hinalt" CSI "?1047lafter"),

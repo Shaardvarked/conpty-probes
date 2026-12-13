@@ -117,11 +117,17 @@ static void cpr_reply(resp_action *a, int row, int col)
     set_reply(a, s);
 }
 
-static int eq_nocase(const char *a, const char *b)
+static int eq_nocase(const char *a, const char *b) /* folds A-Z only */
 {
-    for (; *a && *b; a++, b++)
-        if ((*a | 0x20) != (*b | 0x20))
+    for (; *a && *b; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z')
+            x += 32;
+        if (y >= 'A' && y <= 'Z')
+            y += 32;
+        if (x != y)
             return 0;
+    }
     return *a == *b;
 }
 

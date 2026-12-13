@@ -208,6 +208,12 @@ static void test_requests(void)
     CHECK(R.nactions == 3 && strcmp(R.actions[0].reply, "\x1b[6;18;9t") == 0, "CSI 16 t (not the local 6;20;10)");
     CHECK(strcmp(R.actions[1].reply, "\x1bP1+r436f=323536\x1b\\") == 0, "XTGETTCAP name in upper case");
     CHECK(strcmp(R.actions[2].reply, "\x1b]4;7;rgb:ffff/0000/0000\x1b\\") == 0, "OSC 04: %s", R.actions[2].reply + 1);
+    /* a control byte is not a folded digit: \x14 is not '4' */
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    R.policy[0].other = 1;
+    feed("\x1bP+q\x14" "36f\x1b\\");
+    CHECK(R.nactions == 1 && strcmp(R.actions[0].reply, "\x1bP1+r544e=70726f62652d61\x1b\\") == 0,
+          "XTGETTCAP with a control byte gets the default answer");
     /* near misses */
     setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
     feed("\x1b]4;foo;?\x07\x1b]4;1;2;?\x07\x1b[1$$w");
