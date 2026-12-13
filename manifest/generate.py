@@ -157,7 +157,9 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
         for kind in kinds:
             mine = [r for r in rows if r["runner"] == runner and r.get("kind", "normal") == kind]
             boxed = kind == "container" or kind.startswith("hv-")
-            budget = cfg["job_budget_s"] - (cfg.get("container_setup_s", 600) if boxed else 0)
+            # a Hyper-V job may have its own, larger budget: each one pulls a servercore image first
+            whole = cfg.get("hv_job_budget_s", cfg["job_budget_s"]) if kind.startswith("hv-") else cfg["job_budget_s"]
+            budget = whole - (cfg.get("container_setup_s", 600) if boxed else 0)
             scale = 1.5 if kind.startswith("hv-") else 1
             rng.shuffle(mine)
             job, used = [], 0

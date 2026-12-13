@@ -2469,5 +2469,6 @@
     ],
     "repeats": 1
   },
-  "container_setup_s": 600
+  "container_setup_s": 600,
+  "hv_job_budget_s": 3000
 }
