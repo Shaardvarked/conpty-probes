@@ -80,8 +80,15 @@ function Get-Package([string]$v) {
         $urls = if ($env:PACKAGE_URLS) { $env:PACKAGE_URLS | ConvertFrom-Json } else { $null }
         $alt = if ($urls -and $urls.PSObject.Properties[$v]) { $urls.PSObject.Properties[$v].Value } else { $null }
         $uri = if ($alt) { $alt } else { "$feed/$v/microsoft.windows.console.conpty.$v.nupkg" }
-        Invoke-WebRequest -Uri $uri -OutFile $zip -UseBasicParsing
+        # a download can fail with a passing gateway error (a 504 in run 49035445073): three tries
+        $tries = 0
+        while ($true) {
+            $tries++
+            try { Invoke-WebRequest -Uri $uri -OutFile $zip -UseBasicParsing; break }
+            catch { if ($tries -ge 3) { throw }; Start-Sleep -Seconds (15 * $tries) }
+        }
         $packages[$v] = [ordered]@{
+            tries  = $tries
             source = if ($alt) { "github-release" } else { "nuget" }
             sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
             size   = (Get-Item $zip).Length
