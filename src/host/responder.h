@@ -1,8 +1,9 @@
 /* responder: plays the terminal's part for requests the pseudoconsole host writes to its output.
  *
  * An incremental VT parser runs over the host's output bytes, split anywhere. It recognises
- * requests (CPR, DA1/DA2/DA3, DSR 5, DECRQM, XTVERSION, OSC 10/11 queries, kitty keyboard
- * query, DECRQSS, XTGETTCAP) and decides, by policy, whether and how to answer each one.
+ * requests (CPR, DA1/DA2/DA3, DSR 5, DECRQM, XTVERSION, OSC 10/11/12 queries, kitty keyboard
+ * query, DECRQSS, XTGETTCAP, DECXCPR, window reports CSI 14/16/18/19 t, DECRQPSR, OSC 4 queries,
+ * DSR ?996) and decides, by policy, whether and how to answer each one.
  *
  * Policies are set separately for the start-up phase and the application phase; the caller
  * moves the responder to the application phase at its negotiation checkpoint.
@@ -32,8 +33,14 @@ enum req_kind {
     REQ_KITTY,    /* CSI ? u */
     REQ_OSC_COLOR, /* OSC 10/11/12 ; ? */
     REQ_DECRQSS,  /* DCS $ q ... ST */
-    REQ_XTGETTCAP /* DCS + q ... ST */
+    REQ_XTGETTCAP, /* DCS + q ... ST */
+    REQ_DECXCPR,  /* CSI ? 6 n */
+    REQ_WINOPS,   /* CSI 14 t, CSI 16 t, CSI 18 t, CSI 19 t */
+    REQ_DECRQPSR, /* CSI 1 $ w, CSI 2 $ w */
+    REQ_OSC_PALETTE, /* OSC 4 ; Pc ; ? */
+    REQ_DSR_PRIVATE /* CSI ? 996 n */
 };
+#define REQ_KINDS 24 /* above the largest enum req_kind */
 
 enum cpr_policy { CPR_SILENT = 0, CPR_FIXED, CPR_TRACKED, CPR_HOLD };
 enum da1_policy { DA1_SILENT = 0, DA1_ANSWER, DA1_HOLD };
@@ -95,7 +102,7 @@ struct responder_s {
 
     /* requests */
     int phase;
-    int count[16];
+    int count[REQ_KINDS];
     int held_da1; /* number of DA1 requests held */
     int held_cpr; /* number of CPR requests held (CPR_HOLD; answered at the fixed position) */
 

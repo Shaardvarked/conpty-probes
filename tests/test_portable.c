@@ -174,6 +174,34 @@ static void test_requests(void)
     CHECK(count_kind(REQ_OSC_COLOR) == 1, "OSC 11 query");
     CHECK(count_kind(REQ_DECRQSS) == 1 && count_kind(REQ_XTGETTCAP) == 1, "DECRQSS and XTGETTCAP");
     CHECK(R.actions[0].decision == DEC_SILENT, "silent policy");
+    /* task 6 queries */
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    feed("\x1b[?6n\x1b[14t\x1b[16t\x1b[18t\x1b[19t\x1b[1$w\x1b[2$w\x1b]4;1;?\x1b\\\x1b[?996n\x1b]12;?\x07");
+    CHECK(count_kind(REQ_DECXCPR) == 1 && count_kind(REQ_CPR) == 0, "DECXCPR is not CPR");
+    CHECK(count_kind(REQ_WINOPS) == 4 && count_kind(REQ_DECRQPSR) == 2, "window reports and DECRQPSR");
+    CHECK(count_kind(REQ_OSC_PALETTE) == 1 && count_kind(REQ_DSR_PRIVATE) == 1, "OSC 4 query and DSR ?996");
+    CHECK(count_kind(REQ_OSC_COLOR) == 1, "OSC 12 query");
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    feed("\x1b[8;30;100t\x1b[22;0t\x1b]4;1;rgb:12/34/56\x07\x1b[?5n\x1b[3$w");
+    CHECK(R.nactions == 0, "resize, title push, OSC 4 set, DSR ?5 and DECRQPSR 3 are not requests");
+    /* replies follow what was asked */
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    R.policy[0].other = 1;
+    feed("\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\\x1bP$qs\x1b\\\x1bP$qm\x1b\\");
+    CHECK(R.nactions == 5 && strcmp(R.actions[0].reply, "\x1bP1$r1;24r\x1b\\") == 0, "DECRQSS DECSTBM");
+    CHECK(strcmp(R.actions[1].reply, "\x1bP1$r2 q\x1b\\") == 0, "DECRQSS DECSCUSR");
+    CHECK(strcmp(R.actions[2].reply, "\x1bP1$r0\"q\x1b\\") == 0, "DECRQSS DECSCA");
+    CHECK(strcmp(R.actions[3].reply, "\x1bP1$r1;80s\x1b\\") == 0, "DECRQSS DECSLRM");
+    CHECK(strcmp(R.actions[4].reply, "\x1bP1$r0;4m\x1b\\") == 0, "DECRQSS SGR unchanged");
+    setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
+    R.policy[0].other = 2;
+    feed("\x1bP+q436f\x1b\\\x1bP+q524742\x1b\\\x1bP+q544e\x1b\\\x1b]4;12;?\x07\x1b[18t\x1b[2$w");
+    CHECK(R.nactions == 6 && strcmp(R.actions[0].reply, "\x1bP1+r436f=3838\x1b\\") == 0, "XTGETTCAP Co");
+    CHECK(strcmp(R.actions[1].reply, "\x1bP1+r524742=382f382f38\x1b\\") == 0, "XTGETTCAP RGB");
+    CHECK(strcmp(R.actions[2].reply, "\x1bP1+r544e=70726f62652d62\x1b\\") == 0, "XTGETTCAP TN unchanged");
+    CHECK(strcmp(R.actions[3].reply, "\x1b]4;12;rgb:1234/5678/9abc\x1b\\") == 0, "OSC 4 index echoed");
+    CHECK(strcmp(R.actions[4].reply, "\x1b[8;33;103t") == 0, "CSI 18 t");
+    CHECK(strcmp(R.actions[5].reply, "\x1bP2$u5/13\x1b\\") == 0, "DECTABSR");
     /* OSC 0 with a ? title is not a colour query */
     setup(25, 80, CPR_SILENT, DA1_SILENT, NULL);
     feed("\x1b]0;?\x07\x1b]110;?\x07");

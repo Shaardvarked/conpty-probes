@@ -41,6 +41,7 @@ def combo_sets(versions, named):
     sets["matched-ends"] = [f"{oldest}--{oldest}", f"{newest}--{newest}"]
     sets["matched-middle"] = [f"{v}--{v}" for v in vs[1:-1]]
     sets["dll-newest"] = [f"{newest}--none"]
+    sets["mixed2-first"] = sets["mixed2"][:1]
     abi = [named.get("abi_bool"), named.get("abi_BOOL_first_1_24"), newest]
     sets["abi-dll"] = [f"{v}--none" for v in dict.fromkeys(a for a in abi if a in vs)]
     pilot = {

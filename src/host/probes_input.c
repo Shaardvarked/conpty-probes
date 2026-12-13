@@ -11,7 +11,9 @@
  *           big-paste64k | big-burst1m | split | split-primed (after one win32-input-mode key) |
  *           bound (a sequence across byte 4,095, 4,096 or 4,097 of one write) |
  *           conv-cpN[-ocpN]-capN (input and output code page, read capacity) |
- *           mfp (mouse, focus and paste reports) | mfpreq (the same after the child's own requests)
+ *           mfp (mouse, focus and paste reports) | mfpreq (the same after the child's own requests) |
+ *           mode-REQ-ITEMS (the items group mo-ITEMS, or mfp, after the child's request REQ of mode_reqs;
+ *           REQ none is the baseline)
  * Each item: the host writes its parts (with any delay between them), then waits for the reads
  * it causes (the first within 1.5 s, then until 250 ms pass without one). The child records
  * every read with its entry and return times; reads are attributed to items by time. Reads are
@@ -256,9 +258,78 @@ static const item_t items[] = {
     {"dcs-in-input", "cat", {P("\x1bPq\x1b\\")}},
     {"da1-reply-in-input", "cat", {P(CSI "?1;0c")}},
     {"cpr-in-input", "cat", {P(CSI "5;7R")}},
+    /* the modes group: what a reader gets after the child's own mode request (mode-REQ-ITEMS) */
+    {"up", "mo-keys", {P(CSI "A")}},
+    {"ss3-up", "mo-keys", {P("\x1bOA")}},
+    {"home-h", "mo-keys", {P(CSI "H")}},
+    {"home-1", "mo-keys", {P(CSI "1~")}},
+    {"ss3-home", "mo-keys", {P("\x1bOH")}},
+    {"end-f", "mo-keys", {P(CSI "F")}},
+    {"ss3-end", "mo-keys", {P("\x1bOF")}},
+    {"shift-up", "mo-keys", {P(CSI "1;2A")}},
+    {"ctrl-right", "mo-keys", {P(CSI "1;5C")}},
+    {"kp-0", "mo-keypad", {P("\x1bOp")}},
+    {"kp-5", "mo-keypad", {P("\x1bOu")}},
+    {"kp-enter", "mo-keypad", {P("\x1bOM")}},
+    {"kp-plus", "mo-keypad", {P("\x1bOk")}},
+    {"kp-minus", "mo-keypad", {P("\x1bOm")}},
+    {"digit-5", "mo-keypad", {P("5")}},
+    {"plus", "mo-keypad", {P("+")}},
+    {"bs-08", "mo-bs", {P("\x08")}},
+    {"bs-7f", "mo-bs", {P("\x7f")}},
+    {"alt-bs", "mo-bs", {P("\x1b" "\x7f")}},
+    {"after-bs", "mo-bs", {P("x")}},
+    {"kitty-a", "mo-kitty", {P(CSI "97u")}},
+    {"kitty-shift-a", "mo-kitty", {P(CSI "97;2u")}},
+    {"kitty-ctrl-a", "mo-kitty", {P(CSI "97;5u")}},
+    {"kitty-esc", "mo-kitty", {P(CSI "27u")}},
+    {"kitty-enter", "mo-kitty", {P(CSI "13u")}},
+    {"kitty-release", "mo-kitty", {P(CSI "97;1:3u")}},
+    {"plain-a", "mo-kitty", {P("a")}},
+    {"mok-ctrl-a", "mo-mok", {P(CSI "27;5;97~")}},
+    {"mok-ctrl-enter", "mo-mok", {P(CSI "27;5;13~")}},
+    {"mok-shift-tab", "mo-mok", {P(CSI "27;2;9~")}},
+    {"ctrl-a", "mo-mok", {P("\x01")}},
+    {"w32-press", "mo-w32", {P(CSI "65;30;97;1;0;1_")}},
+    {"w32-release", "mo-w32", {P(CSI "65;30;97;0;0;1_")}},
+    {"w32-up", "mo-w32", {P(CSI "38;72;0;1;256;1_" CSI "38;72;0;0;256;1_")}},
+    {"w32-ctrl-c", "mo-w32", {P(CSI "17;29;0;1;8;1_" CSI "67;46;3;1;8;1_" CSI "67;46;3;0;8;1_" CSI "17;29;0;0;0;1_")}},
+    {"plain-a", "mo-w32", {P("a")}},
 };
 
 #define NITEMS ((int)(sizeof items / sizeof items[0]))
+
+/* The child's mode requests for the modes group (mode-REQ-ITEMS); "none" is the baseline. */
+static const struct {
+    const char *name, *bytes;
+} mode_reqs[] = {
+    {"none", ""},
+    {"deckm", CSI "?1h"},
+    {"deckmoff", CSI "?1h" CSI "?1l"},
+    {"kpam", "\x1b="},
+    {"kpnm", "\x1b=" "\x1b>"},
+    {"bkm", CSI "?67h"},
+    {"bkmoff", CSI "?67h" CSI "?67l"},
+    {"kitty1", CSI ">1u"},
+    {"kitty31", CSI ">31u"},
+    {"kittypop", CSI ">1u" CSI "<u"},
+    {"mok1", CSI ">4;1m"},
+    {"mok2", CSI ">4;2m"},
+    {"w32", CSI "?9001h"},
+    {"mfpoff", CSI "?1000h" CSI "?1006h" CSI "?1004h" CSI "?2004h" CSI "?1000l" CSI "?1006l" CSI "?1004l" CSI "?2004l"},
+};
+#define NMODEREQS ((int)(sizeof mode_reqs / sizeof mode_reqs[0]))
+
+static void hex_into(char *out, const char *b, size_t n)
+{
+    static const char d[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < n; i++) {
+        out[2 * i] = d[(unsigned char)b[i] >> 4];
+        out[2 * i + 1] = d[(unsigned char)b[i] & 15];
+    }
+    out[2 * n] = 0;
+}
 
 static unsigned long fnv_bytes(unsigned long h, const void *p, size_t n)
 {
@@ -496,8 +567,8 @@ static void feed_big(feed_t *f, int g, const char *which)
 
 int probe_input(const char *arm)
 {
-    char api[8] = "", mode[12] = "", regime[8] = "", group[48] = "", args[400], extra[300];
-    const char *apin;
+    char api[8] = "", mode[12] = "", regime[8] = "", group[48] = "", args[400], extra[300], mode_items[24] = "";
+    const char *apin, *mode_req = NULL;
     arm_t a;
     sess_opts o;
     feed_t f;
@@ -527,6 +598,26 @@ int probe_input(const char *arm)
             snprintf(extra, sizeof extra, " cp=%d ocp=%d cap=%d", cp, ocp, cap);
         else
             snprintf(extra, sizeof extra, " cp=%d cap=%d", cp, cap);
+    } else if (strncmp(group, "mode-", 5) == 0) {
+        char req[16] = "", its[16] = "", hx[260];
+        int ri;
+        if (sscanf(group, "mode-%15[a-z0-9]-%15[a-z0-9]", req, its) != 2)
+            ri = NMODEREQS;
+        else
+            for (ri = 0; ri < NMODEREQS && strcmp(mode_reqs[ri].name, req) != 0; ri++)
+                ;
+        if (ri == NMODEREQS) {
+            rec_begin("unsupported");
+            rec_str("why", "bad arm");
+            rec_end();
+            return ST_UNSUPPORTED;
+        }
+        mode_req = mode_reqs[ri].bytes;
+        snprintf(mode_items, sizeof mode_items, strcmp(its, "mfp") == 0 ? "mfp" : "mo-%s", its);
+        if (*mode_req) {
+            hex_into(hx, mode_req, strlen(mode_req));
+            snprintf(extra, sizeof extra, " vtout=1 qhex=%s", hx);
+        }
     } else if (strcmp(group, "mfpreq") == 0) {
         /* ESC[?1000h ESC[?1003h ESC[?1006h ESC[?1004h ESC[?2004h */
         snprintf(extra, sizeof extra, " vtout=1 qhex=1b5b3f3130303068" "1b5b3f3130303368" "1b5b3f3130303668"
@@ -581,10 +672,11 @@ int probe_input(const char *arm)
         feed_bound(&f, &g);
     } else {
         const char *items_group = strncmp(group, "conv-", 5) == 0 ? (strcmp(mode, "cooked") == 0 ? "convl" : "conv")
+                                  : mode_req != NULL              ? mode_items
                                   : strcmp(group, "mfpreq") == 0  ? "mfp"
                                   : strcmp(group, "cancelsync") == 0 ? "cancelhang"
                                                                   : group;
-        if (strcmp(group, "mfpreq") == 0) { /* the child's mode requests first */
+        if (strcmp(group, "mfpreq") == 0 || (mode_req && *mode_req)) { /* the child's mode requests first */
             SetEvent(a.ev.snapshot);
             rec_begin("mode-request");
             rec_bool("done", ring_wait(&a.rh, "cursor after", 1, 3000) != 0);

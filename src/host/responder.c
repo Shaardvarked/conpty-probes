@@ -28,6 +28,11 @@ const char *req_name(int kind)
     case REQ_OSC_COLOR: return "osc-color";
     case REQ_DECRQSS: return "decrqss";
     case REQ_XTGETTCAP: return "xtgettcap";
+    case REQ_DECXCPR: return "decxcpr";
+    case REQ_WINOPS: return "winops";
+    case REQ_DECRQPSR: return "decrqpsr";
+    case REQ_OSC_PALETTE: return "osc-palette";
+    case REQ_DSR_PRIVATE: return "dsr-private";
     }
     return "unknown";
 }
@@ -88,7 +93,7 @@ static resp_action *new_action(struct responder_s *r, int kind)
     a->offset = r->offset;
     a->phase = r->phase;
     a->model_valid = r->valid;
-    if (kind >= 0 && kind < 16)
+    if (kind >= 0 && kind < REQ_KINDS)
         a->nth = ++r->count[kind];
     return a;
 }
@@ -114,7 +119,8 @@ static void cpr_reply(resp_action *a, int row, int col)
 
 /* Two distinct valid replies, A (v 1) and B (v 2), for the requests other than CPR and DA1. Called
  * while the request's parameters (CSI) or string (OSC, DCS) are still in the parser. DECRQSS and
- * XTGETTCAP replies answer the queries the probes send (SGR, and the capability TN). Neither reply
+ * XTGETTCAP replies answer the setting or capability asked for (SGR, DECSTBM, DECSCUSR, DECSCA, DECSLRM;
+ * TN, Co, RGB). Neither reply
  * equals a host's own local answer (the inbox conhost answers DA2 >0;10;1c and DECRQSS 0m). */
 static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
 {
@@ -146,11 +152,54 @@ static void other_reply(struct responder_s *r, resp_action *a, int kind, int v)
             ps = ps * 10 + (r->str[i] - '0');
         snprintf(s, sizeof s, "\x1b]%d;rgb:%s\x1b\\", ps, v == 1 ? "ffff/ffff/ffff" : "1234/5678/9abc");
         break;
-    case REQ_DECRQSS:
-        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0;4m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
+    case REQ_DECRQSS: /* by the setting asked for */
+        if (strcmp(r->str, "r") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r1;24r\x1b\\" : "\x1bP1$r2;20r\x1b\\");
+        else if (strcmp(r->str, " q") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r2 q\x1b\\" : "\x1bP1$r4 q\x1b\\");
+        else if (strcmp(r->str, "\"q") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0\"q\x1b\\" : "\x1bP1$r1\"q\x1b\\");
+        else if (strcmp(r->str, "s") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r1;80s\x1b\\" : "\x1bP1$r2;70s\x1b\\");
+        else
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$r0;4m\x1b\\" : "\x1bP1$r0;1m\x1b\\");
         break;
-    case REQ_XTGETTCAP:
-        snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r544e=70726f62652d61\x1b\\" : "\x1bP1+r544e=70726f62652d62\x1b\\");
+    case REQ_XTGETTCAP: /* by the capability asked for (hex) */
+        if (strcmp(r->str, "436f") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r436f=323536\x1b\\" : "\x1bP1+r436f=3838\x1b\\");
+        else if (strcmp(r->str, "524742") == 0)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r524742=38\x1b\\" : "\x1bP1+r524742=382f382f38\x1b\\");
+        else
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1+r544e=70726f62652d61\x1b\\" : "\x1bP1+r544e=70726f62652d62\x1b\\");
+        break;
+    case REQ_DECXCPR:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[?17;33;1R" : "\x1b[?19;37;1R");
+        break;
+    case REQ_WINOPS:
+        ps = r->nparams ? r->params[0] : 0;
+        if (ps == 14)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[4;600;960t" : "\x1b[4;700;1120t");
+        else if (ps == 16)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[6;20;10t" : "\x1b[6;24;12t");
+        else if (ps == 18)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[8;31;101t" : "\x1b[8;33;103t");
+        else
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[9;61;201t" : "\x1b[9;63;203t");
+        break;
+    case REQ_DECRQPSR:
+        if (r->nparams && r->params[0] == 2)
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP2$u9/17/25\x1b\\" : "\x1bP2$u5/13\x1b\\");
+        else
+            snprintf(s, sizeof s, "%s", v == 1 ? "\x1bP1$u7;9;1;@;@;@;0;2;@;BBBB\x1b\\"
+                                               : "\x1bP1$u8;10;1;@;@;@;0;2;@;BBBB\x1b\\");
+        break;
+    case REQ_OSC_PALETTE: /* OSC 4 ; Pc ; ? : the index is between the first two semicolons */
+        for (i = 2; i < r->nstr && r->str[i] >= '0' && r->str[i] <= '9'; i++)
+            ps = ps * 10 + (r->str[i] - '0');
+        snprintf(s, sizeof s, "\x1b]4;%d;rgb:%s\x1b\\", ps, v == 1 ? "ffff/0000/0000" : "1234/5678/9abc");
+        break;
+    case REQ_DSR_PRIVATE:
+        snprintf(s, sizeof s, "%s", v == 1 ? "\x1b[?997;1n" : "\x1b[?997;2n");
         break;
     default:
         return;
@@ -319,6 +368,23 @@ static void csi_dispatch(struct responder_s *r, unsigned char f)
             request(r, REQ_DSR);
         return;
     }
+    if (f == 'n' && pv == '?' && !in) {
+        int p0 = r->nparams ? r->params[0] : 0;
+        if (p0 == 6)
+            request(r, REQ_DECXCPR);
+        else if (p0 == 996)
+            request(r, REQ_DSR_PRIVATE);
+        return;
+    }
+    if (f == 't' && !pv && !in && r->nparams == 1 &&
+        (r->params[0] == 14 || r->params[0] == 16 || r->params[0] == 18 || r->params[0] == 19)) {
+        request(r, REQ_WINOPS);
+        return;
+    }
+    if (f == 'w' && !pv && in == '$' && r->nparams == 1 && (r->params[0] == 1 || r->params[0] == 2)) {
+        request(r, REQ_DECRQPSR);
+        return;
+    }
     if (f == 'c' && !in) {
         if (!pv && (r->nparams == 0 || r->params[0] == 0))
             request(r, REQ_DA1);
@@ -442,6 +508,8 @@ static void str_dispatch(struct responder_s *r)
             int ptlen = r->nstr - (int)(semi - r->str) - 1;
             if ((ps == 10 || ps == 11 || ps == 12) && ptlen == 1 && semi[1] == '?')
                 request(r, REQ_OSC_COLOR);
+            else if (ps == 4 && ptlen >= 3 && semi[ptlen] == '?' && semi[ptlen - 1] == ';')
+                request(r, REQ_OSC_PALETTE);
         }
     } else if (r->str_kind == 2) {
         if (r->dcs_inter == '$' && r->dcs_final == 'q')

@@ -111,6 +111,9 @@ declaration the wrapper does not recognise is not called.
 | `ct-ops` (probe `ops`), only when named | inbox + matched-ends + dll-newest | 38 | 1 | behaviour | ops run inside a process-isolated servercore container (with a kernel32-only smoke test and a loader check in nanoserver and servercore first). |
 | `s0-input-mand` (probe `input`), only when named | inbox + matched-ends + dll-newest | 98 | 1 | behaviour | input-mand run as SYSTEM in session 0 through a scheduled task. |
 | `ct-input-mand` (probe `input`), only when named | inbox + matched-ends + dll-newest | 98 | 1 | behaviour | input-mand run inside a process-isolated servercore container (with a kernel32-only smoke test and a loader check in nanoserver and servercore first). |
+| `vtout` | inbox + matched + dll-newest + mixed2-first | 169 | 2 | behaviour | Task 6, part A: one escape sequence per session (src/child/vtitems.h), written with VT processing on: the terminal's bytes between the item's markers, and the console state before and after (cursor, modes, title, colour table, rows and attributes). |
+| `input-modes` (probe `input`), only when named | inbox + matched + dll-newest + mixed2-first | 60 | 1 | behaviour | Task 6, part B: input items after the child's own mode request (cursor keys, keypad, backarrow, kitty keyboard, modifyOtherKeys, win32-input-mode, and mouse, focus and paste set then reset), with the same items and no request as the baseline. |
+| `query-more` (probe `query`), only when named | inbox + matched + dll-newest + mixed2-first | 96 | 1 | behaviour | Task 6, part C: more queries from the child after the negotiation checkpoint (DECXCPR, window reports, DECRQPSR, DECRQM of ten more modes alone and after a set, DECRQSS of margins, cursor style and protection, OSC 4 and 12, DSR ?996, XTGETTCAP Co and RGB, three DA1 at once), with the terminal silent or giving one of two answers. |
 
 <!-- end of generated part -->
 

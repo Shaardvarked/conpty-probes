@@ -328,6 +328,7 @@ int probe_leak(const char *arm);
 int probe_ownerdeath(const char *arm);
 int probe_shmtest(const char *arm);
 int probe_render(const char *arm);
+int probe_vtout(const char *arm);
 int probe_ops(const char *arm);
 int probe_signals(const char *arm);
 int probe_clearcompat(const char *arm);

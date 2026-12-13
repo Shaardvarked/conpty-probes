@@ -66,6 +66,7 @@ static const struct {
     {"ctrl", probe_ctrl},         {"quickexit", probe_quickexit},   {"asuser", probe_asuser},
     {"stdio", probe_stdio},       {"leak", probe_leak},             {"ownerdeath", probe_ownerdeath},
     {"shmtest", probe_shmtest},   {"render", probe_render},         {"ops", probe_ops},
+    {"vtout", probe_vtout},
     {"signals", probe_signals},   {"clearcompat", probe_clearcompat}, {"pack", probe_pack},
     {"input", probe_input},       {"wake", probe_wake},           {"query", probe_query},
     {"shutdown", probe_shutdown},         {"order", probe_order},

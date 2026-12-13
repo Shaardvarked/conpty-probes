@@ -66,6 +66,7 @@
 #include "../common/ring.h"
 #include "../common/tree.h"
 #include "../common/wake.h"
+#include "vtitems.h"
 
 static ring_header *ring;
 static volatile LONG pseq[8];
@@ -1377,6 +1378,156 @@ static void snap_rows(HANDLE h, int s, int from, int to)
          bi.dwCursorPosition.Y, nonblank);
 }
 
+/* ---------- the vtout catalogue (vtitems.h) ---------- */
+
+/* Attribute runs of rows from..to, for rows with text or a non-default attribute: "vtattr r=R c=K runs=..."
+ * with runs as ATTRxCOUNT joined by '.', at most 24 runs per record. */
+static void snap_attrs(HANDLE h, int from, int to)
+{
+    CONSOLE_SCREEN_BUFFER_INFO bi;
+    WORD at[512];
+    int r;
+
+    if (!GetConsoleScreenBufferInfo(h, &bi))
+        return;
+    if (to >= bi.dwSize.Y)
+        to = bi.dwSize.Y - 1;
+    for (r = from; r <= to; r++) {
+        DWORD got = 0, width = (DWORD)(bi.dwSize.X < 512 ? bi.dwSize.X : 512), i = 0;
+        COORD c0;
+        char runs[200];
+        int len = 0, nruns = 0, chunk = 0, plain = 1;
+        c0.X = 0;
+        c0.Y = (SHORT)r;
+        if (!ReadConsoleOutputAttribute(h, at, width, c0, &got)) {
+            emit(1, "vtattr r=%d err=%lu", r, (unsigned long)GetLastError());
+            continue;
+        }
+        for (i = 0; i < got; i++)
+            if (at[i] != at[0] || at[i] != 0x0007)
+                plain = 0;
+        if (plain)
+            continue;
+        runs[0] = 0;
+        for (i = 0; i < got;) {
+            DWORD j = i;
+            while (j < got && at[j] == at[i])
+                j++;
+            len += snprintf(runs + len, sizeof runs - (size_t)len, "%s%04x*%lu", nruns ? "." : "", at[i],
+                            (unsigned long)(j - i));
+            nruns++;
+            i = j;
+            if (nruns == 24 || i == got || len > 170) {
+                emit(1, "vtattr r=%d c=%d runs=%s", r, chunk++, runs);
+                runs[0] = 0;
+                len = 0;
+                nruns = 0;
+            }
+        }
+    }
+}
+
+/* The console state after an item: cursor and modes, title, colour table, rows and their attributes. */
+static void vt_state(void)
+{
+    CONSOLE_SCREEN_BUFFER_INFOEX x;
+    CONSOLE_CURSOR_INFO ci;
+    DWORD om = 0, im = 0;
+    WCHAR tw[256];
+    char tu[512], tx[200];
+    int i, tn, xn = 0;
+
+    memset(&x, 0, sizeof x);
+    x.cbSize = sizeof x;
+    if (GetConsoleScreenBufferInfoEx(con_out, &x)) {
+        BOOL okc = GetConsoleCursorInfo(con_out, &ci);
+        GetConsoleMode(con_out, &om);
+        GetConsoleMode(con_in, &im);
+        emit(1, "vtstate ok=1 cursor=%d,%d attr=0x%04x window=%d,%d,%d,%d buffer=%dx%d outmode=0x%lx inmode=0x%lx "
+                "cursor_size=%lu visible=%d cp=%u,%u",
+             x.dwCursorPosition.X, x.dwCursorPosition.Y, x.wAttributes, x.srWindow.Left, x.srWindow.Top,
+             x.srWindow.Right, x.srWindow.Bottom, x.dwSize.X, x.dwSize.Y, (unsigned long)om, (unsigned long)im,
+             okc ? (unsigned long)ci.dwSize : 0UL, okc ? (int)ci.bVisible : -1, GetConsoleCP(), GetConsoleOutputCP());
+        for (i = 0; i < 16; i += 8)
+            emit(1, "vtcolors from=%d table=%06lx.%06lx.%06lx.%06lx.%06lx.%06lx.%06lx.%06lx", i,
+                 (unsigned long)x.ColorTable[i], (unsigned long)x.ColorTable[i + 1], (unsigned long)x.ColorTable[i + 2],
+                 (unsigned long)x.ColorTable[i + 3], (unsigned long)x.ColorTable[i + 4],
+                 (unsigned long)x.ColorTable[i + 5], (unsigned long)x.ColorTable[i + 6],
+                 (unsigned long)x.ColorTable[i + 7]);
+    } else {
+        emit(1, "vtstate ok=0 err=%lu", (unsigned long)GetLastError());
+    }
+    tw[0] = 0;
+    tn = (int)GetConsoleTitleW(tw, 256);
+    i = tn > 0 ? WideCharToMultiByte(CP_UTF8, 0, tw, tn, tu, (int)sizeof tu, NULL, NULL) : 0;
+    /* as text, not hex, so publication rewrites paths and scans it like any other child text; controls escaped */
+    for (tn = 0; tn < i && xn < 150; tn++) {
+        unsigned char c = (unsigned char)tu[tn];
+        if (c < 0x20 || c == 0x7f)
+            xn += snprintf(tx + xn, sizeof tx - (size_t)xn, "\\x%02x", c);
+        else
+            tx[xn++] = (char)c;
+    }
+    tx[xn] = 0;
+    emit(1, "vttitle bytes=%d cut=%d text=%s", i, tn < i, tx);
+    snap_rows(con_out, 1, 0, 15);
+    snap_attrs(con_out, 0, 15);
+    if (x.dwCursorPosition.Y > 15) { /* the cursor's row too, when the item left it lower */
+        snap_rows(con_out, 2, x.dwCursorPosition.Y, x.dwCursorPosition.Y);
+        snap_attrs(con_out, x.dwCursorPosition.Y, x.dwCursorPosition.Y);
+    }
+}
+
+/* vtitem name=NAME. ConPTY paints frames, so the steps are 300 ms apart and each reaches the terminal in its own
+ * paint: VT processing on; a clear and home; <<ITEM NAME>> and CR LF (the item starts on row 2, column 1); the
+ * state before; the item; the state after; <<AFTER>> at wherever the cursor is; <<END>>. */
+static int mode_vtitem(const char *name)
+{
+    char line[128];
+    const vtitem_t *it = NULL;
+    int i, okw;
+
+    for (i = 0; i < NVTITEMS; i++)
+        if (strcmp(vtitems[i].name, name) == 0)
+            it = &vtitems[i];
+    if (!it) {
+        emit(1, "vtitem unknown name=%s", name);
+        return 2;
+    }
+    vt_on(line, sizeof line);
+    out(line);
+    out("\x1b[2J\x1b[H");
+    snprintf(line, sizeof line, "<<ITEM %s>>\r\n", name);
+    out(line);
+    Sleep(300);
+    emit(1, "vtphase before");
+    vt_state();
+    emit(1, "vtphase item");
+    if (it->gen == 1) {
+        static char big[8016];
+        memcpy(big, "\x1b]0;", 4);
+        memset(big + 4, 'x', 8000);
+        big[8004] = '\x07';
+        okw = out_n(big, 8005);
+    } else if (it->split > 0 && it->split < it->n) {
+        okw = out_n(it->b, (size_t)it->split);
+        Sleep(50);
+        okw &= out_n(it->b + it->split, (size_t)(it->n - it->split));
+    } else {
+        okw = out_n(it->b, (size_t)it->n);
+    }
+    emit(1, "vtwrite ok=%d n=%d split=%d", okw, it->gen == 1 ? 8005 : it->n, it->split);
+    Sleep(300);
+    emit(1, "vtphase after");
+    vt_state();
+    out("<<AFTER>>");
+    Sleep(300);
+    out("<<END>>\r\n");
+    emit(1, "vtitem done name=%s", name);
+    Sleep(200);
+    return 7;
+}
+
 static void hex16(char *out, size_t cap, const WCHAR *w, int n)
 {
     size_t k = 0;
@@ -2197,6 +2348,8 @@ int main(int argc, char **argv)
         return mode_payload(atoi(arg("lines", "20")));
     if (strcmp(mode, "item") == 0)
         return mode_item(atoi(arg("k", "1")));
+    if (strcmp(mode, "vtitem") == 0)
+        return mode_vtitem(arg("name", ""));
     if (strcmp(mode, "emit") == 0)
         return mode_emit();
     if (strcmp(mode, "scroll") == 0)
