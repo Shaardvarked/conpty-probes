@@ -2852,6 +2852,73 @@
         "q-da1x3-a",
         "q-da1x3-b"
       ]
+    },
+    "vtout-smoke": {
+      "probe": "vtout",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 3,
+      "claim": "behaviour",
+      "about": "A few vtout items, run only when named, to check the vtout harness on real hosts.",
+      "arms": [
+        "vt-sgr-bold",
+        "vt-sgr-ucurly",
+        "vt-cur-cuu",
+        "vt-ed-0",
+        "vt-scroll-decslrm",
+        "vt-mode-lnm-dnar",
+        "vt-mode-decawm-off-keep",
+        "vt-mode-sync2026-open",
+        "vt-osc-unterminated",
+        "vt-dcs-unterminated",
+        "vt-osc-title-stack",
+        "vt-osc-big",
+        "vt-mode-alt1049-keep",
+        "vt-reset-ris",
+        "vt-win-resize",
+        "vt-win-iconify",
+        "vt-line-decaln",
+        "vt-split-sgr",
+        "vt-bad-c1-raw",
+        "vt-dcs-sixel"
+      ]
+    },
+    "input-modes-smoke": {
+      "probe": "input",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 16,
+      "claim": "behaviour",
+      "about": "A few input-modes arms, run only when named, to check the mode requests on real hosts.",
+      "arms": [
+        "rf.vt-pend-mode-none-keys",
+        "rf.vt-pend-mode-deckm-keys",
+        "ri.recvt-pend-mode-kpam-keypad",
+        "rc.vt-pend-mode-bkm-bs",
+        "rf.vt-pend-mode-kitty1-kitty",
+        "rf.vt-pend-mode-mfpoff-mfp"
+      ]
+    },
+    "query-more-smoke": {
+      "probe": "query",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 6,
+      "claim": "behaviour",
+      "about": "A few query-more arms, run only when named, to check the new requests and replies on real hosts.",
+      "arms": [
+        "q-none-a",
+        "q-decxcpr-a",
+        "q-winops18-a",
+        "q-decrqpsr1-b",
+        "q-osc4-a",
+        "q-da1x3-a",
+        "q-setdecrqm2026-a",
+        "q-decrqssr-silent"
+      ]
     }
   },
   "pilot": {

@@ -114,6 +114,9 @@ declaration the wrapper does not recognise is not called.
 | `vtout`, only when named | inbox + matched + dll-newest + mixed2-first | 184 | 2 | behaviour | Task 6, part A: one escape sequence per session (src/child/vtitems.h), written with VT processing on: the terminal's bytes between the item's markers, and the console state before and after (cursor, modes, title, colour table, rows and attributes). |
 | `input-modes` (probe `input`), only when named | inbox + matched + dll-newest + mixed2-first | 60 | 1 | behaviour | Task 6, part B: input items after the child's own mode request (cursor keys, keypad, backarrow, kitty keyboard, modifyOtherKeys, win32-input-mode, and mouse, focus and paste set then reset), with the same items and no request as the baseline. |
 | `query-more` (probe `query`), only when named | inbox + matched + dll-newest + mixed2-first | 112 | 1 | behaviour | Task 6, part C: more queries from the child after the negotiation checkpoint (DECXCPR, window reports, DECRQPSR, DECRQM of ten more modes alone and after a set, DECRQSS of margins, cursor style and protection, OSC 4 and 12, DSR ?996, XTGETTCAP Co and RGB, three DA1 at once), with the terminal silent or giving one of two answers. |
+| `vtout-smoke` (probe `vtout`), only when named | inbox + matched + dll-newest + mixed2-first | 20 | 1 | behaviour | A few vtout items, run only when named, to check the vtout harness on real hosts. |
+| `input-modes-smoke` (probe `input`), only when named | inbox + matched + dll-newest + mixed2-first | 6 | 1 | behaviour | A few input-modes arms, run only when named, to check the mode requests on real hosts. |
+| `query-more-smoke` (probe `query`), only when named | inbox + matched + dll-newest + mixed2-first | 8 | 1 | behaviour | A few query-more arms, run only when named, to check the new requests and replies on real hosts. |
 
 <!-- end of generated part -->
 
