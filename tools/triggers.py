@@ -74,6 +74,8 @@ class Row:
         if self.combo == "inbox":
             return "inbox"
         dll, host = self.combo.split("--")
+        if host.startswith("wt"):
+            return "wt"  # an OpenConsole.exe from a Windows Terminal release zip, with a package DLL
         return "dll" if host == "none" else ("matched" if dll == host else "mixed")
 
 
@@ -292,7 +294,8 @@ def main():
         sources.append(Path(d).name)
     for r in rows:
         for part in r.combo.split("--"):
-            if part not in ("inbox", "none"):
+            # a Terminal-release host (wtX) is not a package release: no matched or DLL-alone pair exists for it
+            if part not in ("inbox", "none") and not part.startswith("wt"):
                 versions.add(part)
     versions = sorted(versions)
     add = rules(rows, cfg, versions)

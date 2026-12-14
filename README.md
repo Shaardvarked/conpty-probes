@@ -11,7 +11,9 @@ A pseudoconsole is either the one built into Windows (kernel32's functions and t
 `conhost.exe`) or Microsoft's open-source host from the NuGet package
 `Microsoft.Windows.Console.ConPTY`: a `conpty.dll` that starts the `OpenConsole.exe` beside it,
 or the inbox `conhost.exe` when there is none. A combination is named `inbox`, or
-`<DLL release>--<OpenConsole release>`, or `<DLL release>--none` for the DLL alone.
+`<DLL release>--<OpenConsole release>`, or `<DLL release>--none` for the DLL alone, or
+`<DLL release>--wt<Terminal release>` for a package DLL with the `OpenConsole.exe` of a Windows
+Terminal release zip (the workflow input `hosts`; releases 1.17 to 1.22 have no package).
 
 | Set | Combinations |
 | --- | --- |
@@ -22,6 +24,8 @@ or the inbox `conhost.exe` when there is none. A combination is named `inbox`, o
 | `mixed2` | the oldest DLL with the newest OpenConsole, and the reverse |
 | `ref-matched`, `ref-dll` | reference releases: the oldest, the newest, and releases named in `manifest/config.json` |
 | `abi-dll` | DLLs whose ShowHide declarations differ (`bool` or `BOOL`) |
+| `wt-hosts` | the oldest release's DLL with the `OpenConsole.exe` of each Terminal release in `hosts` |
+| `old-hosts` | `inbox`, `matched`, `dll-newest` and `wt-hosts`: run with one release as the versions and `--set old-hosts` |
 
 Each DLL's functions are called through the declarations of its own package's `conpty.h`; a
 declaration the wrapper does not recognise is not called.

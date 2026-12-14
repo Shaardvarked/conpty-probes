@@ -99,6 +99,61 @@ function Get-Package([string]$v) {
     return $dir
 }
 
+# The OpenConsole.exe of Windows Terminal release $v (combination host "wt$v"), from the release zip for this
+# runner's architecture on GitHub: the stable asset name first, then the Preview one. Nothing else in the zip is used.
+function Get-WtHost([string]$v) {
+    $dir = Join-Path $root "wthosts\$v"
+    $exe = Join-Path $dir "OpenConsole.exe"
+    if (-not (Test-Path $exe)) {
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $zip = "$dir.zip"
+        $base = "https://github.com/microsoft/terminal/releases/download/v$v"
+        $asset = $null
+        $tries = 0
+        $errs = @()
+        foreach ($name in "Microsoft.WindowsTerminal_${v}_$arch.zip", "Microsoft.WindowsTerminalPreview_${v}_$arch.zip") {
+            # a download can fail with a passing gateway error: three tries per name. Only a 404 moves on to the
+            # Preview name; any other failure of the stable name ends the search with that error.
+            $code = 0
+            for ($i = 1; $i -le 3 -and -not $asset; $i++) {
+                $tries++
+                try { Invoke-WebRequest -Uri "$base/$name" -OutFile $zip -UseBasicParsing; $asset = $name }
+                catch {
+                    $code = 0
+                    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+                    $errs += "${name}: $($_.Exception.Message)"
+                    if ($code -eq 404) { break }
+                    if ($i -lt 3) { Start-Sleep -Seconds (15 * $i) }
+                }
+            }
+            if ($asset -or $code -ne 404) { break }
+        }
+        if (-not $asset) { throw "no Terminal release zip for $v ($arch): $($errs -join '; ')" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $e = @($za.Entries | Where-Object { $_.Name -eq "OpenConsole.exe" })
+            if ($e.Count -ne 1) { throw "$asset holds $($e.Count) OpenConsole.exe" }
+            # extracted beside the cache name first, so a failed extraction leaves no OpenConsole.exe behind
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e[0], "$exe.tmp", $true)
+            $member = $e[0].FullName
+        } catch {
+            Remove-Item -Force -ErrorAction SilentlyContinue "$exe.tmp"
+            throw
+        } finally { $za.Dispose() }
+        Move-Item -Force "$exe.tmp" $exe
+        $packages["wt$v"] = [ordered]@{
+            tries  = $tries
+            source = "terminal-release"
+            asset  = $asset
+            member = $member
+            sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            size   = (Get-Item $zip).Length
+        }
+    }
+    return $exe
+}
+
 # The ShowHide and Clear declarations of the package's own header: "BOOL", "bool", "none"
 # (not declared) or "unknown" (declared in a form not recognised; the harness will not call it).
 function Get-Abi([string]$dir) {
@@ -131,7 +186,10 @@ foreach ($combo in $needed) {
         $pkg = Get-Package $dllV
         Copy-Item (Join-Path $pkg "runtimes\win-$arch\native\conpty.dll") $dir
         $s.dll_sha256 = (Get-FileHash (Join-Path $dir "conpty.dll") -Algorithm SHA256).Hash.ToLower()
-        if ($hostV -ne "none") {
+        if ($hostV -like "wt*") {
+            Copy-Item (Get-WtHost $hostV.Substring(2)) $dir
+            $s.openconsole_sha256 = (Get-FileHash (Join-Path $dir "OpenConsole.exe") -Algorithm SHA256).Hash.ToLower()
+        } elseif ($hostV -ne "none") {
             $hpkg = Get-Package $hostV
             Copy-Item (Join-Path $hpkg "build\native\runtimes\$arch\OpenConsole.exe") $dir
             $s.openconsole_sha256 = (Get-FileHash (Join-Path $dir "OpenConsole.exe") -Algorithm SHA256).Hash.ToLower()
@@ -139,6 +197,9 @@ foreach ($combo in $needed) {
     } catch {
         $s.ok = $false
         $s.error = $_.Exception.Message
+        # Without its OpenConsole.exe beside it, conpty.dll starts the inbox conhost.exe instead, and every row
+        # would pass as this combination. With the files removed, loading the DLL fails and the rows fail setup.
+        Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $dir "conpty.dll"), (Join-Path $dir "OpenConsole.exe")
     }
     $staged[$combo] = $s
     $sh = if ($abi.Contains($dllV)) { $abi[$dllV].showhide } else { "unknown" }

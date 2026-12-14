@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Tests of manifest/generate.py: Terminal-release hosts (--hosts, wt-hosts, old-hosts, wt-ends) and a run of a
+single release. Run from the repository root."""
+import json
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "manifest"))
+from generate import combo_sets, generate  # noqa: E402
+
+fails = 0
+
+
+def check(cond, what):
+    global fails
+    if not cond:
+        fails += 1
+        print("FAIL", what)
+
+
+cfg = json.loads((ROOT / "manifest" / "config.json").read_text())
+named = cfg.get("named_releases", {})
+V1 = "1.23.250925001"
+V2 = "1.26.261109003-preview"
+HOSTS = ["1.22.12111.0", "1.17.11461.0", "1.20.11781.0"]
+
+
+def rows(m):
+    return [r for j in m["jobs"] for r in j["rows"]]
+
+
+# wt-hosts pairs the oldest release's DLL with each host, in release order; wt-ends is the first and the last
+sets, pilot = combo_sets([V2, V1], named, HOSTS)
+check(sets["wt-hosts"] == [f"{V1}--wt1.17.11461.0", f"{V1}--wt1.20.11781.0", f"{V1}--wt1.22.12111.0"],
+      f"wt-hosts {sets['wt-hosts']}")
+check(pilot["wt-ends"] == [f"{V1}--wt1.17.11461.0", f"{V1}--wt1.22.12111.0"], f"wt-ends {pilot['wt-ends']}")
+check(combo_sets([V1], named, HOSTS[:1])[1]["wt-ends"] == [f"{V1}--wt1.22.12111.0"], "wt-ends of one host")
+check(combo_sets([V1], named)[1]["wt-ends"] == [], "wt-ends without hosts")
+check(sets["mixed2"] == [f"{V1}--{V2}", f"{V2}--{V1}"], "mixed2 of two releases")
+
+# One release: no mixed pair, so the matched control keeps its full repeats and row ids stay unique
+sets1, pilot1 = combo_sets([V1], named, HOSTS)
+check(sets1["mixed2"] == [] and pilot1["mixed2-first"] is None, f"mixed2 of one release {sets1['mixed2']}")
+try:
+    m = generate(cfg, [V1])
+    check(len(rows(m)) > 0, "one release without --set made no rows")
+except SystemExit as e:
+    check(False, f"one release without --set: {e}")
+m = generate(cfg, [V1], set_override="old-hosts", hosts=HOSTS)
+rs = rows(m)
+check(len({r["row"] for r in rs}) == len(rs), "duplicate row ids under old-hosts")
+by = Counter((r["probe"], r["combo"]) for r in rs)
+for probe in ("eof", "closeinput", "ctrl", "ownerdeath"):
+    counts = {c: n for (p, c), n in by.items() if p == probe}
+    check(len(set(counts.values())) == 1, f"{probe}: repeats differ between combinations {counts}")
+combos = {r["combo"] for r in rs}
+check(combos == {"inbox", f"{V1}--{V1}", f"{V1}--none"} | set(sets1["wt-hosts"]), f"old-hosts combinations {combos}")
+
+# The pilot runs the first and the last host besides its usual combinations
+mp = generate(cfg, [V1], pilot=True, set_override="old-hosts", hosts=HOSTS, probes=["render"])
+pc = {r["combo"] for r in rows(mp)}
+check({f"{V1}--wt1.17.11461.0", f"{V1}--wt1.22.12111.0"} <= pc and f"{V1}--wt1.20.11781.0" not in pc,
+      f"pilot combinations {pc}")
+
+# Without --hosts nothing changes: no Terminal host appears
+check(not any("--wt" in r["combo"] for r in rows(generate(cfg, [V1, V2]))), "a wt combination without --hosts")
+
+
+# The command line refuses empty or malformed hosts, and hosts without a set using them (and the reverse)
+def cli(*args):
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "manifest" / "generate.py"), "--config",
+                        str(ROOT / "manifest" / "config.json"), "--versions", V1, "--out", "/dev/null", *args],
+                       capture_output=True, text=True)
+    return r.returncode, r.stderr
+
+
+for bad in (",", "1.17.11461.0,,1.22.12111.0", "1.17", "v1.17.11461.0"):
+    code, err = cli("--set", "old-hosts", "--hosts", bad)
+    check(code != 0 and "bad hosts" in err, f"--hosts {bad!r} accepted")
+code, err = cli("--set", "old-hosts")
+check(code != 0 and "needs --hosts" in err, "old-hosts without --hosts accepted")
+code, err = cli("--hosts", "1.17.11461.0")
+check(code != 0 and "needs --set" in err, "--hosts without a set using wt-hosts accepted")
+code, err = cli("--set", "old-hosts", "--hosts", "1.17.11461.0,1.22.12111.0", "--probes", "env")
+check(code == 0, f"a good --hosts run failed: {err}")
+
+print("generate tests:", "FAILED" if fails else "ok", f"({fails} failures)")
+sys.exit(1 if fails else 0)

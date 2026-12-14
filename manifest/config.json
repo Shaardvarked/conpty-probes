@@ -1,5 +1,5 @@
 {
-  "comment": "Inputs of manifest/generate.py. Combination sets: inbox; matched (every release's DLL with its own OpenConsole); dll (every release's DLL alone, so the inbox conhost runs); mixed2 (oldest DLL with newest OpenConsole and the reverse); ref-matched and ref-dll (reference releases); abi-dll (DLLs whose ShowHide declarations differ); escapes (task 6: inbox, every release passed with its own OpenConsole, the newest DLL alone, and the oldest DLL with the newest OpenConsole; run with the five representative releases as the versions). Times are seconds per arm, from the pilot run of 2026-12-12.",
+  "comment": "Inputs of manifest/generate.py. Combination sets: inbox; matched (every release's DLL with its own OpenConsole); dll (every release's DLL alone, so the inbox conhost runs); mixed2 (oldest DLL with newest OpenConsole and the reverse); ref-matched and ref-dll (reference releases); abi-dll (DLLs whose ShowHide declarations differ); wt-hosts (the oldest DLL with the OpenConsole.exe of each Windows Terminal release given by --hosts, combination V--wtT); old-hosts (inbox, matched, dll-newest and wt-hosts; with one release as the versions and --set old-hosts); escapes (task 6: inbox, every release passed with its own OpenConsole, the newest DLL alone, and the oldest DLL with the newest OpenConsole; run with the five representative releases as the versions). Times are seconds per arm, from the pilot run of 2026-12-12.",
   "seed": 20261211,
   "runners": [
     "windows-2022",
@@ -113,6 +113,12 @@
       "matched",
       "dll-newest",
       "mixed2-first"
+    ],
+    "old-hosts": [
+      "inbox",
+      "matched",
+      "dll-newest",
+      "wt-hosts"
     ]
   },
   "probes": {

@@ -4,10 +4,12 @@ they are packed into. Deterministic: the same config, release list and options g
 manifest, so a run is defined by its manifest.
 
   generate.py --versions 1.24.260303001,... [--pilot] [--probes eof,ops] [--runners windows-2022]
-              [--out manifest.json]
+              [--hosts 1.17.11461.0,...] [--out manifest.json]
 
-Combinations: "inbox", "V--V" (matched), "V--none" (V's DLL alone), "V--W" (mixed). A probe with
-inner_set gets one row per combination of its set and of its inner set (row field "inner").
+Combinations: "inbox", "V--V" (matched), "V--none" (V's DLL alone), "V--W" (mixed), and "V--wtT": the oldest
+release's DLL with the OpenConsole.exe of Windows Terminal release T (from its GitHub release zip; --hosts, set
+element "wt-hosts"). A probe with inner_set gets one row per combination of its set and of its inner set (row
+field "inner").
 """
 import argparse
 import hashlib
@@ -25,7 +27,7 @@ def version_key(v):
     return tuple(int(x) for x in base.split(".")), pre == "", pre
 
 
-def combo_sets(versions, named):
+def combo_sets(versions, named, hosts=()):
     vs = sorted(versions, key=version_key)
     oldest, newest = vs[0], vs[-1]
     sets = {
@@ -33,7 +35,8 @@ def combo_sets(versions, named):
         "matched": [f"{v}--{v}" for v in vs],
         "dll": [f"{v}--none" for v in vs],
         "mixed": [f"{d}--{h}" for d in vs for h in vs if d != h],
-        "mixed2": [f"{oldest}--{newest}", f"{newest}--{oldest}"],
+        # with one release there is no mixed pair (oldest--newest would be the matched pair again)
+        "mixed2": [f"{oldest}--{newest}", f"{newest}--{oldest}"] if oldest != newest else [],
     }
     ref = [oldest, named.get("harness_ref"), named.get("first_no_da1_wait"), newest]
     sets["ref-matched"] = [f"{v}--{v}" for v in dict.fromkeys(r for r in ref if r in vs)]
@@ -42,13 +45,16 @@ def combo_sets(versions, named):
     sets["matched-middle"] = [f"{v}--{v}" for v in vs[1:-1]]
     sets["dll-newest"] = [f"{newest}--none"]
     sets["mixed2-first"] = sets["mixed2"][:1]
+    sets["wt-hosts"] = [f"{oldest}--wt{h}" for h in sorted(hosts, key=version_key)]
     abi = [named.get("abi_bool"), named.get("abi_BOOL_first_1_24"), newest]
     sets["abi-dll"] = [f"{v}--none" for v in dict.fromkeys(a for a in abi if a in vs)]
     pilot = {
         "inbox": "inbox",
         "newest-matched": f"{newest}--{newest}",
         "oldest-dll": f"{oldest}--none",
-        "mixed2-first": sets["mixed2"][0],
+        "mixed2-first": sets["mixed2"][0] if sets["mixed2"] else None,
+        # with --hosts, the pilot also runs the oldest and the newest Terminal host
+        "wt-ends": list(dict.fromkeys(sets["wt-hosts"][:1] + sets["wt-hosts"][-1:])),
     }
     return sets, pilot
 
@@ -93,10 +99,10 @@ def adaptive_rows(path, probes=None, runners=None):
 
 
 def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=None, kind_override=None,
-             set_override=None):
-    sets, pilot_map = combo_sets(versions, cfg.get("named_releases", {}))
+             set_override=None, hosts=()):
+    sets, pilot_map = combo_sets(versions, cfg.get("named_releases", {}), hosts)
     mixed2 = set(sets["mixed2"])
-    pilot_combos = {pilot_map[k] for k in cfg["pilot"]["combos"]}
+    pilot_combos = {pilot_map[k] for k in cfg["pilot"]["combos"] if pilot_map[k]} | set(pilot_map["wt-ends"])
     rows = adaptive_rows(adaptive, probes, runners) if adaptive else []
     for runner in [] if adaptive else runners or cfg["runners"]:
         for key, p in cfg["probes"].items():
@@ -225,6 +231,8 @@ def main():
                     "(hv-TAG: inside a Hyper-V isolated servercore:TAG container); probes of another fixed kind are "
                     "left out")
     ap.add_argument("--set", default="", help="use this combination set for every selected probe")
+    ap.add_argument("--hosts", default="", help="comma-separated Windows Terminal releases (e.g. 1.17.11461.0) whose "
+                    "OpenConsole.exe the set element wt-hosts pairs with the oldest release's DLL")
     a = ap.parse_args()
     if a.kind and not all(re.fullmatch(r"normal|container|hv-[0-9A-Za-z]+", k) for k in a.kind.split(",")):
         raise SystemExit(f"bad kind {a.kind!r}")
@@ -232,9 +240,16 @@ def main():
     if a.set and a.set not in cfg["sets"]:
         raise SystemExit(f"unknown set {a.set!r}")
     versions = [v for v in a.versions.split(",") if v]
+    hosts = a.hosts.split(",") if a.hosts else []
+    if not all(re.fullmatch(r"\d+\.\d+\.\d+\.\d+", h) for h in hosts):
+        raise SystemExit(f"bad hosts {a.hosts!r}")
+    # wt-hosts without --hosts would run none of them, and --hosts without a set using wt-hosts would be ignored
+    uses_wt = bool(a.set) and "wt-hosts" in cfg["sets"][a.set]
+    if uses_wt != bool(hosts):
+        raise SystemExit("--hosts needs --set with wt-hosts (old-hosts), and that set needs --hosts")
     m = generate(cfg, versions, a.pilot, [p for p in a.probes.split(",") if p] or None,
                  [r for r in a.runners.split(",") if r] or None, a.adaptive or None,
-                 [k for k in a.kind.split(",") if k] or None, a.set or None)
+                 [k for k in a.kind.split(",") if k] or None, a.set or None, hosts)
     Path(a.out).write_text(json.dumps(m, indent=1))
     if a.matrix:
         Path(a.matrix).write_text(json.dumps([{"id": j["id"], "runner": j["runner"], "docker": j["docker"],

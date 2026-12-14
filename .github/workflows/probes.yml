@@ -34,6 +34,10 @@ on:
         description: "comma-separated ConPTY releases (empty: every release on nuget.org); a release not on nuget.org is taken from the microsoft/terminal GitHub release that carries it"
         type: string
         default: ""
+      hosts:
+        description: "comma-separated Windows Terminal releases whose OpenConsole.exe (from the release zip) set element wt-hosts pairs with the oldest release's DLL"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -52,6 +56,7 @@ jobs:
         run: |
           python3 tests/test_publish.py
           python3 tests/test_clear_decoder.py
+          python3 tests/test_generate.py
           python3 tools/readme.py --check
           cc -std=c11 -Wall -Isrc/common -Isrc/host tests/test_portable.c src/common/fmt.c src/host/responder.c \
             -o "$RUNNER_TEMP/test_portable"
@@ -82,6 +87,26 @@ jobs:
           fi
           echo "versions=$v" >> "$GITHUB_OUTPUT"
           echo "package_urls=$urls" >> "$GITHUB_OUTPUT"
+      - name: Check the Windows Terminal releases named by hosts
+        if: inputs.hosts != ''
+        env:
+          HOSTS: ${{ inputs.hosts }}
+          RUNNERS: ${{ inputs.runners }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # each host's release must carry the zip run.ps1 downloads, for every architecture the run uses
+          [[ "$HOSTS" =~ ^[0-9.,]*$ ]] || { echo "bad hosts input"; exit 1; }
+          arches=x64
+          if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *arm* ]]; then arches="x64 arm64"; fi
+          for h in ${HOSTS//,/ }; do
+            names=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/microsoft/terminal/releases/tags/v$h" | jq -r '.assets[].name') \
+              || { echo "release v$h not found"; exit 1; }
+            for arch in $arches; do
+              grep -qxF -e "Microsoft.WindowsTerminal_${h}_$arch.zip" -e "Microsoft.WindowsTerminalPreview_${h}_$arch.zip" \
+                <<< "$names" || { echo "release v$h has no $arch zip"; exit 1; }
+            done
+          done
       - id: m
         name: Generate the manifest
         env:
@@ -90,10 +115,12 @@ jobs:
           RUNNERS: ${{ inputs.runners }}
           KIND: ${{ inputs.kind }}
           SET: ${{ inputs.set }}
+          HOSTS: ${{ inputs.hosts }}
           VERSIONS: ${{ steps.v.outputs.versions }}
         run: |
           [[ "$PROBES$RUNNERS$SET" =~ ^[a-z0-9,+-]*$ ]] || { echo "bad probes, runners or set input"; exit 1; }
           [[ "$KIND" =~ ^[A-Za-z0-9,-]*$ ]] || { echo "bad kind input"; exit 1; }
+          [[ "$HOSTS" =~ ^[0-9.,]*$ ]] || { echo "bad hosts input"; exit 1; }
           case "$MODE" in
             smoke) args="--pilot --probes ${PROBES:-env,precond,shmtest,eof,stdio}" ;;
             pilot) args="--pilot${PROBES:+ --probes $PROBES}" ;;
@@ -104,6 +131,7 @@ jobs:
           [ -n "$RUNNERS" ] && args="$args --runners $RUNNERS"
           [ -n "$KIND" ] && args="$args --kind $KIND"
           [ -n "$SET" ] && args="$args --set $SET"
+          [ -n "$HOSTS" ] && args="$args --hosts $HOSTS"
           python3 manifest/generate.py --versions "$VERSIONS" $args --out manifest.json --matrix matrix.json
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
