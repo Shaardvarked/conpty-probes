@@ -28,6 +28,10 @@
  *                   is ready. Both with an idle child; then Close.
  *   inflow-N        follow-up: the child never reads; 20 s of input (at most 64 MiB), N s idle, Close;
  *                   the host's commit and working set sampled each second (inblock samples too).
+ *   inlong-SxM      task 9 follow-up to inblock: the same writer with a limit of M MiB against a child
+ *                   that never reads, the same cancel and Close; then the child, the host and the end of
+ *                   output are watched until S s after Close began (the other arms watch 5 s), and the
+ *                   host's memory and processor time are sampled each second while it is still running.
  *   sigfill-KIND    task 9: calls that signal the host, made one after another from one thread while the
  *                   host's output goes unread (the reader parked first), until one has not returned for 2 s
  *                   or every call has returned. A call that has not returned is watched 3 s more; if it
@@ -110,6 +114,23 @@ static void mem_close(memwatch *m)
 }
 
 static memwatch *g_mem; /* inblock: sampled while the writer runs */
+static LONG64 g_inlimit = 64LL << 20; /* the input writer's limit; inlong sets its own */
+
+/* The processor time a process has used, as one record: kernel and user, in milliseconds. */
+static void rec_cpu(HANDLE h, const char *phase)
+{
+    FILETIME c, e, k, u;
+    rec_begin("hostcpu");
+    rec_str("phase", phase);
+    rec_int("t", ticks());
+    if (h && GetProcessTimes(h, &c, &e, &k, &u)) {
+        rec_int("kernel_ms", (long long)((((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) / 10000));
+        rec_int("user_ms", (long long)((((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime) / 10000));
+    } else {
+        rec_int("err", h ? GetLastError() : 0);
+    }
+    rec_end();
+}
 
 static DWORD WINAPI inwriter_main(LPVOID p)
 {
@@ -141,7 +162,7 @@ static int inwriter_block(inwriter_t *w, HANDLE in_w, HANDLE *thread)
 
     memset(w, 0, sizeof *w);
     w->h = in_w;
-    w->limit = 64LL << 20;
+    w->limit = g_inlimit;
     w->t_last = start;
     *thread = CreateThread(NULL, 0, inwriter_main, w, 0, NULL);
     if (!*thread)
@@ -512,6 +533,60 @@ int probe_shutdown(const char *arm)
             WaitForSingleObject(iwt, 3000);
             CloseHandle(iwt);
         }
+    } else if (strcmp(kind, "inlong") == 0) {
+        /* inblock with a limit of M MiB, then a watch of S s from the start of Close (inlong-SxM). */
+        int watch_s = 0, mib = 0, blocked;
+        inwriter_t iw;
+        HANDLE iwt = NULL;
+        memwatch mw;
+        LONG64 end, next = 0;
+
+        if (sscanf(rel_s, "%dx%d", &watch_s, &mib) != 2 || watch_s < 6 || watch_s > 300 || mib < 1 || mib > 64)
+            return unsupported("bad arm");
+        if (!arm_start(&a, &o, "idle hold=600000", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        mem_open(&mw, &a);
+        g_mem = &mw;
+        g_inlimit = (LONG64)mib << 20;
+        blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+        g_inlimit = 64LL << 20;
+        g_mem = NULL;
+        mem_sample(&mw, "stopped", iw.written, 1);
+        rec_cpu(mw.h, "stopped");
+        rec_inwriter("blocked", &iw, blocked);
+        if (blocked) {
+            BOOL c = CancelSynchronousIo(iwt);
+            DWORD w = WaitForSingleObject(iwt, 3000);
+            rec_begin("cancel");
+            rec_bool("cancel_ok", c);
+            rec_int("cancel_err", c ? 0 : GetLastError());
+            rec_bool("writer_returned", w == WAIT_OBJECT_0);
+            rec_int("t", ticks());
+            rec_end();
+            rec_inwriter("after-cancel", &iw, blocked);
+        }
+        close_and_rescue(&a, 10000, NULL, NULL);
+        if (iwt) {
+            WaitForSingleObject(iwt, 3000);
+            CloseHandle(iwt);
+        }
+        rec_cpu(mw.h, "after-close");
+        end = a.s.t_close_start + (LONG64)watch_s * g_qpf.QuadPart;
+        while (ticks() < end && a.s.host.h && WaitForSingleObject(a.s.host.h, 0) != WAIT_OBJECT_0) {
+            if (ticks() >= next) {
+                next = ticks() + g_qpf.QuadPart;
+                mem_sample(&mw, "watching", iw.written, 1);
+                rec_cpu(mw.h, "watching");
+            }
+            Sleep(20);
+        }
+        mem_sample(&mw, "watched", iw.written, 1);
+        rec_cpu(mw.h, "watched");
+        mem_close(&mw);
+        arm_wait3(&a, a.s.t_close_start, (DWORD)watch_s * 1000, 0, "long");
+        rec_procs(&a, "after-long");
     } else if (strcmp(kind, "lock") == 0 || strcmp(kind, "lockctl") == 0) {
         /* Follow-up: while the output pipe is full, do the child's console calls return? lockctl keeps
          * the reader running (the control). The child's second thread records each call (pq). */

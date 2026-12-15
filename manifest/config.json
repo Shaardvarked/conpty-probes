@@ -1466,6 +1466,24 @@
       "about": "The inblock arm alone, rerun after its idle child was given a 10-minute hold.",
       "on_request": true
     },
+    "shutdown-inlong": {
+      "probe": "shutdown",
+      "set": "inbox-hosts",
+      "repeats": 3,
+      "est_s": 8,
+      "watchdog_s": 330,
+      "claim": "behaviour",
+      "arms": [
+        "inlong-120x64",
+        "inlong-120x4"
+      ],
+      "est_arm_s": {
+        "inlong-120x64": 200,
+        "inlong-120x4": 140
+      },
+      "about": "Task 9 follow-up: input left unread, then ClosePseudoConsole, with the host watched for 120 s after Close where inblock watches 5 s; a writer limit of 64 MiB and of 4 MiB. The host's memory and processor time are sampled each second while it runs. Run only when named.",
+      "on_request": true
+    },
     "fu-shutdown": {
       "probe": "shutdown",
       "set": "order",

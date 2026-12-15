@@ -591,3 +591,5 @@ host_late_t
 host_late_threads
 host_late_cpu_ms
 host_ended_by_probe
+kernel_ms
+user_ms
