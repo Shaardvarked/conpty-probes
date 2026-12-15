@@ -12,7 +12,8 @@
  *   inject-keys        the helper injects key records of many kinds (conchild's inj_kinds), one
  *                      WriteConsoleInputW call an item, waiting after each until the child's reads stop;
  *                      the last items are runs of 16, 1,000 and 5,000 keys, each run one call
- *                      With mode cooked, Enter follows every item and the two long runs are left out.
+ *                      With mode cooked, every item is one line: the letter q, the item, then Enter (so an
+ *                      item that edits the line shows as an edit); the two long runs are left out.
  *   inject-modes       the helper sets the console's input mode to each value of mode_plan in turn; after
  *                      each (and once before the first) the length of the output before the change and
  *                      400 ms after it is recorded (mode-step) and an SGR mouse press and release are
@@ -180,11 +181,14 @@ int probe_order(const char *arm)
     } else if (strcmp(cs, "inject-mfp") == 0) {
         snprintf(plan, sizeof plan, "M1,M0,MV,F1,F0,x");
     } else if (strcmp(cs, "inject-keys") == 0) {
-        /* a line reader gets nothing until Enter: Enter follows each item, and the long runs are left out */
+        /* a line reader gets nothing until Enter: each item is the line "q", the item, Enter (the q shows whether
+         * the item edited the line, cleared it or did nothing), and the long runs are left out */
         int cooked = strcmp(mode, "cooked") == 0;
         for (i = 0; i < NKEYPLAN; i++) {
             if (cooked && (strcmp(key_plan[i], "r-1000") == 0 || strcmp(key_plan[i], "r-5000") == 0))
                 continue;
+            if (cooked)
+                seq[nseq++] = "q";
             seq[nseq++] = key_plan[i];
             if (cooked && strcmp(key_plan[i], "k-enter") != 0)
                 seq[nseq++] = "k-enter";
@@ -296,11 +300,16 @@ int probe_order(const char *arm)
         }
     } else if (attached && strcmp(cs, "inject-keys") == 0) {
         LONG64 cursor = 1;
+        int cooked = strcmp(mode, "cooked") == 0;
         settle_from(&a, &cursor, 100, 100);
         for (i = 1; i <= nseq; i++) {
             /* a run of thousands of records is one call: give its acknowledgement longer */
             inject_next_within(&a, &h, i, seq[i - 1], seq[i - 1][0] == 'r' && seq[i - 1][1] == '-' ? 10000 : 3000);
-            settle_from(&a, &cursor, 600, 200);
+            /* a line reader reads at Enter: the parts of a line before it get a short wait only */
+            if (cooked && strcmp(seq[i - 1], "k-enter") != 0)
+                settle_from(&a, &cursor, 80, 80);
+            else
+                settle_from(&a, &cursor, 600, 200);
         }
     } else if (attached && strcmp(cs, "inject-modes") == 0) {
         LONG64 cursor = 1;

@@ -69,6 +69,15 @@ check({f"{V1}--wt1.17.11461.0", f"{V1}--wt1.22.12111.0"} <= pc and f"{V1}--wt1.2
 mq = generate(cfg, [V1, V2], pilot=True, probes=["env"])
 pq = {r["combo"] for r in rows(mq)}
 check({"inbox", f"{V1}--{V1}", f"{V2}--{V2}", f"{V2}--none"} <= pq, f"pilot combinations of env {pq}")
+VM = "1.24.260710001"
+for vs in ([V1], [V1, V2], [V1, VM, V2]):
+    old, new = vs[0], vs[-1]
+    pe = {r["combo"] for r in rows(generate(cfg, vs, pilot=True, probes=["hpcon"]))}  # set escapes
+    want = {"inbox", f"{old}--{old}", f"{new}--{new}", f"{new}--none"} | ({f"{old}--{new}"} if old != new else set())
+    check(pe == want, f"pilot combinations of an escapes probe with {len(vs)} releases: {sorted(pe)}")
+    pd = {r["combo"] for r in rows(generate(cfg, vs, pilot=True, probes=["shutdown"]))}  # set core: every DLL alone
+    check({f"{old}--none", f"{new}--none"} <= pd and (len(vs) < 3 or f"{VM}--none" not in pd),
+          f"pilot DLL-alone combinations with {len(vs)} releases: {sorted(pd)}")
 mh = generate(cfg, [V1, V2], pilot=True, probes=["hpcon"], set_override="inbox-hosts")
 check({r["combo"] for r in rows(mh)} == {"inbox", f"{V2}--none"}, "the pilot drops the newest DLL alone from inbox-hosts")
 
@@ -107,10 +116,12 @@ check(any(j["docker"] for j in generate(cfg, [V1], probes=["precond"])["jobs"]),
 # Every flagged arm names an arm its inner probe has, and each flag value has its f0 twin
 fl = cfg["probes"]["flagged"]["arms"]
 known = {(p.get("probe", k), a) for k, p in cfg["probes"].items() for a in p["arms"]}
-for a in fl:
+for a in fl + cfg["probes"]["flagged-smoke"]["arms"]:
     f, probe, inner = a.split(".", 2)
     check((probe, inner) in known, f"flagged arm {a}: {probe} has no arm {inner}")
     check("f0." + a.split(".", 1)[1] in fl, f"flagged arm {a} has no f0 twin")
+    check(probe not in ("flagged", "duplex", "nest"), f"flagged arm {a}: {probe} is refused as an inner probe")
+    check(f[0] == "f" and 0 <= int(f[1:], 16) <= 0xff, f"flagged arm {a}: bad flag value")
 
 # A kind may name a container tag or an exact build; anything else is refused
 for good in ("hv-1809", "hv-20H2", "hv-10.0.17763.316", "hv-1809,hv-10.0.20348.169"):

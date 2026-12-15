@@ -178,6 +178,9 @@ static DWORD WINAPI reader_main(LPVOID p)
 
         err = ok ? 0 : GetLastError();
         t = ticks();
+        /* sess_park_reader cancelled this read so that the thread parks: nothing was read, nothing is lost */
+        if (!ok && err == ERROR_OPERATION_ABORTED && InterlockedCompareExchange(&s->reader_pause, 0, 0))
+            continue;
         if ((s->read_cap || s->read_sleep_ms) && s->nrlog < 200000) {
             EnterCriticalSection(&s->lock);
             if (grow((void **)&s->rlog, &s->rlog_cap, s->nrlog + 1, sizeof *s->rlog)) {
@@ -409,6 +412,21 @@ int sess_pause_reader(session *s, DWORD timeout_ms)
     InterlockedExchange(&s->reader_pause, 1);
     while (!InterlockedCompareExchange(&s->reader_parked, 0, 0) && ticks() < end)
         Sleep(1);
+    return InterlockedCompareExchange(&s->reader_parked, 0, 0) != 0;
+}
+
+/* As sess_pause_reader, for a session whose host may be writing nothing: a read that is pending is cancelled
+ * (the bytes not yet read stay in the pipe), so the reader parks without waiting for output. */
+int sess_park_reader(session *s, DWORD timeout_ms)
+{
+    LONG64 end = ticks() + (LONG64)timeout_ms * g_qpf.QuadPart / 1000;
+
+    InterlockedExchange(&s->reader_pause, 1);
+    while (!InterlockedCompareExchange(&s->reader_parked, 0, 0) && ticks() < end) {
+        if (s->reader)
+            CancelSynchronousIo(s->reader);
+        Sleep(2);
+    }
     return InterlockedCompareExchange(&s->reader_parked, 0, 0) != 0;
 }
 

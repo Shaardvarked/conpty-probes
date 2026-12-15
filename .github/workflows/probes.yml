@@ -2,9 +2,9 @@ name: conpty-probes
 
 # Dispatch only. Jobs are of four kinds: normal, session0 (the rows run as SYSTEM in session 0 through
 # a scheduled task), container (inside Windows containers) and docker (the preconditions).
-# smoke: a few probes on the pilot combinations; pilot: every probe on four
-# combinations (inbox, the newest release matched, the oldest DLL alone, one mixed pair) plus the
-# Docker preconditions; full: the whole manifest; adaptive: the stage-two rows in
+# smoke: a few probes on the pilot combinations; pilot: every probe on six
+# combinations (inbox, the oldest and the newest release matched, the oldest and the newest DLL alone, one
+# mixed pair) plus the Docker preconditions; full: the whole manifest; adaptive: the stage-two rows in
 # manifest/adaptive.json (from tools/triggers.py). See README.md.
 on:
   workflow_dispatch:
@@ -100,6 +100,7 @@ jobs:
           arches=""
           if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *windows-20* ]]; then arches="x64"; fi
           if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *arm* ]]; then arches="$arches arm64"; fi
+          [ -n "$arches" ] || { echo "no known runner in the runners input"; exit 1; }
           for h in ${HOSTS//,/ }; do
             # one release's tag differs from the version in its asset names (as in run.ps1)
             tag="v$h"; [ "$h" = "1.17.10234.0" ] && tag="v1.17.1023"
@@ -112,7 +113,7 @@ jobs:
                 -e "Microsoft.WindowsTerminalPreview_${h}_8wekyb3d8bbwe.msixbundle" \
                 -e "Microsoft.WindowsTerminal_Win10_${h}_8wekyb3d8bbwe.msixbundle" \
                 -e "Microsoft.WindowsTerminalPreview_Win10_${h}_8wekyb3d8bbwe.msixbundle" \
-                <<< "$names" || { echo "release v$h has no $arch zip and no bundle"; exit 1; }
+                <<< "$names" || { echo "release $tag has no $arch zip and no bundle"; exit 1; }
             done
           done
       - id: m

@@ -11,8 +11,10 @@ clean retirement; a completed arm has the record types its probe must produce. U
 files are failures too. Exit 0 only if every row passes.
 
 One exception: the arms in MAY_CRASH make a call that may end their own process. Such a row with a
-risk record and no arm-end has status "crashed" and passes: its process's exit code is in the
-supervisor record, and processes it left behind are not counted against it.
+risk record and no arm-end has status "crashed" and passes, provided the supervisor started it
+inside its job, the watchdog did not fire, and the exit code is not one a finished arm returns:
+the exit code is in the supervisor record, and processes it left behind are not counted against
+it. The status "crashed" never comes from a record.
 """
 import argparse
 import json
@@ -96,6 +98,7 @@ def check_row(row, d):
     rid, probe, arm = row["row"], row["probe"], row["arm"]
     path, armp = d / f"{rid}.jsonl", d / f"{rid}.arm.jsonl"
     status = None
+    crashed = False  # set only below, for a risky arm that ended after its risk record: never taken from a record
     if not path.exists():
         problems.append("no records file")
     else:
@@ -118,6 +121,7 @@ def check_row(row, d):
                 problems.append(f"first record {recs[0].get('rec')!r}")
             end = recs[-1]
             if end.get("rec") != "arm-end" and (probe, arm) in MAY_CRASH and any(r.get("rec") == "risk" for r in recs):
+                crashed = True
                 status = "crashed"
             elif end.get("rec") != "arm-end":
                 problems.append(f"last record {end.get('rec')!r} (arm did not finish)")
@@ -144,11 +148,19 @@ def check_row(row, d):
             s = sup[0]
             if s.get("watchdog_fired"):
                 problems.append("watchdog fired")
-            if not s.get("cleanup_ok") and status != "crashed":
-                problems.append(f"retirement failed: {s.get('leftover_processes')} left ({s.get('leftover_images')})")
             code = int(s.get("exit_code", "0xffffffff"), 16)
-            if status and status != "crashed" and STATUS_BY_EXIT.get(code) != status:
-                problems.append(f"exit code {code:#x} but status {status}")
+            if crashed:
+                # the process must have run inside its job and ended abnormally: an ordinary exit code without an
+                # end record is an unfinished arm, not a crash
+                if not (s.get("started") and s.get("in_job")):
+                    problems.append("crashed arm was not started inside its job")
+                if code in STATUS_BY_EXIT:
+                    problems.append(f"no end record, but an ordinary exit code {code:#x}")
+            else:
+                if not s.get("cleanup_ok"):
+                    problems.append(f"retirement failed: {s.get('leftover_processes')} left ({s.get('leftover_images')})")
+                if status and STATUS_BY_EXIT.get(code) != status:
+                    problems.append(f"exit code {code:#x} but status {status}")
     return status or "incomplete", problems
 
 

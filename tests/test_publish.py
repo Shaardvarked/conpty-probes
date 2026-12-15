@@ -162,8 +162,9 @@ with tempfile.TemporaryDirectory() as t:
         return [{"schema": 2, "rec": ty, "row": rid, "probe": probe, "arm": arm, "n": i}
                 for i, ty in enumerate(("arm-start",) + types, 1)]
 
-    died = {"schema": 2, "rec": "supervisor", "row": "x", "probe": "hpcon", "arm": "-", "n": 1,
-            "exit_code": "0xc0000005", "watchdog_fired": False, "cleanup_ok": False, "leftover_processes": 1}
+    died = {"schema": 2, "rec": "supervisor", "row": "x", "probe": "hpcon", "arm": "-", "n": 1, "started": True,
+            "in_job": True, "exit_code": "0xc0000005", "watchdog_fired": False, "cleanup_ok": False,
+            "leftover_processes": 1}
     write(d, "c1.jsonl", cut("c1", "hpcon", "xrelease", "create", "hpcon-layout", "spawn", "risk"))
     write(d, "c2.jsonl", cut("c2", "hpcon", "xrelease", "create", "hpcon-layout"))
     write(d, "c3.jsonl", cut("c3", "eof", "release", "create", "spawn", "risk"))
@@ -173,6 +174,47 @@ with tempfile.TemporaryDirectory() as t:
     check("c1" not in s["failures"] and s["statuses"].get("crashed") == 1, f"a crashed risky arm failed: {s['failures'].get('c1')}")
     check("c2" in s["failures"], "a risky arm that ended before its risk record passed")
     check("c3" in s["failures"], "an unfinished arm of another probe passed")
+
+# validate: the crashed rule holds for refclose too, and only for a real crash
+with tempfile.TemporaryDirectory() as t:
+    d = Path(t)
+    names = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"]
+    arms = {"k1": "refclose", "k2": "layout"}
+    manifest = {"jobs": [{"id": "j1", "rows": [
+        {"row": n, "probe": "hpcon", "arm": arms.get(n, "xrelease"), "combo": "a--none"} for n in names]}]}
+
+    def cut(rid, *types):
+        return [{"schema": 2, "rec": ty, "row": rid, "probe": "hpcon", "arm": arms.get(rid, "xrelease"), "n": i}
+                for i, ty in enumerate(("arm-start",) + types, 1)]
+
+    def sup(**kw):
+        base = {"schema": 2, "rec": "supervisor", "row": "x", "probe": "hpcon", "arm": "-", "n": 1, "started": True,
+                "in_job": True, "exit_code": "0xc0000005", "watchdog_fired": False, "cleanup_ok": False}
+        base.update(kw)
+        return [base]
+
+    body = ("create", "hpcon-layout", "spawn", "risk")
+    for n in names:
+        write(d, f"{n}.jsonl", cut(n, *body))
+        write(d, f"{n}.arm.jsonl", sup())
+    write(d, "k3.arm.jsonl", sup(exit_code="0x00000000"))        # an ordinary exit without an end record
+    write(d, "k4.arm.jsonl", sup(watchdog_fired=True, exit_code="0x0000dead"))
+    write(d, "k5.arm.jsonl", sup(in_job=False))
+    (d / "k6.jsonl").write_text((d / "k6.jsonl").read_text() + '{"schema":2,"rec":"x","row":"k6"')  # a cut line
+    k7 = cut("k7", *body)                                         # an end record that calls itself crashed
+    k7.append({"schema": 2, "rec": "arm-end", "row": "k7", "probe": "hpcon", "arm": "xrelease", "n": len(k7) + 1,
+               "status": "crashed", "records_complete": True})
+    write(d, "k7.jsonl", k7)
+    k8 = cut("k8", *body)                                         # a gap in the record numbers
+    k8[-1]["n"] += 1
+    write(d, "k8.jsonl", k8)
+    s = validate.validate(manifest, "j1", d)
+    check("k1" not in s["failures"], f"a crashed refclose failed: {s['failures'].get('k1')}")
+    for n, what in (("k2", "an unfinished layout arm"), ("k3", "an ordinary exit code without an end record"),
+                    ("k4", "a crashed arm whose watchdog fired"), ("k5", "a crashed arm outside its job"),
+                    ("k6", "a crashed arm with a cut line"), ("k7", "an end record with the status crashed"),
+                    ("k8", "a crashed arm with a gap in its records")):
+        check(n in s["failures"], f"{what} passed")
 
 print("publish/validate tests:", "FAILED" if fails else "ok", f"({fails} failures)")
 sys.exit(1 if fails else 0)

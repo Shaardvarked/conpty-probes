@@ -259,6 +259,7 @@ void sess_close_input(session *s, int wait_done);
 HRESULT sess_resize(session *s, int cols, int rows, LONG64 *t0, LONG64 *t1);
 /* Parks the output reader before its next read; returns whether it parked within timeout_ms. */
 int sess_pause_reader(session *s, DWORD timeout_ms);
+int sess_park_reader(session *s, DWORD timeout_ms);
 void sess_resume_reader(session *s);
 /* Bytes waiting in the output pipe (-1 if unknown); only while the reader is parked. */
 long sess_backlog(session *s);

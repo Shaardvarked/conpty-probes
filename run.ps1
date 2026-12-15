@@ -140,10 +140,10 @@ function Get-WtHost([string]$v) {
             Remove-Item -Force -ErrorAction SilentlyContinue $zip
             throw "no Terminal release zip or bundle for $v ($arch): $($errs -join '; ')"
         }
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $inner = $zip
         $pkgMember = $null
         try {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         if ($asset -like "*.msixbundle") {
             # the bundle's package for this architecture, written beside the bundle and opened in its turn
             $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
@@ -187,7 +187,7 @@ function Get-WtHost([string]$v) {
         $packages["wt$v"] = $info
         } finally {
             # the downloads are not kept: only OpenConsole.exe is used
-            Remove-Item -Force -ErrorAction SilentlyContinue $zip, "$dir.msix"
+            Remove-Item -Force -ErrorAction SilentlyContinue $zip, "$dir.msix", "$exe.tmp"
         }
     }
     return $exe

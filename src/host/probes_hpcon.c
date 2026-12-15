@@ -128,18 +128,23 @@ static void slot_record(const char *label, int i, void *value, const session *s,
         if (t && WaitForSingleObject(t, 1500) == WAIT_OBJECT_0) {
             /* a pipe's or the console driver's name is recorded whole; any other name only up to its device
              * (\Device\NAME), since a file's path could name the account */
-            int whole = wcsncmp(nq->out, L"\\Device\\NamedPipe", 17) == 0 || wcsncmp(nq->out, L"\\Device\\ConDrv", 14) == 0;
-            if (!whole) {
+            int pipe = wcsncmp(nq->out, L"\\Device\\NamedPipe", 17) == 0 && (nq->out[17] == 0 || nq->out[17] == L'\\');
+            int con = wcsncmp(nq->out, L"\\Device\\ConDrv", 14) == 0 && (nq->out[14] == 0 || nq->out[14] == L'\\');
+            int cut_made = 0;
+            if (!pipe && !con && nq->out[0]) {
                 WCHAR *cut = nq->out[0] == L'\\' ? wcschr(nq->out + 1, L'\\') : NULL;
                 cut = cut ? wcschr(cut + 1, L'\\') : NULL;
-                if (cut)
+                if (cut) {
                     *cut = 0;
-                else if (wcsncmp(nq->out, L"\\Device\\", 8) != 0)
+                    cut_made = 1;
+                } else if (wcsncmp(nq->out, L"\\Device\\", 8) != 0) {
                     nq->out[0] = 0;
+                    cut_made = 1;
+                }
             }
             rec_hex("name_status", (unsigned long)nq->status);
             rec_wstr("name", nq->out);
-            rec_bool("name_cut", !whole);
+            rec_bool("name_cut", cut_made);
             free(nq);
         } else {
             rec_bool("name_timeout", 1);
@@ -158,19 +163,21 @@ static int heap_block(void *p, SIZE_T *size, SIZE_T *offset, int *process_heap)
     DWORD n = GetProcessHeaps(64, heaps), i;
     int found = 0;
 
-    for (i = 0; i < n && i < 64 && found != 1; i++) {
+    if (n > 64) /* more heaps than the array holds: the function filled none of it */
+        return 0;
+    for (i = 0; i < n && found != 1; i++) {
         PROCESS_HEAP_ENTRY e;
         memset(&e, 0, sizeof e);
         if (!HeapLock(heaps[i]))
             continue;
         while (HeapWalk(heaps[i], &e)) {
-            const char *d = (const char *)e.lpData;
+            ULONG_PTR d = (ULONG_PTR)e.lpData, q = (ULONG_PTR)p;
             if (!(e.wFlags & PROCESS_HEAP_ENTRY_BUSY))
                 continue;
-            if (e.lpData == p || (!found && d < (const char *)p && (const char *)p < d + e.cbData)) {
-                found = e.lpData == p ? 1 : 2;
+            if (q == d || (!found && q > d && q - d < e.cbData)) {
+                found = q == d ? 1 : 2;
                 *size = e.cbData;
-                *offset = (SIZE_T)((const char *)p - d);
+                *offset = (SIZE_T)(q - d);
                 *process_heap = heaps[i] == GetProcessHeap();
                 if (found == 1)
                     break;

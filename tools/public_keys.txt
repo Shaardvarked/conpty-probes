@@ -573,3 +573,10 @@ returned
 t_return_last
 t_start_last
 thread_returned
+call_cap
+input_client_type
+input_in_buffer
+input_out_buffer
+input_pipe_flags
+input_server_type
+pace_ms

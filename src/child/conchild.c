@@ -2541,8 +2541,25 @@ int main(int argc, char **argv)
         return mode_emit();
     if (strcmp(mode, "scroll") == 0)
         return mode_scroll();
-    if (strcmp(mode, "idle") == 0) { /* idle [hold=MS] [mark=1]: exit code 4 means the hold ran out */
+    if (strcmp(mode, "idle") == 0) { /* idle [hold=MS] [mark=1] [fill=LINES]: exit code 4 means the hold ran out */
+        int fill = atoi(arg("fill", "0")), fl;
         SetConsoleCtrlHandler(on_ctrl, TRUE);
+        if (fill > 0) { /* a screen with text on it: LINES lines of 78 characters, written before READY */
+            char line[81];
+            DWORD wr = 0, total = 0;
+            BOOL ok = TRUE;
+            for (fl = 0; fl < fill && fl < 200 && ok; fl++) {
+                int c;
+                for (c = 0; c < 78; c++)
+                    line[c] = (char)('A' + (fl + c) % 26);
+                line[78] = '\r';
+                line[79] = '\n';
+                ok = WriteFile(con_out, line, 80, &wr, NULL);
+                total += wr;
+            }
+            emit(1, "idle-fill lines=%d ok=%d written=%lu err=%lu", fl, ok, (unsigned long)total,
+                 (unsigned long)(ok ? 0 : GetLastError()));
+        }
         emit(1, "READY idle");
         if (strcmp(arg("mark", "0"), "1") == 0) {
             /* which console is this: a marker written to it, its process list and window */

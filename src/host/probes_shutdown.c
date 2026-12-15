@@ -28,11 +28,14 @@
  *                   is ready. Both with an idle child; then Close.
  *   inflow-N        follow-up: the child never reads; 20 s of input (at most 64 MiB), N s idle, Close;
  *                   the host's commit and working set sampled each second (inblock samples too).
- *   sigfill-KIND    task 9: calls that signal the host, made back to back from one thread while the host's
- *                   output goes unread, until one has not returned for 2 s or 6,000 have returned. Then 3 s
- *                   more with the reader parked, the reader resumes, and the thread gets 10 s to return.
- *                   KIND idle: an idle child, ResizePseudoConsole between two sizes; flood: a flooding child
- *                   with a write outstanding, the same resizes; clear: flooding, ClearPseudoConsole; show:
+ *   sigfill-KIND    task 9: calls that signal the host, made one after another from one thread while the
+ *                   host's output goes unread (the reader parked first), until one has not returned for 2 s
+ *                   or every call has returned. A call that has not returned is watched 3 s more; if it
+ *                   returned by itself the watching goes on. Then the reader resumes and the thread gets
+ *                   10 s to return; one still inside its call is cancelled before Close.
+ *                   KIND idle: an idle child on a screen full of text, up to 2,000 ResizePseudoConsole calls
+ *                   between two sizes, 2 ms apart; flood: a flooding child with a write outstanding, up to
+ *                   6,000 of the same resizes back to back; clear: flooding, ClearPseudoConsole; show:
  *                   flooding, ShowHidePseudoConsole hide and show in turn.
  * For every Close: its start and return (or the limit), the child's exit and the host's exit. */
 #include "common.h"
@@ -285,13 +288,23 @@ static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int
     return arm_wait_ready(a, 15000) != 0;
 }
 
-/* sigfill: one thread making the same kind of call back to back; the main thread watches its counters. */
+/* sigfill: one thread making the same kind of call again and again; the main thread reads its counters.
+ * The thread holds the pseudoconsole handle and the size by value; the counters are read and written under
+ * the lock. */
 typedef struct {
-    session *s;
+    LONG started, returned, failed, first_fail_hr, first_fail_at, last_hr;
+    LONG64 t_start_last, t_return_last;
+} sigfill_counts;
+
+typedef struct {
+    PCON pc;
+    COORD size;
     int op; /* 0 resize, 1 clear, 2 show and hide */
     LONG cap;
-    volatile LONG started, returned, stop, failed, first_fail_hr, first_fail_at, last_hr;
-    volatile LONG64 t_start_last, t_return_last;
+    DWORD pace_ms;
+    volatile LONG stop;
+    CRITICAL_SECTION lock;
+    sigfill_counts c;
 } sigfill_t;
 
 static DWORD WINAPI sigfill_main(LPVOID p)
@@ -301,50 +314,72 @@ static DWORD WINAPI sigfill_main(LPVOID p)
 
     for (k = 0; k < f->cap && !InterlockedCompareExchange(&f->stop, 0, 0); k++) {
         HRESULT hr;
-        InterlockedExchange64(&f->t_start_last, ticks());
-        InterlockedIncrement(&f->started);
+        EnterCriticalSection(&f->lock);
+        f->c.t_start_last = ticks();
+        f->c.started++;
+        LeaveCriticalSection(&f->lock);
         if (f->op == 0) {
-            COORD c = f->s->size;
+            COORD c = f->size;
             if (k % 2 == 0) {
                 c.X = (SHORT)(c.X + 1);
                 c.Y = (SHORT)(c.Y + 1);
             }
-            hr = g_api.resize(f->s->pc, c);
+            hr = g_api.resize(f->pc, c);
         } else if (f->op == 1) {
-            hr = g_api.clear(f->s->pc, TRUE);
+            hr = g_api.clear(f->pc, TRUE);
         } else {
-            hr = api_showhide(f->s->pc, k % 2);
+            hr = api_showhide(f->pc, k % 2);
         }
-        InterlockedExchange64(&f->t_return_last, ticks());
-        InterlockedExchange(&f->last_hr, (LONG)hr);
-        if (FAILED(hr) && InterlockedIncrement(&f->failed) == 1) {
-            InterlockedExchange(&f->first_fail_hr, (LONG)hr);
-            InterlockedExchange(&f->first_fail_at, k + 1);
+        EnterCriticalSection(&f->lock);
+        f->c.t_return_last = ticks();
+        f->c.last_hr = (LONG)hr;
+        if (FAILED(hr) && f->c.failed++ == 0) {
+            f->c.first_fail_hr = (LONG)hr;
+            f->c.first_fail_at = k + 1;
         }
-        InterlockedIncrement(&f->returned);
+        f->c.returned++;
+        LeaveCriticalSection(&f->lock);
+        if (f->pace_ms)
+            Sleep(f->pace_ms);
     }
     return 0;
 }
 
-static void rec_sigfill(const char *what, sigfill_t *f, session *s, int thread_returned)
+static sigfill_counts sigfill_read(sigfill_t *f)
 {
-    LONG st = f->started, rt = f->returned;
+    sigfill_counts c;
+    EnterCriticalSection(&f->lock);
+    c = f->c;
+    LeaveCriticalSection(&f->lock);
+    return c;
+}
 
+/* parked: the reader is parked, so the bytes waiting in the output pipe can be counted (backlog); otherwise
+ * the output read so far is what can be said (out_len). */
+static void rec_sigfill(const char *what, const sigfill_counts *c, session *s, int parked, int thread_returned)
+{
+    size_t len;
+
+    EnterCriticalSection(&s->lock);
+    len = s->len;
+    LeaveCriticalSection(&s->lock);
     rec_begin("sigfill");
     rec_str("what", what);
-    rec_int("started", st);
-    rec_int("returned", rt);
-    rec_bool("call_outstanding", st > rt);
+    rec_int("started", c->started);
+    rec_int("returned", c->returned);
+    rec_bool("call_outstanding", c->started > c->returned);
     rec_bool("thread_returned", thread_returned);
-    rec_int("failed", f->failed);
-    if (f->failed) {
-        rec_hex("first_fail_hr", (unsigned long)f->first_fail_hr);
-        rec_int("first_fail_at", f->first_fail_at);
+    rec_int("failed", c->failed);
+    if (c->failed) {
+        rec_hex("first_fail_hr", (unsigned long)c->first_fail_hr);
+        rec_int("first_fail_at", c->first_fail_at);
     }
-    rec_hex("last_hr", (unsigned long)f->last_hr);
-    rec_int("t_start_last", f->t_start_last);
-    rec_int("t_return_last", f->t_return_last);
-    rec_int("backlog", sess_backlog(s));
+    rec_hex("last_hr", (unsigned long)c->last_hr);
+    rec_int("t_start_last", c->t_start_last);
+    rec_int("t_return_last", c->t_return_last);
+    if (parked)
+        rec_int("backlog", sess_backlog(s));
+    rec_int("out_len", (long long)len);
     rec_int("t", ticks());
     rec_end();
 }
@@ -512,9 +547,10 @@ int probe_shutdown(const char *arm)
         rec_flood("after-resume", ctl);
         close_and_rescue(&a, 10000, NULL, NULL);
     } else if (strcmp(kind, "sigfill") == 0) {
-        static sigfill_t f; /* the thread may outlive this function's frame */
+        static sigfill_t f; /* a thread that never returns must not be left with a dead stack frame */
+        sigfill_counts c, c2;
         HANDLE th;
-        int idle = strcmp(rel_s, "idle") == 0, parked, out = 0, done = 0, blocked = 0;
+        int idle = strcmp(rel_s, "idle") == 0, parked, out = 0, done = 0, stalled = 0, episodes = 0;
         LONG64 end;
 
         memset(&f, 0, sizeof f);
@@ -527,15 +563,16 @@ int probe_shutdown(const char *arm)
             return unsupported("no ClearPseudoConsole");
         if (f.op == 2 && !api_has_showhide())
             return unsupported("no ShowHidePseudoConsole");
-        if (idle ? !(arm_start(&a, &o, "idle hold=600000 mark=1", 1, FALSE) && arm_wait_ready(&a, 15000))
+        if (idle ? !(arm_start(&a, &o, "idle hold=600000 mark=1 fill=24", 1, FALSE) && arm_wait_ready(&a, 15000))
                  : !start_flood(&a, &o, &ctl, &map, 0, NULL)) {
             ret = ST_SETUP_FAILED;
             goto done;
         }
-        Sleep(300);
+        /* idle: the host has nothing more to write, so the reader's pending read is cancelled to park it */
+        Sleep(idle ? 1000 : 300);
         if (!idle)
             rec_flood("flooding", ctl);
-        parked = sess_pause_reader(&a.s, 2000);
+        parked = idle ? sess_park_reader(&a.s, 2000) : sess_pause_reader(&a.s, 2000);
         if (!idle)
             out = parked && outstanding(ctl);
         rec_begin("block");
@@ -544,20 +581,50 @@ int probe_shutdown(const char *arm)
         rec_int("backlog", sess_backlog(&a.s));
         rec_int("t", ticks());
         rec_end();
-        f.s = &a.s;
-        f.cap = 6000;
-        f.t_start_last = ticks();
-        th = CreateThread(NULL, 0, sigfill_main, &f, 0, NULL);
-        end = ticks() + 60 * g_qpf.QuadPart;
-        while (th && !done && !blocked && ticks() < end) {
-            done = WaitForSingleObject(th, 20) == WAIT_OBJECT_0;
-            blocked = !done && f.started > f.returned && ticks() - f.t_start_last > 2 * g_qpf.QuadPart;
+        if (!parked) { /* without a parked reader the arm would measure nothing it claims to */
+            sess_resume_reader(&a.s);
+            ret = ST_SETUP_FAILED;
+            goto done;
         }
-        rec_sigfill(done ? "all-returned" : blocked ? "blocked" : "slow", &f, &a.s, done);
-        if (!done) {
+        InitializeCriticalSection(&f.lock);
+        f.pc = a.s.pc;
+        f.size = a.s.size;
+        f.cap = idle ? 2000 : 6000;
+        f.pace_ms = idle ? 2 : 0; /* one resize for each frame the host draws, roughly, not thousands */
+        f.c.t_start_last = ticks();
+        rec_begin("sigfill-plan");
+        rec_int("op", f.op);
+        rec_int("call_cap", f.cap);
+        rec_int("pace_ms", f.pace_ms);
+        rec_int("cols", f.size.X);
+        rec_int("rows", f.size.Y);
+        rec_end();
+        th = CreateThread(NULL, 0, sigfill_main, &f, 0, NULL);
+        if (!th) {
+            sess_resume_reader(&a.s);
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        end = ticks() + 90 * g_qpf.QuadPart;
+        for (;;) {
+            stalled = 0;
+            do {
+                done = WaitForSingleObject(th, 20) == WAIT_OBJECT_0;
+                c = sigfill_read(&f);
+                stalled = !done && c.started > c.returned && ticks() - c.t_start_last > 2 * g_qpf.QuadPart;
+            } while (!done && !stalled && ticks() < end);
+            if (!stalled) {
+                rec_sigfill(done ? "all-returned" : "slow", &c, &a.s, 1, done);
+                break;
+            }
+            rec_sigfill("blocked", &c, &a.s, 1, 0);
             Sleep(3000);
-            done = th && WaitForSingleObject(th, 0) == WAIT_OBJECT_0;
-            rec_sigfill("held-3s", &f, &a.s, done);
+            done = WaitForSingleObject(th, 0) == WAIT_OBJECT_0;
+            c2 = sigfill_read(&f);
+            rec_sigfill("held-3s", &c2, &a.s, 1, done);
+            /* the same call still outstanding: blocked. Otherwise it was a pause, and the watching goes on */
+            if (done || c2.returned == c.returned || ++episodes >= 5)
+                break;
         }
         InterlockedExchange(&f.stop, 1);
         rec_begin("lock-phase");
@@ -565,19 +632,42 @@ int probe_shutdown(const char *arm)
         rec_int("t", ticks());
         rec_end();
         sess_resume_reader(&a.s);
-        if (th && !done)
+        if (!done)
             done = WaitForSingleObject(th, 10000) == WAIT_OBJECT_0;
-        rec_sigfill("after-resume", &f, &a.s, done);
+        c = sigfill_read(&f);
+        rec_sigfill("after-resume", &c, &a.s, 0, done);
+        if (!done) {
+            /* still inside its call with the output being read: the call is cancelled, so that Close never
+             * runs while another thread is using the handle */
+            BOOL ok = CancelSynchronousIo(th);
+            DWORD e = ok ? 0 : GetLastError();
+            done = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0;
+            rec_begin("cancel");
+            rec_bool("cancel_ok", ok);
+            rec_int("cancel_err", e);
+            rec_bool("thread_returned", done);
+            rec_int("t", ticks());
+            rec_end();
+            c = sigfill_read(&f);
+            rec_sigfill("after-cancel", &c, &a.s, 0, done);
+        }
         Sleep(1000);
         if (!idle)
             rec_flood("after-resume", ctl);
         rec_procs(&a, "before-close");
-        close_and_rescue(&a, 10000, NULL, NULL);
-        if (th) {
-            if (!done)
-                done = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0;
-            rec_sigfill("after-close", &f, &a.s, done);
+        if (done) {
+            close_and_rescue(&a, 10000, NULL, NULL);
+            c = sigfill_read(&f);
+            rec_sigfill("after-close", &c, &a.s, 0, 1);
             CloseHandle(th);
+            DeleteCriticalSection(&f.lock);
+        } else {
+            /* the thread is still inside a call on the handle: Close is not called; the session is left to
+             * the supervisor, which reports the host it finds still running */
+            rec_begin("sigfill-stuck");
+            rec_str("why", "a call on the handle never returned; ClosePseudoConsole not called");
+            rec_end();
+            a.s.pc = NULL;
         }
     } else if (strcmp(kind, "relbefore") == 0 || strcmp(kind, "relready") == 0) {
         /* Follow-up to race: Release before the child exists (relbefore), or after it is ready

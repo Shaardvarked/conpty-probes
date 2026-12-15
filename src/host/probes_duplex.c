@@ -18,7 +18,9 @@
  * Arms: ref (the above). split and split-ovl run the same gates over two named pipes, one for each
  * direction: the test program's ends are opened for overlapped I/O (the read end of the output pipe,
  * the write end of the input pipe); the ends passed to CreatePseudoConsole are opened without
- * FILE_FLAG_OVERLAPPED (split) or with it (split-ovl). */
+ * FILE_FLAG_OVERLAPPED (split) or with it (split-ovl). With two pipes the gates say less than their names:
+ * "concurrent" is a write to the input pipe while a read of the output pipe is pending, and "cancel" cancels
+ * that read alone. */
 #include "common.h"
 
 #include <winternl.h>
@@ -281,7 +283,8 @@ static int split_pipes(int client_overlapped, HANDLE *out_rd, HANDLE *out_wr, HA
         *err = GetLastError();
         return 1;
     }
-    *out_wr = CreateFileW(w, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, cf, NULL);
+    /* the access CreatePipe gives a pipe's two ends: the writer may read attributes, the reader may set them */
+    *out_wr = CreateFileW(w, GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, NULL, OPEN_EXISTING, cf, NULL);
     if (*out_wr == INVALID_HANDLE_VALUE) {
         *err = GetLastError();
         return 2;
@@ -295,7 +298,7 @@ static int split_pipes(int client_overlapped, HANDLE *out_rd, HANDLE *out_wr, HA
         *err = GetLastError();
         return 3;
     }
-    *in_rd = CreateFileW(w, GENERIC_READ, 0, NULL, OPEN_EXISTING, cf, NULL);
+    *in_rd = CreateFileW(w, GENERIC_READ | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, cf, NULL);
     if (*in_rd == INVALID_HANDLE_VALUE) {
         *err = GetLastError();
         return 4;
@@ -357,6 +360,14 @@ int probe_duplex(const char *arm)
             rec_int("requested_buffer", DX_BUF);
             rec_int("out_buffer", outsz);
             rec_int("in_buffer", insz);
+            /* the input pipe (ours: the write end) */
+            flags = outsz = insz = 0;
+            GetNamedPipeInfo(in_wr, &flags, &outsz, &insz, &maxinst);
+            rec_int("input_server_type", GetFileType(in_wr));
+            rec_int("input_client_type", GetFileType(in_rd));
+            rec_hex("input_pipe_flags", flags);
+            rec_int("input_out_buffer", outsz);
+            rec_int("input_in_buffer", insz);
         }
         rec_bool("half_close_possible", TRUE);
         rec_end();
