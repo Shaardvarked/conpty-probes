@@ -13,7 +13,8 @@ A pseudoconsole is either the one built into Windows (kernel32's functions and t
 or the inbox `conhost.exe` when there is none. A combination is named `inbox`, or
 `<DLL release>--<OpenConsole release>`, or `<DLL release>--none` for the DLL alone, or
 `<DLL release>--wt<Terminal release>` for a package DLL with the `OpenConsole.exe` of a Windows
-Terminal release zip (the workflow input `hosts`; releases 1.17 to 1.22 have no package).
+Terminal release (the workflow input `hosts`; releases 1.17 to 1.22 have no package). The file comes
+from the release's zip, or, for a release before 1.17, from its app bundle.
 
 | Set | Combinations |
 | --- | --- |
@@ -26,6 +27,7 @@ Terminal release zip (the workflow input `hosts`; releases 1.17 to 1.22 have no 
 | `abi-dll` | DLLs whose ShowHide declarations differ (`bool` or `BOOL`) |
 | `wt-hosts` | the oldest release's DLL with the `OpenConsole.exe` of each Terminal release in `hosts` |
 | `old-hosts` | `inbox`, `matched`, `dll-newest` and `wt-hosts`: run with one release as the versions and `--set old-hosts` |
+| `wt-only` | `wt-hosts` alone: the named Terminal hosts and nothing else |
 
 Each DLL's functions are called through the declarations of its own package's `conpty.h`; a
 declaration the wrapper does not recognise is not called.
@@ -123,9 +125,12 @@ declaration the wrapper does not recognise is not called.
 | `query-more-smoke` (probe `query`), only when named | inbox + matched + dll-newest + mixed2-first | 8 | 1 | behaviour | A few query-more arms, run only when named, to check the new requests and replies on real hosts. |
 | `input-keys2` (probe `input`), only when named | inbox + matched + dll-newest + mixed2-first | 18 | 1 | behaviour | Task 9: more keys through the input pipe. esc: ESC with a control character (Alt with a control key), with each intermediate byte and with each sequence introducer, each followed by plain keys that show what it left behind. alt: ESC with each other printable character. keys2: function keys 13 to 20, more modified function, editing and arrow keys, Alt as an ESC prefix on named keys, keypad keys and kitty reports with sub-parameters. |
 | `input-keys2-smoke` (probe `input`), only when named | inbox + matched + dll-newest + mixed2-first | 4 | 1 | behaviour | A few input-keys2 arms, run only when named, to check the new items on real hosts. |
-| `order-keys` (probe `order`), only when named | inbox + matched + dll-newest + mixed2-first | 7 | 1 | behaviour | Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it. |
-| `order-keys-smoke` (probe `order`), only when named | inbox + matched + dll-newest + mixed2-first | 2 | 1 | behaviour | Two order-keys arms, run only when named, to check the record injection on real hosts. |
+| `order-keys` (probe `order`), only when named | inbox + matched + dll-newest + mixed2-first | 7 | 1 | behaviour | Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it. The last three items are runs of 16, 1,000 and 5,000 keys, each run one WriteConsoleInputW call. |
+| `order-keys-smoke` (probe `order`), only when named | inbox + matched + dll-newest + mixed2-first | 3 | 1 | behaviour | Two order-keys arms and the order-modes arm, run only when named, to check the helper's records and mode changes on real hosts. |
 | `hpcon`, only when named | inbox + matched + dll-newest + mixed2-first | 3 | 2 | implementation | Task 9: the heap block behind a pseudoconsole handle and what each pointer-sized slot of it holds (layout); where slot 0 is a pipe, slot 1 a handle and slot 2 the host process, slot 1 set to NULL and its handle closed in place of a release (refclose); and kernel32's ReleasePseudoConsole on a conpty.dll's handle (xrelease). No Close until the waits have ended, as in eof. |
+| `order-modes` (probe `order`), only when named | inbox + matched + dll-newest + mixed2-first | 1 | 2 | behaviour | Task 9: a helper attached to the child's console sets the console's input mode to ten values in turn (the default 0x1f7; the mouse bit alone; with the extended flags, with and without Quick Edit, with window input, with VT input), each read back. What the host writes to the terminal after each change (a request for mouse reports or its withdrawal), and what a record reader gets for an SGR mouse press and release written to the input pipe under each mode. |
+| `flagged`, only when named | inbox + matched + dll-newest + mixed2-first | 24 | 1 | behaviour | Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE) and both. Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes around a plain line, and the end of a short session. Compared with the same arms without the flags. |
+| `flagged-smoke` (probe `flagged`), only when named | inbox + matched + dll-newest + mixed2-first | 4 | 1 | behaviour | Four flagged arms, run only when named, to check the flag wrapper on real hosts. |
 
 <!-- end of generated part -->
 

@@ -21,6 +21,8 @@
 #define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
 #endif
 #define FLAG_INHERIT_CURSOR 0x1
+/* Creation flags that probe "flagged" adds to every pseudoconsole its inner probe creates (0 otherwise). */
+extern DWORD g_extra_flags;
 
 /* ---------- arguments and globals (main.c) ---------- */
 

@@ -1313,6 +1313,48 @@ static int inject_item(HANDLE conin, const char *item, int i)
     BOOL ok;
 
     memset(r, 0, sizeof r);
+    if (item[0] == 'm' && item[1] == '-') { /* m-HEX: set the console's input mode and read it back */
+        DWORD want = (DWORD)strtoul(item + 2, NULL, 16), got = 0, e;
+        BOOL g;
+        QueryPerformanceCounter(&t0);
+        ok = SetConsoleMode(conin, want);
+        e = ok ? 0 : GetLastError();
+        QueryPerformanceCounter(&t1);
+        g = GetConsoleMode(conin, &got);
+        emit(5, "H inj i=%d item=%s ok=%d n=0 written=0 err=%lu t0=%lld t1=%lld mode_ok=%d mode=0x%lx", i, item, ok,
+             (unsigned long)e, t0.QuadPart, t1.QuadPart, g, (unsigned long)got);
+        return ok;
+    }
+    if (item[0] == 'r' && item[1] == '-') { /* r-N: N keys (a to z, again and again), pressed and released, in one call */
+        int chars = atoi(item + 2), k;
+        INPUT_RECORD *run;
+        DWORD e;
+        if (chars < 1 || chars > 100000)
+            chars = 1;
+        run = calloc((size_t)chars * 2, sizeof *run);
+        if (!run) {
+            emit(5, "H inj i=%d item=%s ok=0 n=%d written=0 err=8 t0=0 t1=0", i, item, chars * 2);
+            return 0;
+        }
+        for (k = 0; k < chars * 2; k++) {
+            WORD vk = (WORD)('A' + (k / 2) % 26);
+            run[k].EventType = KEY_EVENT;
+            run[k].Event.KeyEvent.bKeyDown = k % 2 == 0;
+            run[k].Event.KeyEvent.wRepeatCount = 1;
+            run[k].Event.KeyEvent.wVirtualKeyCode = vk;
+            run[k].Event.KeyEvent.wVirtualScanCode = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+            run[k].Event.KeyEvent.uChar.UnicodeChar = (WCHAR)(L'a' + (k / 2) % 26);
+        }
+        n = (DWORD)chars * 2;
+        QueryPerformanceCounter(&t0);
+        ok = WriteConsoleInputW(conin, run, n, &w);
+        e = ok ? 0 : GetLastError();
+        QueryPerformanceCounter(&t1);
+        emit(5, "H inj i=%d item=%s ok=%d n=%lu written=%lu err=%lu t0=%lld t1=%lld", i, item, ok, (unsigned long)n,
+             (unsigned long)w, (unsigned long)e, t0.QuadPart, t1.QuadPart);
+        free(run);
+        return ok;
+    }
     if (kind) {
         int k;
         for (k = 0; k < kind->n; k++) {
@@ -1366,8 +1408,10 @@ static int inject_item(HANDLE conin, const char *item, int i)
  * injects the next plan item (all the rest with burst=1) with WriteConsoleInputW and records it
  * (H inj, the acknowledgement). BASE-challenge detaches (H detached); BASE-stop exits. Plan items,
  * comma-separated: a character (its key press and release), M1 or M0 (left button pressed or
- * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out), or a name from inj_kinds. With a
- * name from inj_kinds in the plan, the helper takes control events itself and records them (H ctrl). */
+ * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out), a name from inj_kinds, r-N (a run of
+ * N keys in one call) or m-HEX (no input: SetConsoleMode on the console's input with that value, and the
+ * mode read back). With a name from inj_kinds in the plan, the helper takes control events itself and
+ * records them (H ctrl). */
 static int mode_inject(void)
 {
     DWORD pid = (DWORD)atoi(arg("pid", "0")), list[64], n;

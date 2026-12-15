@@ -23,7 +23,7 @@ on:
         type: string
         default: ""
       kind:
-        description: "run the probes as these job kinds, comma-separated (hv-TAG: Hyper-V servercore:TAG); empty: their own"
+        description: "run the probes as these job kinds, comma-separated (hv-TAG: Hyper-V servercore:TAG, TAG a name or a build like 10.0.17763.316); empty: their own"
         type: string
         default: ""
       set:
@@ -35,7 +35,7 @@ on:
         type: string
         default: ""
       hosts:
-        description: "comma-separated Windows Terminal releases whose OpenConsole.exe (from the release zip) set element wt-hosts pairs with the oldest release's DLL"
+        description: "comma-separated Windows Terminal releases whose OpenConsole.exe (from the release zip, or the app bundle before 1.17) set element wt-hosts pairs with the oldest release's DLL"
         type: string
         default: ""
 
@@ -94,7 +94,8 @@ jobs:
           RUNNERS: ${{ inputs.runners }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # each host's release must carry the zip run.ps1 downloads, for every architecture the run uses
+          # each host's release must carry the zip run.ps1 downloads, for every architecture the run uses, or
+          # (releases before 1.17) the app bundle, which holds every architecture
           [[ "$HOSTS" =~ ^[0-9.,]*$ ]] || { echo "bad hosts input"; exit 1; }
           arches=x64
           if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *arm* ]]; then arches="x64 arm64"; fi
@@ -104,7 +105,11 @@ jobs:
               || { echo "release v$h not found"; exit 1; }
             for arch in $arches; do
               grep -qxF -e "Microsoft.WindowsTerminal_${h}_$arch.zip" -e "Microsoft.WindowsTerminalPreview_${h}_$arch.zip" \
-                <<< "$names" || { echo "release v$h has no $arch zip"; exit 1; }
+                -e "Microsoft.WindowsTerminal_${h}_8wekyb3d8bbwe.msixbundle" \
+                -e "Microsoft.WindowsTerminalPreview_${h}_8wekyb3d8bbwe.msixbundle" \
+                -e "Microsoft.WindowsTerminal_Win10_${h}_8wekyb3d8bbwe.msixbundle" \
+                -e "Microsoft.WindowsTerminalPreview_Win10_${h}_8wekyb3d8bbwe.msixbundle" \
+                <<< "$names" || { echo "release v$h has no $arch zip and no bundle"; exit 1; }
             done
           done
       - id: m
@@ -119,7 +124,7 @@ jobs:
           VERSIONS: ${{ steps.v.outputs.versions }}
         run: |
           [[ "$PROBES$RUNNERS$SET" =~ ^[a-z0-9,+-]*$ ]] || { echo "bad probes, runners or set input"; exit 1; }
-          [[ "$KIND" =~ ^[A-Za-z0-9,-]*$ ]] || { echo "bad kind input"; exit 1; }
+          [[ "$KIND" =~ ^[A-Za-z0-9,.-]*$ ]] || { echo "bad kind input"; exit 1; }
           [[ "$HOSTS" =~ ^[0-9.,]*$ ]] || { echo "bad hosts input"; exit 1; }
           case "$MODE" in
             smoke) args="--pilot --probes ${PROBES:-env,precond,shmtest,eof,stdio}" ;;

@@ -228,13 +228,15 @@ def main():
     ap.add_argument("--matrix", default="", help="also write the job matrix JSON here")
     ap.add_argument("--adaptive", default="", help="stage two: the rows in this file (from tools/triggers.py)")
     ap.add_argument("--kind", default="", help="run every selected probe as each of these job kinds, comma-separated "
-                    "(hv-TAG: inside a Hyper-V isolated servercore:TAG container); probes of another fixed kind are "
+                    "(hv-TAG: inside a Hyper-V isolated servercore:TAG container, TAG a name such as 1809 or a build such as "
+                    "10.0.17763.316); probes of another fixed kind are "
                     "left out")
     ap.add_argument("--set", default="", help="use this combination set for every selected probe")
     ap.add_argument("--hosts", default="", help="comma-separated Windows Terminal releases (e.g. 1.17.11461.0) whose "
-                    "OpenConsole.exe the set element wt-hosts pairs with the oldest release's DLL")
+                    "OpenConsole.exe (from the release zip, or from the app bundle of a release before 1.17) the set "
+                    "element wt-hosts pairs with the oldest release's DLL")
     a = ap.parse_args()
-    if a.kind and not all(re.fullmatch(r"normal|container|hv-[0-9A-Za-z]+", k) for k in a.kind.split(",")):
+    if a.kind and not all(re.fullmatch(r"normal|container|hv-[0-9A-Za-z]+(\.[0-9]+)*", k) for k in a.kind.split(",")):
         raise SystemExit(f"bad kind {a.kind!r}")
     cfg = json.loads(Path(a.config).read_text())
     if a.set and a.set not in cfg["sets"]:
@@ -246,7 +248,7 @@ def main():
     # wt-hosts without --hosts would run none of them, and --hosts without a set using wt-hosts would be ignored
     uses_wt = bool(a.set) and "wt-hosts" in cfg["sets"][a.set]
     if uses_wt != bool(hosts):
-        raise SystemExit("--hosts needs --set with wt-hosts (old-hosts), and that set needs --hosts")
+        raise SystemExit("--hosts needs --set with wt-hosts (old-hosts or wt-only), and that set needs --hosts")
     m = generate(cfg, versions, a.pilot, [p for p in a.probes.split(",") if p] or None,
                  [r for r in a.runners.split(",") if r] or None, a.adaptive or None,
                  [k for k in a.kind.split(",") if k] or None, a.set or None, hosts)

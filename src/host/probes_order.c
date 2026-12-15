@@ -10,7 +10,11 @@
  *   pipe-after-detach  one injected key, the helper detaches, then 20 pipe keys
  *   inject-mfp         the helper injects a mouse press, release and move, focus in and out, then x
  *   inject-keys        the helper injects key records of many kinds (conchild's inj_kinds), one
- *                      WriteConsoleInputW call an item, waiting after each until the child's reads stop
+ *                      WriteConsoleInputW call an item, waiting after each until the child's reads stop;
+ *                      the last items are runs of 16, 1,000 and 5,000 keys, each run one call
+ *   inject-modes       the helper sets the console's input mode to each value of mode_plan in turn; after
+ *                      each (and once before the first) the length of the output so far is recorded
+ *                      (mode-step) and an SGR mouse press and release are written to the input pipe
  * The helper starts without a console, attaches, records the console's process list and opens a
  * fresh CONIN$ before anything is sent. Per-source order, cross-source order and overtaking are
  * derived from the sends (order-send) and the child's reads. */
@@ -73,9 +77,17 @@ static const char *const key_plan[] = {
     "k-ctrl-d", "k-up-arrow", "k-ctrl-up",   "k-home",  "k-delete", "k-f1",        "k-f13",     "k-enter",
     "k-tab",    "k-bs",     "k-esc",         "k-rep3",  "k-dd-u",  "c-a",          "c-a-down",  "c-a-up",
     "c-up-seq", "c-up-seq-down", "c-euro",   "c-emoji", "c-emoji-down", "c-sgr",   "c-esc",     "x",
-    "c-ctrl-c", "y",        "k-ctrl-c",      "z",
+    "c-ctrl-c", "y",        "k-ctrl-c",      "z",        "r-16",    "r-1000",       "r-5000",
 };
 #define NKEYPLAN ((int)(sizeof key_plan / sizeof key_plan[0]))
+
+/* The input modes the helper sets in inject-modes, in order (m-HEX: the value SetConsoleMode is given). 0x10 is
+ * the mouse bit, 0x40 Quick Edit, 0x80 the extended flags, 0x200 VT input; 0x1f7 is the default mode. 0x10
+ * comes twice: after the default mode, and after modes that turned Quick Edit off. */
+static const char *const mode_plan[] = {
+    "m-1f7", "m-10", "m-90", "m-80", "m-98", "m-d0", "m-290", "m-200", "m-10", "m-1f7",
+};
+#define NMODEPLAN ((int)(sizeof mode_plan / sizeof mode_plan[0]))
 
 /* Waits until no read has been recorded for quiet_ms (the first within first_ms), from ring index *cursor on. */
 static void settle_from(arm_t *a, LONG64 *cursor, DWORD first_ms, DWORD quiet_ms)
@@ -114,6 +126,9 @@ int probe_order(const char *arm)
     } else if (strcmp(cs, "inject-keys") == 0) {
         for (i = 0; i < NKEYPLAN; i++)
             snprintf(plan + strlen(plan), sizeof plan - strlen(plan), "%s%s", i ? "," : "", key_plan[i]);
+    } else if (strcmp(cs, "inject-modes") == 0) {
+        for (i = 0; i < NMODEPLAN; i++)
+            snprintf(plan + strlen(plan), sizeof plan - strlen(plan), "%s%s", i ? "," : "", mode_plan[i]);
     } else if (strcmp(cs, "pipe-idle") != 0 && strcmp(cs, "pipe") != 0) {
         return unsupported("bad arm");
     }
@@ -213,6 +228,30 @@ int probe_order(const char *arm)
         for (i = 1; i <= NKEYPLAN; i++) {
             inject_next(&a, &h, i, key_plan[i - 1]);
             settle_from(&a, &cursor, 600, 200);
+        }
+    } else if (attached && strcmp(cs, "inject-modes") == 0) {
+        static const char sgr[] = "\x1b[<0;10;5M\x1b[<0;10;5m";
+        LONG64 cursor = 1;
+        settle_from(&a, &cursor, 100, 100);
+        for (i = 0; i <= NMODEPLAN; i++) { /* step 0: the child's own mode, before the helper sets any */
+            size_t len;
+            LONG64 t0;
+            if (i)
+                inject_next(&a, &h, i, mode_plan[i - 1]);
+            Sleep(400);
+            EnterCriticalSection(&a.s.lock);
+            len = a.s.len;
+            LeaveCriticalSection(&a.s.lock);
+            rec_begin("mode-step");
+            rec_int("i", i);
+            rec_str("item", i ? mode_plan[i - 1] : "start");
+            rec_int("out_len", (long long)len);
+            rec_int("t", ticks());
+            rec_end();
+            t0 = ticks();
+            sess_write(&a.s, sgr, sizeof sgr - 1, "order", 1);
+            rec_send("pipe", i, "sgr-press-release", t0, ticks(), 1);
+            settle_from(&a, &cursor, 400, 200);
         }
     }
     settle(&a, 1500, 500);

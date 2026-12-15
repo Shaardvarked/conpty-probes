@@ -57,6 +57,8 @@ void unique_name(char *out, size_t n, const char *tag)
 }
 
 typedef int (*probe_fn)(const char *arm);
+DWORD g_extra_flags;
+static int probe_flagged(const char *arm);
 
 static const struct {
     const char *name;
@@ -73,8 +75,44 @@ static const struct {
     {"duplex", probe_duplex},     {"tree", probe_tree},             {"nest", probe_nest},
     {"load", probe_load},         {"legacy", probe_legacy},         {"resize", probe_resize},
     {"ident", probe_ident},       {"restrict", probe_restrict},
-    {"hpcon", probe_hpcon},
+    {"hpcon", probe_hpcon},       {"flagged", probe_flagged},
 };
+
+/* flagged: arm fN.PROBE.ARM runs ARM of PROBE with creation flags N (hex) added to every pseudoconsole it
+ * creates (0x02 is PSEUDOCONSOLE_RESIZE_QUIRK, 0x04 PSEUDOCONSOLE_WIN32_INPUT_MODE). The records are the inner
+ * probe's, after one "flagged" record; each session's create record holds the flags it was given. */
+static int probe_flagged(const char *arm)
+{
+    char inner[24] = "";
+    unsigned fl = 0;
+    int used = 0, st;
+    size_t i;
+
+    if (sscanf(arm, "f%x.%23[a-z].%n", &fl, inner, &used) != 2 || !used || !arm[used] || !fl || fl > 0xff) {
+        rec_begin("unsupported");
+        rec_str("why", "bad arm");
+        rec_end();
+        return ST_UNSUPPORTED;
+    }
+    for (i = 0; i < sizeof probes / sizeof *probes; i++)
+        if (strcmp(inner, probes[i].name) == 0 && probes[i].fn != probe_flagged)
+            break;
+    if (i == sizeof probes / sizeof *probes) {
+        rec_begin("unsupported");
+        rec_str("why", "no such inner probe");
+        rec_end();
+        return ST_UNSUPPORTED;
+    }
+    rec_begin("flagged");
+    rec_hex("flags", fl);
+    rec_str("inner", inner);
+    rec_str("inner_arm", arm + used);
+    rec_end();
+    g_extra_flags = fl;
+    st = probes[i].fn(arm + used);
+    g_extra_flags = 0;
+    return st;
+}
 
 static const char *status_name(int st)
 {

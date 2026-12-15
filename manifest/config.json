@@ -119,6 +119,9 @@
       "matched",
       "dll-newest",
       "wt-hosts"
+    ],
+    "wt-only": [
+      "wt-hosts"
     ]
   },
   "probes": {
@@ -2931,7 +2934,7 @@
       "set": "escapes",
       "on_request": true,
       "repeats": 1,
-      "est_s": 90,
+      "est_s": 130,
       "watchdog_s": 400,
       "claim": "behaviour",
       "about": "Task 9: more keys through the input pipe. esc: ESC with a control character (Alt with a control key), with each intermediate byte and with each sequence introducer, each followed by plain keys that show what it left behind. alt: ESC with each other printable character. keys2: function keys 13 to 20, more modified function, editing and arrow keys, Alt as an ESC prefix on named keys, keypad keys and kitty reports with sub-parameters.",
@@ -2961,7 +2964,7 @@
       "set": "escapes",
       "on_request": true,
       "repeats": 1,
-      "est_s": 90,
+      "est_s": 130,
       "watchdog_s": 400,
       "claim": "behaviour",
       "about": "A few input-keys2 arms, run only when named, to check the new items on real hosts.",
@@ -2980,7 +2983,7 @@
       "est_s": 40,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it.",
+      "about": "Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it. The last three items are runs of 16, 1,000 and 5,000 keys, each run one WriteConsoleInputW call.",
       "arms": [
         "rf.raw-inject-keys",
         "rf.vt-inject-keys",
@@ -2999,10 +3002,11 @@
       "est_s": 40,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Two order-keys arms, run only when named, to check the record injection on real hosts.",
+      "about": "Two order-keys arms and the order-modes arm, run only when named, to check the helper's records and mode changes on real hosts.",
       "arms": [
         "rf.vt-inject-keys",
-        "ri.rec-inject-keys"
+        "ri.rec-inject-keys",
+        "ri.rec-inject-modes"
       ]
     },
     "hpcon": {
@@ -3017,6 +3021,70 @@
         "layout",
         "refclose",
         "xrelease"
+      ]
+    },
+    "order-modes": {
+      "probe": "order",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 2,
+      "est_s": 25,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Task 9: a helper attached to the child's console sets the console's input mode to ten values in turn (the default 0x1f7; the mouse bit alone; with the extended flags, with and without Quick Edit, with window input, with VT input), each read back. What the host writes to the terminal after each change (a request for mouse reports or its withdrawal), and what a record reader gets for an SGR mouse press and release written to the input pipe under each mode.",
+      "arms": [
+        "ri.rec-inject-modes"
+      ]
+    },
+    "flagged": {
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 20,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE) and both. Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes around a plain line, and the end of a short session. Compared with the same arms without the flags.",
+      "arms": [
+        "f2.resize.paced",
+        "f2.resize.reflow-main-wrap",
+        "f2.resize.reflow-alt-wrap",
+        "f2.input.rf.vt-pend-diag",
+        "f2.input.ri.rec-pend-diag",
+        "f2.input.ri.recvt-pend-diag",
+        "f2.render.emit-plain",
+        "f2.eof.no-release",
+        "f4.resize.paced",
+        "f4.resize.reflow-main-wrap",
+        "f4.resize.reflow-alt-wrap",
+        "f4.input.rf.vt-pend-diag",
+        "f4.input.ri.rec-pend-diag",
+        "f4.input.ri.recvt-pend-diag",
+        "f4.render.emit-plain",
+        "f4.eof.no-release",
+        "f6.resize.paced",
+        "f6.resize.reflow-main-wrap",
+        "f6.resize.reflow-alt-wrap",
+        "f6.input.rf.vt-pend-diag",
+        "f6.input.ri.rec-pend-diag",
+        "f6.input.ri.recvt-pend-diag",
+        "f6.render.emit-plain",
+        "f6.eof.no-release"
+      ]
+    },
+    "flagged-smoke": {
+      "probe": "flagged",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 20,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Four flagged arms, run only when named, to check the flag wrapper on real hosts.",
+      "arms": [
+        "f2.resize.paced",
+        "f4.input.rf.vt-pend-diag",
+        "f6.render.emit-plain",
+        "f4.eof.no-release"
       ]
     }
   },

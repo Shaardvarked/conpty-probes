@@ -100,7 +100,9 @@ function Get-Package([string]$v) {
 }
 
 # The OpenConsole.exe of Windows Terminal release $v (combination host "wt$v"), from the release zip for this
-# runner's architecture on GitHub: the stable asset name first, then the Preview one. Nothing else in the zip is used.
+# runner's architecture on GitHub: the stable asset name first, then the Preview one. A release with no zip (those
+# before 1.17) gives it from its app bundle instead: the bundle holds one package per architecture, and the package
+# holds OpenConsole.exe. Nothing else in the zip or the bundle is used.
 function Get-WtHost([string]$v) {
     $dir = Join-Path $root "wthosts\$v"
     $exe = Join-Path $dir "OpenConsole.exe"
@@ -111,9 +113,13 @@ function Get-WtHost([string]$v) {
         $asset = $null
         $tries = 0
         $errs = @()
-        foreach ($name in "Microsoft.WindowsTerminal_${v}_$arch.zip", "Microsoft.WindowsTerminalPreview_${v}_$arch.zip") {
+        $names = "Microsoft.WindowsTerminal_${v}_$arch.zip", "Microsoft.WindowsTerminalPreview_${v}_$arch.zip"
+        foreach ($b in "", "_Win10") {
+            foreach ($p in "WindowsTerminal", "WindowsTerminalPreview") { $names += "Microsoft.$p${b}_${v}_8wekyb3d8bbwe.msixbundle" }
+        }
+        foreach ($name in $names) {
             # a download can fail with a passing gateway error: three tries per name. Only a 404 moves on to the
-            # Preview name; any other failure of the stable name ends the search with that error.
+            # next name; any other failure ends the search with that error.
             $code = 0
             for ($i = 1; $i -le 3 -and -not $asset; $i++) {
                 $tries++
@@ -128,15 +134,29 @@ function Get-WtHost([string]$v) {
             }
             if ($asset -or $code -ne 404) { break }
         }
-        if (-not $asset) { throw "no Terminal release zip for $v ($arch): $($errs -join '; ')" }
+        if (-not $asset) { throw "no Terminal release zip or bundle for $v ($arch): $($errs -join '; ')" }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+        $inner = $zip
+        $pkgMember = $null
+        if ($asset -like "*.msixbundle") {
+            # the bundle's package for this architecture, written beside the bundle and opened in its turn
+            $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                $e = @($za.Entries | Where-Object { $_.Name -like "*_$arch.msix" })
+                if ($e.Count -ne 1) { throw "$asset holds $($e.Count) packages for $arch" }
+                $inner = "$dir.msix"
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e[0], $inner, $true)
+                $pkgMember = $e[0].FullName
+            } finally { $za.Dispose() }
+        }
+        $za = [System.IO.Compression.ZipFile]::OpenRead($inner)
         try {
             $e = @($za.Entries | Where-Object { $_.Name -eq "OpenConsole.exe" })
             if ($e.Count -ne 1) { throw "$asset holds $($e.Count) OpenConsole.exe" }
             # extracted beside the cache name first, so a failed extraction leaves no OpenConsole.exe behind
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e[0], "$exe.tmp", $true)
             $member = $e[0].FullName
+            if ($pkgMember) { $member = "$pkgMember!$member" }
         } catch {
             Remove-Item -Force -ErrorAction SilentlyContinue "$exe.tmp"
             throw

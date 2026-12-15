@@ -252,7 +252,7 @@ int sess_open(session *s, const sess_opts *o)
     size.X = (SHORT)o->cols;
     size.Y = (SHORT)o->rows;
     s->size = size;
-    s->flags = o->flags;
+    s->flags = o->flags | g_extra_flags;
     s->read_cap = o->read_cap;
     s->read_sleep_ms = o->read_sleep_ms;
     responder_init(&s->resp, o->rows, o->cols);
@@ -277,9 +277,9 @@ int sess_open(session *s, const sess_opts *o)
     ledger(s, 1);
     nold = host_children(GetCurrentProcessId(), old, 64);
     s->t_create_start = ticks();
-    s->create_hr = o->use_asuser ? (g_api.asuser ? g_api.asuser(o->token, size, in_r, out_w, o->flags, &s->pc)
+    s->create_hr = o->use_asuser ? (g_api.asuser ? g_api.asuser(o->token, size, in_r, out_w, s->flags, &s->pc)
                                                  : E_NOTIMPL)
-                                 : g_api.create(size, in_r, out_w, o->flags, &s->pc);
+                                 : g_api.create(size, in_r, out_w, s->flags, &s->pc);
     s->t_create_end = ticks();
     CloseHandle(in_r);
     CloseHandle(out_w);
