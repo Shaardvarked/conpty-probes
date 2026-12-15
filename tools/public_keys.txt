@@ -593,3 +593,8 @@ host_late_cpu_ms
 host_ended_by_probe
 kernel_ms
 user_ms
+t_last
+step
+did
+hits
+first_err

@@ -99,6 +99,9 @@
       "inbox",
       "dll-newest"
     ],
+    "dll-only": [
+      "dll-newest"
+    ],
     "nest": [
       "inbox",
       "matched-ends"
@@ -1482,6 +1485,64 @@
         "inlong-120x4": 140
       },
       "about": "Task 9 follow-up: input left unread, then ClosePseudoConsole, with the host watched for 120 s after Close where inblock watches 5 s; a writer limit of 64 MiB and of 4 MiB. The host's memory and processor time are sampled each second while it runs. Run only when named.",
+      "on_request": true
+    },
+    "shutdown-inend": {
+      "probe": "shutdown",
+      "set": "inbox-hosts",
+      "repeats": 3,
+      "est_s": 8,
+      "watchdog_s": 330,
+      "claim": "behaviour",
+      "arms": [
+        "inend-120x64",
+        "inend-120x4"
+      ],
+      "est_arm_s": {
+        "inend-120x64": 200,
+        "inend-120x4": 150
+      },
+      "about": "Task 9 follow-up: inlong with the watch starting as Close returns, the writer's own end recorded, and whatever is still running after the 120 s ended one step at a time (input end closed, output end closed, child terminated, host terminated). Run only when named.",
+      "on_request": true
+    },
+    "shutdown-inwrite": {
+      "probe": "shutdown",
+      "set": "inbox-hosts",
+      "repeats": 3,
+      "est_s": 8,
+      "watchdog_s": 330,
+      "claim": "behaviour",
+      "arms": [
+        "inwrite-60x10",
+        "incancel-60x10"
+      ],
+      "est_arm_s": {
+        "inwrite-60x10": 90,
+        "incancel-60x10": 90
+      },
+      "about": "Task 9 follow-up: ClosePseudoConsole while a thread is still writing input the child never reads (10 s of writes, no limit): when the writer ends by itself (inwrite) and whether CancelIoEx on the input handle ends it (incancel); a 60 s watch, then the same steps as shutdown-inend for what is still running. Run only when named.",
+      "on_request": true
+    },
+    "shutdown-instuck": {
+      "probe": "shutdown",
+      "set": "dll-only",
+      "repeats": 4,
+      "est_s": 8,
+      "watchdog_s": 480,
+      "claim": "behaviour",
+      "arms": [
+        "inend-300x4",
+        "inend-120x0",
+        "inend-120x1",
+        "inend-120x16"
+      ],
+      "est_arm_s": {
+        "inend-300x4": 350,
+        "inend-120x0": 160,
+        "inend-120x1": 160,
+        "inend-120x16": 190
+      },
+      "about": "Task 9 follow-up for build 17763 with a package conpty.dll alone, where a session can outlive ClosePseudoConsole: nothing, 1, 4 or 16 MiB of unread input, a watch of 300 s (4 MiB) or 120 s, then the steps of shutdown-inend. Run only when named.",
       "on_request": true
     },
     "fu-shutdown": {

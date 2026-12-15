@@ -32,6 +32,16 @@
  *                   that never reads, the same cancel and Close; then the child, the host and the end of
  *                   output are watched until S s after Close began (the other arms watch 5 s), and the
  *                   host's memory and processor time are sampled each second while it is still running.
+ *   inend-SxM       task 9: inlong without its wait for the writer after Close (the watch starts when Close
+ *                   returns), with M from 0 (nothing is written) to 64; the writer's own end is recorded;
+ *                   and what the watch leaves running is then ended one step at a time (ladder): the
+ *                   input end is closed, the output end is closed, the child is terminated, the host is
+ *                   terminated, each step followed by 5 s of waiting and taken only if the child or the
+ *                   host is still running.
+ *   inwrite-SxT     task 9: the same with a writer that has no limit; Close comes after T s, with the
+ *                   writer still writing, and the writer is left alone.
+ *   incancel-SxT    task 9: inwrite, and 100 ms after Close returned the writer's handle gets CancelIoEx,
+ *                   again every 20 ms until the writer thread has ended (at most 100 calls).
  *   sigfill-KIND    task 9: calls that signal the host, made one after another from one thread while the
  *                   host's output goes unread (the reader parked first), until one has not returned for 2 s
  *                   or every call has returned. A call that has not returned is watched 3 s more; if it
@@ -47,7 +57,7 @@
 
 typedef struct {
     HANDLE h;
-    volatile LONG64 written, t_last, blocks;
+    volatile LONG64 written, t_last, blocks, t_end;
     volatile LONG done, ok, err;
     LONG64 limit;
 } inwriter_t;
@@ -114,7 +124,8 @@ static void mem_close(memwatch *m)
 }
 
 static memwatch *g_mem; /* inblock: sampled while the writer runs */
-static LONG64 g_inlimit = 64LL << 20; /* the input writer's limit; inlong sets its own */
+static LONG64 g_inlimit = 64LL << 20; /* the input writer's limit; inlong and inend set their own */
+static LONG64 g_inseconds = 60;       /* how long inwriter_block lets the writer run; inwrite sets its own */
 
 /* The processor time a process has used, as one record: kernel and user, in milliseconds. */
 static void rec_cpu(HANDLE h, const char *phase)
@@ -150,6 +161,7 @@ static DWORD WINAPI inwriter_main(LPVOID p)
         InterlockedExchange64(&w->t_last, ticks());
     }
     InterlockedExchange(&w->ok, w->written >= w->limit);
+    InterlockedExchange64(&w->t_end, ticks());
     InterlockedExchange(&w->done, 1);
     return 0;
 }
@@ -175,7 +187,7 @@ static int inwriter_block(inwriter_t *w, HANDLE in_w, HANDLE *thread)
             return 0;
         if (ticks() - w->t_last > g_qpf.QuadPart)
             return 1;
-        if (ticks() - start > 60 * g_qpf.QuadPart)
+        if (ticks() - start > g_inseconds * g_qpf.QuadPart)
             return 0;
     }
 }
@@ -190,6 +202,8 @@ static void rec_inwriter(const char *what, inwriter_t *w, int blocked)
     rec_bool("done", w->done);
     rec_bool("ok", w->ok);
     rec_int("err", w->err);
+    rec_int("t_last", w->t_last);
+    rec_int("t_end", w->t_end);
     rec_int("t", ticks());
     rec_end();
 }
@@ -229,6 +243,74 @@ static void rec_procs(arm_t *a, const char *label)
     rec_proc("host", &a->s.host, 0);
     rec_int("t", ticks());
     rec_end();
+}
+
+static int still_running(arm_t *a)
+{
+    DWORD code;
+    return (a->s.child.h && proc_state(&a->s.child, 0, &code) == PS_LIVE) ||
+           (a->s.host.h && proc_state(&a->s.host, 0, &code) == PS_LIVE);
+}
+
+/* One step of the ladder, already taken at t0: what was done, then 5 s of waiting and the states. */
+static void ladder_rec(arm_t *a, const char *step, int did, DWORD err, LONG64 t0)
+{
+    rec_begin("ladder");
+    rec_str("step", step);
+    rec_bool("did", did);
+    rec_int("err", err);
+    rec_int("t_start", t0);
+    rec_int("t", ticks());
+    rec_end();
+    arm_wait3(a, t0, 5000, 0, step);
+    rec_procs(a, step);
+}
+
+/* Ends what is still running after a watch, one step at a time: the input end closed (a writer thread
+ * still inside a write is cancelled first), the output end closed, the child terminated, the host
+ * terminated. A step is taken only while the child or the host is still running. */
+static void ladder(arm_t *a, HANDLE writer)
+{
+    DWORD code, err;
+    LONG64 t0;
+    int did;
+
+    if (!still_running(a))
+        return;
+    t0 = ticks();
+    did = 1;
+    if (writer && WaitForSingleObject(writer, 0) != WAIT_OBJECT_0) {
+        CancelSynchronousIo(writer);
+        did = WaitForSingleObject(writer, 2000) == WAIT_OBJECT_0;
+    }
+    if (did)
+        sess_close_input(&a->s, 1);
+    ladder_rec(a, "in-closed", did, 0, t0);
+    if (!still_running(a))
+        return;
+    t0 = ticks();
+    did = sess_park_reader(&a->s, 2000) && sess_break_output(&a->s);
+    ladder_rec(a, "out-closed", did, 0, t0);
+    if (!still_running(a))
+        return;
+    t0 = ticks();
+    did = 0;
+    err = 0;
+    if (a->s.child.h && proc_state(&a->s.child, 0, &code) == PS_LIVE) {
+        did = TerminateProcess(a->s.child.h, 98) != 0;
+        err = did ? 0 : GetLastError();
+    }
+    ladder_rec(a, "child-killed", did, err, t0);
+    if (!still_running(a))
+        return;
+    t0 = ticks();
+    did = 0;
+    err = 0;
+    if (a->s.host.h && proc_state(&a->s.host, 0, &code) == PS_LIVE) {
+        did = TerminateProcess(a->s.host.h, 97) != 0;
+        err = did ? 0 : GetLastError();
+    }
+    ladder_rec(a, "host-killed", did, err, t0);
 }
 
 /* Close with a limit. With a rescue (the arms that block I/O): if Close has not returned, the rescue
@@ -587,6 +669,104 @@ int probe_shutdown(const char *arm)
         mem_close(&mw);
         arm_wait3(&a, a.s.t_close_start, (DWORD)watch_s * 1000, 0, "long");
         rec_procs(&a, "after-long");
+    } else if (strcmp(kind, "inend") == 0 || strcmp(kind, "inwrite") == 0 || strcmp(kind, "incancel") == 0) {
+        /* inend-SxM: a writer limit of M MiB (0: nothing written), Close when the writer is done or 60 s have
+         * passed. inwrite-SxT and incancel-SxT: no limit, Close after T s with the writer still writing.
+         * The watch runs from the return of Close until S s after its start; then the ladder. */
+        int timed = strcmp(kind, "inend") != 0, cancel = strcmp(kind, "incancel") == 0;
+        int watch_s = 0, arg = -1, blocked = 0;
+        inwriter_t iw;
+        HANDLE iwt = NULL;
+        memwatch mw;
+        LONG64 end, next = 0;
+
+        memset(&iw, 0, sizeof iw);
+        if (sscanf(rel_s, "%dx%d", &watch_s, &arg) != 2 || watch_s < 6 || watch_s > 300 ||
+            arg < (timed ? 1 : 0) || arg > (timed ? 60 : 64))
+            return unsupported("bad arm");
+        if (!arm_start(&a, &o, "idle hold=600000", 1, FALSE) || !arm_wait_ready(&a, 15000)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        mem_open(&mw, &a);
+        if (timed || arg > 0) {
+            g_mem = &mw;
+            g_inlimit = timed ? 1LL << 40 : (LONG64)arg << 20;
+            g_inseconds = timed ? arg : 60;
+            blocked = inwriter_block(&iw, a.s.in_w, &iwt);
+            g_inlimit = 64LL << 20;
+            g_inseconds = 60;
+            g_mem = NULL;
+        }
+        mem_sample(&mw, "stopped", iw.written, 1);
+        rec_cpu(mw.h, "stopped");
+        rec_inwriter("blocked", &iw, blocked);
+        if (blocked) {
+            BOOL c = CancelSynchronousIo(iwt);
+            DWORD w = WaitForSingleObject(iwt, 3000);
+            rec_begin("cancel");
+            rec_bool("cancel_ok", c);
+            rec_int("cancel_err", c ? 0 : GetLastError());
+            rec_bool("writer_returned", w == WAIT_OBJECT_0);
+            rec_int("t", ticks());
+            rec_end();
+            rec_inwriter("after-cancel", &iw, blocked);
+        }
+        close_and_rescue(&a, 10000, NULL, NULL);
+        rec_inwriter("closed", &iw, blocked);
+        rec_cpu(mw.h, "after-close");
+        if (cancel && iwt) {
+            LONG64 t_c0;
+            int calls = 0, hits = 0;
+            DWORD first_err = 0, w;
+
+            Sleep(100);
+            rec_inwriter("before-cancel", &iw, blocked);
+            t_c0 = ticks();
+            while ((w = WaitForSingleObject(iwt, 0)) != WAIT_OBJECT_0 && calls < 100) {
+                BOOL c = CancelIoEx(a.s.in_w, NULL);
+                if (calls == 0)
+                    first_err = c ? 0 : GetLastError();
+                hits += c != 0;
+                calls++;
+                if (WaitForSingleObject(iwt, 20) == WAIT_OBJECT_0) {
+                    w = WAIT_OBJECT_0;
+                    break;
+                }
+            }
+            rec_begin("incancel");
+            rec_int("calls", calls);
+            rec_int("hits", hits);
+            rec_int("first_err", first_err);
+            rec_bool("writer_returned", w == WAIT_OBJECT_0);
+            rec_int("t_start", t_c0);
+            rec_int("t", ticks());
+            rec_end();
+            rec_inwriter("after-incancel", &iw, blocked);
+        }
+        end = a.s.t_close_start + (LONG64)watch_s * g_qpf.QuadPart;
+        while (ticks() < end && a.s.host.h && WaitForSingleObject(a.s.host.h, 0) != WAIT_OBJECT_0) {
+            if (ticks() >= next) {
+                next = ticks() + g_qpf.QuadPart;
+                mem_sample(&mw, "watching", iw.written, 1);
+                rec_cpu(mw.h, "watching");
+            }
+            Sleep(20);
+        }
+        mem_sample(&mw, "watched", iw.written, 1);
+        rec_cpu(mw.h, "watched");
+        arm_wait3(&a, a.s.t_close_start, (DWORD)watch_s * 1000, 0, "long");
+        rec_procs(&a, "after-long");
+        rec_inwriter("watched", &iw, blocked);
+        ladder(&a, iwt);
+        rec_cpu(mw.h, "end");
+        mem_close(&mw);
+        rec_procs(&a, "end");
+        if (iwt) {
+            WaitForSingleObject(iwt, 3000);
+            rec_inwriter("final", &iw, blocked);
+            CloseHandle(iwt);
+        }
     } else if (strcmp(kind, "lock") == 0 || strcmp(kind, "lockctl") == 0) {
         /* Follow-up: while the output pipe is full, do the child's console calls return? lockctl keeps
          * the reader running (the control). The child's second thread records each call (pq). */
