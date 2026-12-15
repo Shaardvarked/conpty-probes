@@ -581,3 +581,13 @@ input_pipe_flags
 input_server_type
 pace_ms
 input_info_ok
+order
+t_close_end
+t_ends_closed
+host_threads
+host_cpu_ms
+host_late_state
+host_late_t
+host_late_threads
+host_late_cpu_ms
+host_ended_by_probe

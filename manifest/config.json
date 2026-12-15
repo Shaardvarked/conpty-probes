@@ -3071,6 +3071,27 @@
         "split-ovl"
       ]
     },
+    "duplex-teardown": {
+      "probe": "duplex",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 10,
+      "est_s": 4,
+      "est_arm_s": {
+        "ref": 12,
+        "split": 12,
+        "split-ovl": 12
+      },
+      "claim": "behaviour",
+      "about": "Task 9 follow-up: what becomes of the host process after ClosePseudoConsole, by what the test program does with its own pipe ends. ref, split and split-ovl close them at once, without reading the output to its end; split-drain and split-ovl-drain read on until the output pipe ends and close them after that. Each row records when the host ended, counted from the return of ClosePseudoConsole, and ends a host that still runs 30 s after the pipe ends were closed.",
+      "arms": [
+        "ref",
+        "split",
+        "split-ovl",
+        "split-drain",
+        "split-ovl-drain"
+      ]
+    },
     "order-modes": {
       "probe": "order",
       "set": "escapes",
@@ -3171,6 +3192,22 @@
         "f20.eof.no-release",
         "f0.legacy.width-0",
         "f20.legacy.width-0"
+      ]
+    },
+    "flagged-render": {
+      "probe": "flagged",
+      "set": "inbox-ends",
+      "on_request": true,
+      "repeats": 10,
+      "est_s": 20,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Task 9 follow-up: render's emit-plain arm with no creation flag added and with 0x02, 0x04 and both, ten times each, to tell what a flag changes in the final screen from what varies between rows.",
+      "arms": [
+        "f0.render.emit-plain",
+        "f2.render.emit-plain",
+        "f4.render.emit-plain",
+        "f6.render.emit-plain"
       ]
     }
   },

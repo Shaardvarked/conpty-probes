@@ -20,9 +20,16 @@
  * the write end of the input pipe); the ends passed to CreatePseudoConsole are opened without
  * FILE_FLAG_OVERLAPPED (split) or with it (split-ovl). With two pipes the gates say less than their names:
  * "concurrent" is a write to the input pipe while a read of the output pipe is pending, and "cancel" cancels
- * that read alone. */
+ * that read alone.
+ *
+ * After the close gate every arm closes its own pipe ends at once, without reading the output to its end.
+ * split-drain and split-ovl-drain are split and split-ovl with the other order: they read on until the output
+ * pipe ends (10 s at most) and close their ends after that. Every arm then records, as "duplex-host", when the
+ * host process ended: its state 5 s after the ends were closed and, if it still runs, 25 s later, with its
+ * thread count and processor time at both moments. A host that still runs then is ended by the probe. */
 #include "common.h"
 
+#include <tlhelp32.h>
 #include <winternl.h>
 
 typedef NTSTATUS(NTAPI *nt_create_file_fn)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER,
@@ -313,6 +320,38 @@ static void close_if(HANDLE h)
         CloseHandle(h);
 }
 
+/* Kernel and user time of a process so far, in ms; -1 if it cannot be read. */
+static long long cpu_ms(HANDLE h)
+{
+    FILETIME c, e, k, u;
+
+    if (!h || !GetProcessTimes(h, &c, &e, &k, &u))
+        return -1;
+    return (long long)(((((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime) +
+                        (((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime)) / 10000);
+}
+
+/* The number of threads of a process; -1 if the process is not listed. */
+static long thread_count(DWORD pid)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe;
+    long n = -1;
+
+    if (snap == INVALID_HANDLE_VALUE)
+        return -1;
+    pe.dwSize = sizeof pe;
+    if (Process32FirstW(snap, &pe))
+        do {
+            if (pe.th32ProcessID == pid) {
+                n = (long)pe.cntThreads;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    CloseHandle(snap);
+    return n;
+}
+
 static DWORD WINAPI dx_close_main(LPVOID p)
 {
     struct dx_closer *c = p;
@@ -334,17 +373,24 @@ int probe_duplex(const char *arm)
     ring_host rh;
     child_events ev;
     int ring_ok, ev_ok, step = 0, pend = 0, ok;
-    int split = strcmp(arm, "split") == 0 || strcmp(arm, "split-ovl") == 0, client_ovl = strcmp(arm, "split-ovl") == 0;
+    int drain = strcmp(arm, "split-drain") == 0 || strcmp(arm, "split-ovl-drain") == 0;
+    int split = drain || strcmp(arm, "split") == 0 || strcmp(arm, "split-ovl") == 0;
+    int client_ovl = strcmp(arm, "split-ovl") == 0 || strcmp(arm, "split-ovl-drain") == 0;
     size_t mark;
     char detail[160];
     static struct dx_closer closer;
     HANDLE ct;
-    DWORD code;
+    DWORD code, old[64];
+    int nold, eof = 0;
+    LONG64 t_eof = 0, t_ends_closed;
+    proc_t host;
 
     if (!split && strcmp(arm, "ref") != 0)
         return unsupported("bad arm");
     memset(&d, 0, sizeof d);
     memset(&s, 0, sizeof s);
+    memset(&host, 0, sizeof host);
+    nold = host_children(GetCurrentProcessId(), old, 64);
     if (split) {
         int failed = split_pipes(client_ovl, &out_rd, &out_wr, &in_wr, &in_rd, &err);
         rec_begin("duplex-pipe");
@@ -418,6 +464,7 @@ int probe_duplex(const char *arm)
         }
         return unsupported("gate create failed");
     }
+    proc_open(&host, new_host(GetCurrentProcessId(), old, nold < 0 ? 0 : nold, 2000));
     InitializeCriticalSection(&d.lock);
     d.rd = split ? out_rd : server;
     d.wr = split ? in_wr : server;
@@ -563,6 +610,13 @@ int probe_duplex(const char *arm)
         if (ct && ok)
             CloseHandle(ct);
     }
+    if (drain) { /* read on until the output pipe ends; both of our ends stay open meanwhile */
+        LONG64 end = ticks() + 10 * g_qpf.QuadPart;
+        while (!d.failed && ticks() < end)
+            Sleep(1);
+        t_eof = ticks();
+        eof = d.failed != 0;
+    }
     rec_begin("duplex");
     rec_int("gates_passed", step == 4 && ok ? 5 : step);
     rec_bool("supported", step == 4 && ok);
@@ -583,8 +637,38 @@ int probe_duplex(const char *arm)
     CloseHandle(d.rd);
     if (d.wr != d.rd)
         CloseHandle(d.wr);
+    t_ends_closed = ticks();
     CloseHandle(d.rd_ev);
     CloseHandle(d.stop_ev);
+    /* the host: when did it end, counted from the return of ClosePseudoConsole (t_close_end; 0: no return)? */
+    rec_begin("duplex-host");
+    rec_str("order", drain ? "read-to-end" : "close-ends");
+    rec_int("t_close_end", closer.t_end);
+    if (drain) {
+        rec_bool("eof_seen", eof);
+        rec_int("eof_err", d.read_err);
+        rec_int("eof_t", t_eof);
+    }
+    rec_int("t_ends_closed", t_ends_closed);
+    rec_int("host_pid", host.pid);
+    rec_bool("host_handle", host.h != NULL);
+    rec_proc("host", &host, 5000);
+    if (host.h && proc_state(&host, 0, &code) == PS_LIVE) {
+        int late;
+        rec_int("host_threads", thread_count(host.pid));
+        rec_int("host_cpu_ms", cpu_ms(host.h));
+        late = proc_state(&host, 25000, &code);
+        rec_str("host_late_state", ps_name(late));
+        rec_int("host_late_t", ticks());
+        if (late == PS_LIVE) {
+            rec_int("host_late_threads", thread_count(host.pid));
+            rec_int("host_late_cpu_ms", cpu_ms(host.h));
+            rec_bool("host_ended_by_probe", TerminateProcess(host.h, 0xdea1));
+            WaitForSingleObject(host.h, 5000);
+        }
+    }
+    rec_end();
+    proc_close(&host);
     if (ring_ok) {
         ring_export(&rh);
         ring_destroy(&rh);

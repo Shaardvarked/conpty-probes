@@ -49,7 +49,7 @@ REQUIRED = {
     "pack": {"layout": 1, "output": 1, "ring": 1},
     "hpcon": {"hpcon-layout": 1, "layout": 1, "waits": 1, "output": 1, "ring": 1, "cleanup": 1},
     "flagged": {"flagged": 1, "create": 1, "output": 1, "ring": 1, "cleanup": 1},
-    "duplex": {"duplex-pipe": 1, "duplex": 1, "ring": 1},
+    "duplex": {"duplex-pipe": 1, "duplex": 1, "duplex-host": 1, "ring": 1},
     "order": {"ready": 1, "order-arm": 1, "order-end": 1, "output": 1, "ring": 1, "cleanup": 1},
     "shutdown": {"shutdown-arm": 1, "close": 1, "output": 1, "ring": 1, "cleanup": 1},
     "query": {"ready": 1, "output": 1, "ring": 1, "cleanup": 1},
