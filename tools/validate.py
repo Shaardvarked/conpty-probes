@@ -9,6 +9,10 @@ no duplicate keys) with schema 2, the row's own row/probe/arm and n = 1, 2, ... 
 the first record is arm-start and the last arm-end with records_complete; the supervisor saw a
 clean retirement; a completed arm has the record types its probe must produce. Unexpected
 files are failures too. Exit 0 only if every row passes.
+
+One exception: the arms in MAY_CRASH make a call that may end their own process. Such a row with a
+risk record and no arm-end has status "crashed" and passes: its process's exit code is in the
+supervisor record, and processes it left behind are not counted against it.
 """
 import argparse
 import json
@@ -17,6 +21,9 @@ from collections import Counter
 from pathlib import Path
 
 STATUS_BY_EXIT = {0: "completed", 1: "unsupported", 2: "setup-failed", 3: "cleanup-failed"}
+
+# Arms whose call under test may end the arm's process (see the module text).
+MAY_CRASH = {("hpcon", "refclose"), ("hpcon", "xrelease")}
 
 # For a completed arm: record type -> minimum count.
 REQUIRED = {
@@ -110,7 +117,9 @@ def check_row(row, d):
             if recs[0].get("rec") != "arm-start":
                 problems.append(f"first record {recs[0].get('rec')!r}")
             end = recs[-1]
-            if end.get("rec") != "arm-end":
+            if end.get("rec") != "arm-end" and (probe, arm) in MAY_CRASH and any(r.get("rec") == "risk" for r in recs):
+                status = "crashed"
+            elif end.get("rec") != "arm-end":
                 problems.append(f"last record {end.get('rec')!r} (arm did not finish)")
             else:
                 status = end.get("status")
@@ -135,10 +144,10 @@ def check_row(row, d):
             s = sup[0]
             if s.get("watchdog_fired"):
                 problems.append("watchdog fired")
-            if not s.get("cleanup_ok"):
+            if not s.get("cleanup_ok") and status != "crashed":
                 problems.append(f"retirement failed: {s.get('leftover_processes')} left ({s.get('leftover_images')})")
             code = int(s.get("exit_code", "0xffffffff"), 16)
-            if status and STATUS_BY_EXIT.get(code) != status:
+            if status and status != "crashed" and STATUS_BY_EXIT.get(code) != status:
                 problems.append(f"exit code {code:#x} but status {status}")
     return status or "incomplete", problems
 

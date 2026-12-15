@@ -149,5 +149,30 @@ with tempfile.TemporaryDirectory() as t:
     check("r3" in s["failures"] and any("duplicate" in p for p in s["failures"]["r3"]["problems"]), "duplicate key not caught")
     check(not s["ok"], "job with failures passed")
 
+# validate: an arm that may end its own process passes as "crashed" once its risk record is written; an arm of
+# another probe that ends the same way fails, and so does a risky arm that ended before its risk record
+with tempfile.TemporaryDirectory() as t:
+    d = Path(t)
+    manifest = {"jobs": [{"id": "j1", "rows": [
+        {"row": "c1", "probe": "hpcon", "arm": "xrelease", "combo": "a--none"},
+        {"row": "c2", "probe": "hpcon", "arm": "xrelease", "combo": "a--none"},
+        {"row": "c3", "probe": "eof", "arm": "release", "combo": "inbox"}]}]}
+
+    def cut(rid, probe, arm, *types):
+        return [{"schema": 2, "rec": ty, "row": rid, "probe": probe, "arm": arm, "n": i}
+                for i, ty in enumerate(("arm-start",) + types, 1)]
+
+    died = {"schema": 2, "rec": "supervisor", "row": "x", "probe": "hpcon", "arm": "-", "n": 1,
+            "exit_code": "0xc0000005", "watchdog_fired": False, "cleanup_ok": False, "leftover_processes": 1}
+    write(d, "c1.jsonl", cut("c1", "hpcon", "xrelease", "create", "hpcon-layout", "spawn", "risk"))
+    write(d, "c2.jsonl", cut("c2", "hpcon", "xrelease", "create", "hpcon-layout"))
+    write(d, "c3.jsonl", cut("c3", "eof", "release", "create", "spawn", "risk"))
+    for rid in ("c1", "c2", "c3"):
+        write(d, f"{rid}.arm.jsonl", [died])
+    s = validate.validate(manifest, "j1", d)
+    check("c1" not in s["failures"] and s["statuses"].get("crashed") == 1, f"a crashed risky arm failed: {s['failures'].get('c1')}")
+    check("c2" in s["failures"], "a risky arm that ended before its risk record passed")
+    check("c3" in s["failures"], "an unfinished arm of another probe passed")
+
 print("publish/validate tests:", "FAILED" if fails else "ok", f"({fails} failures)")
 sys.exit(1 if fails else 0)

@@ -79,8 +79,10 @@ static const struct {
 };
 
 /* flagged: arm fN.PROBE.ARM runs ARM of PROBE with creation flags N (hex) added to every pseudoconsole it
- * creates (0x02 is PSEUDOCONSOLE_RESIZE_QUIRK, 0x04 PSEUDOCONSOLE_WIN32_INPUT_MODE). The records are the inner
- * probe's, after one "flagged" record; each session's create record holds the flags it was given. */
+ * creates (0x02 is PSEUDOCONSOLE_RESIZE_QUIRK, 0x04 PSEUDOCONSOLE_WIN32_INPUT_MODE; f0 adds nothing: the same
+ * arm in the same run, for comparison). The records are the inner probe's, after one "flagged" record; each
+ * session's create record holds the flags it was given. duplex and nest create pseudoconsoles of their own
+ * without these flags, so they are refused as inner probes. */
 static int probe_flagged(const char *arm)
 {
     char inner[24] = "";
@@ -88,14 +90,15 @@ static int probe_flagged(const char *arm)
     int used = 0, st;
     size_t i;
 
-    if (sscanf(arm, "f%x.%23[a-z].%n", &fl, inner, &used) != 2 || !used || !arm[used] || !fl || fl > 0xff) {
+    if (sscanf(arm, "f%x.%23[a-z].%n", &fl, inner, &used) != 2 || !used || !arm[used] || fl > 0xff) {
         rec_begin("unsupported");
         rec_str("why", "bad arm");
         rec_end();
         return ST_UNSUPPORTED;
     }
     for (i = 0; i < sizeof probes / sizeof *probes; i++)
-        if (strcmp(inner, probes[i].name) == 0 && probes[i].fn != probe_flagged)
+        if (strcmp(inner, probes[i].name) == 0 && probes[i].fn != probe_flagged && probes[i].fn != probe_duplex &&
+            probes[i].fn != probe_nest)
             break;
     if (i == sizeof probes / sizeof *probes) {
         rec_begin("unsupported");

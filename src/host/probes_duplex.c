@@ -13,7 +13,12 @@
  *   cancel      CancelIoEx on the pending read completes it with ERROR_OPERATION_ABORTED
  *   liveness    after the cancellation, a key reaches the child and its output reaches the host
  *   close       ClosePseudoConsole returns within 10 s
- * The host answers start-up requests with the usual responder. */
+ * The host answers start-up requests with the usual responder.
+ *
+ * Arms: ref (the above). split and split-ovl run the same gates over two named pipes, one for each
+ * direction: the test program's ends are opened for overlapped I/O (the read end of the output pipe,
+ * the write end of the input pipe); the ends passed to CreatePseudoConsole are opened without
+ * FILE_FLAG_OVERLAPPED (split) or with it (split-ovl). */
 #include "common.h"
 
 #include <winternl.h>
@@ -31,7 +36,7 @@ typedef NTSTATUS(NTAPI *nt_create_pipe_fn)(PHANDLE, ULONG, POBJECT_ATTRIBUTES, P
 #define DX_BUF (128 * 1024)
 
 typedef struct {
-    HANDLE server, rd_ev, stop_ev, thread;
+    HANDLE rd, wr, rd_ev, stop_ev, thread; /* rd and wr are one handle in the ref arm */
     CRITICAL_SECTION lock;
     unsigned char *buf;
     size_t len, cap;
@@ -112,18 +117,18 @@ static long dx_write(dx_t *d, const void *b, DWORD n, DWORD *err, int *read_was_
     }
     if (read_was_pending)
         *read_was_pending = d->pending;
-    ok = WriteFile(d->server, b, n, NULL, &ov);
+    ok = WriteFile(d->wr, b, n, NULL, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
         if (WaitForSingleObject(ov.hEvent, 5000) != WAIT_OBJECT_0) {
-            CancelIoEx(d->server, &ov);
-            GetOverlappedResult(d->server, &ov, &w, TRUE);
+            CancelIoEx(d->wr, &ov);
+            GetOverlappedResult(d->wr, &ov, &w, TRUE);
             *err = WAIT_TIMEOUT;
             CloseHandle(ov.hEvent);
             return -1;
         }
-        ok = GetOverlappedResult(d->server, &ov, &w, FALSE);
+        ok = GetOverlappedResult(d->wr, &ov, &w, FALSE);
     } else if (ok) {
-        GetOverlappedResult(d->server, &ov, &w, FALSE);
+        GetOverlappedResult(d->wr, &ov, &w, FALSE);
     }
     *err = ok ? 0 : GetLastError();
     CloseHandle(ov.hEvent);
@@ -145,7 +150,7 @@ static DWORD WINAPI dx_reader(LPVOID p)
         memset(&d->ovr, 0, sizeof d->ovr);
         d->ovr.hEvent = d->rd_ev;
         ResetEvent(d->rd_ev);
-        ok = ReadFile(d->server, tmp, sizeof tmp, NULL, &d->ovr);
+        ok = ReadFile(d->rd, tmp, sizeof tmp, NULL, &d->ovr);
         if (!ok && GetLastError() != ERROR_IO_PENDING) {
             InterlockedExchange(&d->read_err, (LONG)GetLastError());
             InterlockedExchange(&d->failed, 1);
@@ -156,12 +161,12 @@ static DWORD WINAPI dx_reader(LPVOID p)
         w2[1] = d->stop_ev;
         wr = WaitForMultipleObjects(2, w2, FALSE, INFINITE);
         if (wr != WAIT_OBJECT_0) {
-            CancelIoEx(d->server, &d->ovr);
-            GetOverlappedResult(d->server, &d->ovr, &n, TRUE);
+            CancelIoEx(d->rd, &d->ovr);
+            GetOverlappedResult(d->rd, &d->ovr, &n, TRUE);
             InterlockedExchange(&d->pending, 0);
             return 0;
         }
-        ok = GetOverlappedResult(d->server, &d->ovr, &n, FALSE);
+        ok = GetOverlappedResult(d->rd, &d->ovr, &n, FALSE);
         e = ok ? 0 : GetLastError();
         InterlockedExchange(&d->pending, 0);
         if (!ok && e == ERROR_OPERATION_ABORTED) {
@@ -257,6 +262,54 @@ struct dx_closer {
     LONG64 t_end;
 };
 
+/* Two named pipes, one per direction. Ours: the server ends, overlapped (out_rd reads the host's output, in_wr
+ * writes its input). The host's: the client ends, overlapped or not. Returns 0, or the failing step (1 to 4). */
+static int split_pipes(int client_overlapped, HANDLE *out_rd, HANDLE *out_wr, HANDLE *in_wr, HANDLE *in_rd, DWORD *err)
+{
+    char u[160], name[200];
+    WCHAR w[200];
+    DWORD cf = client_overlapped ? FILE_FLAG_OVERLAPPED : 0;
+    DWORD mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+
+    *out_rd = *out_wr = *in_wr = *in_rd = INVALID_HANDLE_VALUE;
+    unique_name(u, sizeof u, "dxout");
+    snprintf(name, sizeof name, "\\\\.\\pipe\\%s", strchr(u, '\\') ? strchr(u, '\\') + 1 : u);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 200);
+    *out_rd = CreateNamedPipeW(w, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, mode, 1,
+                               DX_BUF, DX_BUF, 0, NULL);
+    if (*out_rd == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return 1;
+    }
+    *out_wr = CreateFileW(w, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, cf, NULL);
+    if (*out_wr == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return 2;
+    }
+    unique_name(u, sizeof u, "dxin");
+    snprintf(name, sizeof name, "\\\\.\\pipe\\%s", strchr(u, '\\') ? strchr(u, '\\') + 1 : u);
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 200);
+    *in_wr = CreateNamedPipeW(w, PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, mode, 1,
+                              DX_BUF, DX_BUF, 0, NULL);
+    if (*in_wr == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return 3;
+    }
+    *in_rd = CreateFileW(w, GENERIC_READ, 0, NULL, OPEN_EXISTING, cf, NULL);
+    if (*in_rd == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return 4;
+    }
+    *err = 0;
+    return 0;
+}
+
+static void close_if(HANDLE h)
+{
+    if (h && h != INVALID_HANDLE_VALUE)
+        CloseHandle(h);
+}
+
 static DWORD WINAPI dx_close_main(LPVOID p)
 {
     struct dx_closer *c = p;
@@ -267,7 +320,7 @@ static DWORD WINAPI dx_close_main(LPVOID p)
 
 int probe_duplex(const char *arm)
 {
-    HANDLE server = NULL, client = NULL;
+    HANDLE server = NULL, client = NULL, out_rd = NULL, out_wr = NULL, in_wr = NULL, in_rd = NULL;
     LONG st_dir = 0, st_server = 0, st_client = 0, st;
     DWORD flags = 0, outsz = 0, insz = 0, maxinst = 0, err = 0;
     COORD size = {80, 25};
@@ -278,43 +331,84 @@ int probe_duplex(const char *arm)
     ring_host rh;
     child_events ev;
     int ring_ok, ev_ok, step = 0, pend = 0, ok;
+    int split = strcmp(arm, "split") == 0 || strcmp(arm, "split-ovl") == 0, client_ovl = strcmp(arm, "split-ovl") == 0;
     size_t mark;
     char detail[160];
     static struct dx_closer closer;
     HANDLE ct;
     DWORD code;
 
-    (void)arm;
+    if (!split && strcmp(arm, "ref") != 0)
+        return unsupported("bad arm");
     memset(&d, 0, sizeof d);
     memset(&s, 0, sizeof s);
-    st = nt_pipe(&server, &client, &st_dir, &st_server, &st_client);
-    rec_begin("duplex-pipe");
-    rec_hex("st_dir", (unsigned long)st_dir);
-    rec_hex("st_server", (unsigned long)st_server);
-    rec_hex("st_client", (unsigned long)st_client);
-    if (server) {
-        GetNamedPipeInfo(server, &flags, &outsz, &insz, &maxinst);
-        rec_int("server_type", GetFileType(server));
-        rec_int("client_type", GetFileType(client));
-        rec_hex("pipe_flags", flags);
-        rec_int("requested_buffer", DX_BUF);
-        rec_int("out_buffer", outsz);
-        rec_int("in_buffer", insz);
+    if (split) {
+        int failed = split_pipes(client_ovl, &out_rd, &out_wr, &in_wr, &in_rd, &err);
+        rec_begin("duplex-pipe");
+        rec_str("kind", arm);
+        rec_int("failed_step", failed);
+        rec_int("err", err);
+        rec_bool("client_overlapped", client_ovl);
+        if (!failed) {
+            GetNamedPipeInfo(out_rd, &flags, &outsz, &insz, &maxinst);
+            rec_int("server_type", GetFileType(out_rd));
+            rec_int("client_type", GetFileType(out_wr));
+            rec_hex("pipe_flags", flags);
+            rec_int("requested_buffer", DX_BUF);
+            rec_int("out_buffer", outsz);
+            rec_int("in_buffer", insz);
+        }
+        rec_bool("half_close_possible", TRUE);
+        rec_end();
+        if (failed) {
+            close_if(out_rd);
+            close_if(out_wr);
+            close_if(in_wr);
+            close_if(in_rd);
+            return unsupported("pipes not created");
+        }
+        hr = g_api.create(size, in_rd, out_wr, 0, &pc);
+    } else {
+        st = nt_pipe(&server, &client, &st_dir, &st_server, &st_client);
+        rec_begin("duplex-pipe");
+        rec_hex("st_dir", (unsigned long)st_dir);
+        rec_hex("st_server", (unsigned long)st_server);
+        rec_hex("st_client", (unsigned long)st_client);
+        if (server) {
+            GetNamedPipeInfo(server, &flags, &outsz, &insz, &maxinst);
+            rec_int("server_type", GetFileType(server));
+            rec_int("client_type", GetFileType(client));
+            rec_hex("pipe_flags", flags);
+            rec_int("requested_buffer", DX_BUF);
+            rec_int("out_buffer", outsz);
+            rec_int("in_buffer", insz);
+        }
+        rec_bool("half_close_possible", FALSE);
+        rec_end();
+        if (st < 0 || !server)
+            return unsupported("duplex pipe not created");
+        hr = g_api.create(size, client, client, 0, &pc);
     }
-    rec_bool("half_close_possible", FALSE);
-    rec_end();
-    if (st < 0 || !server)
-        return unsupported("duplex pipe not created");
-    hr = g_api.create(size, client, client, 0, &pc);
     snprintf(detail, sizeof detail, "hr=0x%08lx", (unsigned long)hr);
     gate("create", hr == S_OK, detail);
-    CloseHandle(client); /* as Terminal: the client handle is not kept */
+    if (split) { /* the host's ends are not kept, as with CreatePipe */
+        CloseHandle(in_rd);
+        CloseHandle(out_wr);
+    } else {
+        CloseHandle(client); /* as Terminal: the client handle is not kept */
+    }
     if (hr != S_OK) {
-        CloseHandle(server);
+        if (split) {
+            CloseHandle(out_rd);
+            CloseHandle(in_wr);
+        } else {
+            CloseHandle(server);
+        }
         return unsupported("gate create failed");
     }
     InitializeCriticalSection(&d.lock);
-    d.server = server;
+    d.rd = split ? out_rd : server;
+    d.wr = split ? in_wr : server;
     d.rd_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     d.stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     responder_init(&d.resp, 25, 80);
@@ -374,7 +468,7 @@ int probe_duplex(const char *arm)
             if (!later) {
                 LONG64 end2;
                 t_cancel = ticks();
-                c = CancelIoEx(d.server, &d.ovr);
+                c = CancelIoEx(d.rd, &d.ovr);
                 end2 = ticks() + 3 * g_qpf.QuadPart;
                 while (d.cancelled == before && ticks() < end2)
                     Sleep(1);
@@ -406,7 +500,7 @@ int probe_duplex(const char *arm)
         BOOL c;
         while (!d.pending && ticks() < end)
             Sleep(1);
-        c = CancelIoEx(d.server, &d.ovr);
+        c = CancelIoEx(d.rd, &d.ovr);
         end = ticks() + 3 * g_qpf.QuadPart;
         while (d.cancelled == before && ticks() < end)
             Sleep(1);
@@ -464,7 +558,7 @@ int probe_duplex(const char *arm)
     SetEvent(d.stop_ev);
     if (d.thread) {
         if (WaitForSingleObject(d.thread, 3000) != WAIT_OBJECT_0) {
-            CancelIoEx(d.server, NULL);
+            CancelIoEx(d.rd, NULL);
             WaitForSingleObject(d.thread, 2000);
         }
         CloseHandle(d.thread);
@@ -474,7 +568,9 @@ int probe_duplex(const char *arm)
             TerminateProcess(s.child.h, 99);
         proc_close(&s.child);
     }
-    CloseHandle(d.server);
+    CloseHandle(d.rd);
+    if (d.wr != d.rd)
+        CloseHandle(d.wr);
     CloseHandle(d.rd_ev);
     CloseHandle(d.stop_ev);
     if (ring_ok) {

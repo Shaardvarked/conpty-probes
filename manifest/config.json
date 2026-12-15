@@ -2984,10 +2984,10 @@
       "set": "escapes",
       "on_request": true,
       "repeats": 1,
-      "est_s": 40,
+      "est_s": 45,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it. The last three items are runs of 16, 1,000 and 5,000 keys, each run one WriteConsoleInputW call.",
+      "about": "Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it. The last three items are runs of 16, 1,000 and 5,000 keys, each run one WriteConsoleInputW call. The two cooked arms read lines: Enter follows every item and the two long runs are left out.",
       "arms": [
         "rf.raw-inject-keys",
         "rf.vt-inject-keys",
@@ -2995,8 +2995,14 @@
         "rc.raw-inject-keys",
         "rc.vt-inject-keys",
         "ri.rec-inject-keys",
-        "ri.recvt-inject-keys"
-      ]
+        "ri.recvt-inject-keys",
+        "rf.cooked-inject-keys",
+        "rc.cooked-inject-keys"
+      ],
+      "est_arm_s": {
+        "rf.cooked-inject-keys": 65,
+        "rc.cooked-inject-keys": 65
+      }
     },
     "order-keys-smoke": {
       "probe": "order",
@@ -3006,12 +3012,18 @@
       "est_s": 40,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Two order-keys arms and the order-modes arm, run only when named, to check the helper's records and mode changes on real hosts.",
+      "about": "Three order-keys arms and three order-modes arms, run only when named, to check the helper's records, the mode changes and the child's own mode changes on real hosts.",
       "arms": [
         "rf.vt-inject-keys",
         "ri.rec-inject-keys",
-        "ri.rec-inject-modes"
-      ]
+        "rf.cooked-inject-keys",
+        "ri.rec-inject-modes",
+        "ri.rec-child-modes",
+        "ri.rec-child-mouse-kill"
+      ],
+      "est_arm_s": {
+        "rf.cooked-inject-keys": 65
+      }
     },
     "hpcon": {
       "set": "escapes",
@@ -3020,11 +3032,54 @@
       "est_s": 14,
       "watchdog_s": 150,
       "claim": "implementation",
-      "about": "Task 9: the heap block behind a pseudoconsole handle and what each pointer-sized slot of it holds (layout); where slot 0 is a pipe, slot 1 a handle and slot 2 the host process, slot 1 set to NULL and its handle closed in place of a release (refclose); and kernel32's ReleasePseudoConsole on a conpty.dll's handle (xrelease). No Close until the waits have ended, as in eof.",
+      "about": "Task 9: the heap block behind a pseudoconsole handle and what each pointer-sized slot of it holds, read before the child is created (layout); where slot 0 is a pipe, slot 1 a file handle and slot 2 the host process, slot 1 set to NULL and its handle closed in place of a release, right after the child is created (refclose); and kernel32's ReleasePseudoConsole on a conpty.dll's handle (xrelease). No Close until the waits have ended, as in eof.",
       "arms": [
         "layout",
         "refclose",
         "xrelease"
+      ]
+    },
+    "sigfill": {
+      "probe": "shutdown",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 2,
+      "est_s": 30,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Task 9: calls that signal the host while the test program leaves the output unread: ResizePseudoConsole between two sizes with an idle child (sigfill-idle) and with a child flooding output (sigfill-flood), ClearPseudoConsole (sigfill-clear) and ShowHidePseudoConsole (sigfill-show) with the flooding child. One thread makes the calls back to back until one has not returned for 2 s or 6,000 have returned; how many returned, the bytes waiting in the output pipe, whether the call returned once the output was read again, and then Close.",
+      "arms": [
+        "sigfill-idle",
+        "sigfill-flood",
+        "sigfill-clear",
+        "sigfill-show"
+      ]
+    },
+    "sigfill-smoke": {
+      "probe": "shutdown",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 30,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Two sigfill arms, run only when named, to check them on real hosts.",
+      "arms": [
+        "sigfill-idle",
+        "sigfill-clear"
+      ]
+    },
+    "duplex-split": {
+      "probe": "duplex",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 2,
+      "est_s": 6,
+      "claim": "behaviour",
+      "about": "Task 9: duplex's gates over two named pipes, one for each direction, whose test-program ends are opened for overlapped I/O; the ends given to CreatePseudoConsole are opened without FILE_FLAG_OVERLAPPED (split) or with it (split-ovl).",
+      "arms": [
+        "split",
+        "split-ovl"
       ]
     },
     "order-modes": {
@@ -3035,9 +3090,12 @@
       "est_s": 25,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Task 9: a helper attached to the child's console sets the console's input mode to ten values in turn (the default 0x1f7; the mouse bit alone; with the extended flags, with and without Quick Edit, with window input, with VT input), each read back. What the host writes to the terminal after each change (a request for mouse reports or its withdrawal), and what a record reader gets for an SGR mouse press and release written to the input pipe under each mode.",
+      "about": "Task 9: the console's input mode set to ten values in turn (the default 0x1f7; the mouse bit alone; with the extended flags, with and without Quick Edit, with window input, with VT input), each read back: by a helper attached to the child's console (inject-modes) or by the child itself (child-modes). The output's length before each change and 400 ms after it (a request for mouse reports or its withdrawal), and what a record reader gets for an SGR mouse press and release written to the input pipe under each mode. child-mouse-exit and child-mouse-kill: the child sets mode 0x90 and exits, or is ended with TerminateProcess, with the session left open: what the host writes then.",
       "arms": [
-        "ri.rec-inject-modes"
+        "ri.rec-inject-modes",
+        "ri.rec-child-modes",
+        "ri.rec-child-mouse-exit",
+        "ri.rec-child-mouse-kill"
       ]
     },
     "flagged": {
@@ -3047,8 +3105,16 @@
       "est_s": 20,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE) and both. Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes around a plain line, and the end of a short session. Compared with the same arms without the flags. On the built-in hosts, with the oldest and the newest package as controls.",
+      "about": "Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE), both, 0x08 and 0x20, and with none added (f0: the same arms in the same run, for comparison). Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes for the sequences of render's emit-plain arm, and the end of a short session. On the built-in hosts, with the oldest and the newest package as controls.",
       "arms": [
+        "f0.resize.paced",
+        "f0.resize.reflow-main-wrap",
+        "f0.resize.reflow-alt-wrap",
+        "f0.input.rf.vt-pend-diag",
+        "f0.input.ri.rec-pend-diag",
+        "f0.input.ri.recvt-pend-diag",
+        "f0.render.emit-plain",
+        "f0.eof.no-release",
         "f2.resize.paced",
         "f2.resize.reflow-main-wrap",
         "f2.resize.reflow-alt-wrap",
@@ -3072,7 +3138,23 @@
         "f6.input.ri.rec-pend-diag",
         "f6.input.ri.recvt-pend-diag",
         "f6.render.emit-plain",
-        "f6.eof.no-release"
+        "f6.eof.no-release",
+        "f8.resize.paced",
+        "f8.resize.reflow-main-wrap",
+        "f8.resize.reflow-alt-wrap",
+        "f8.input.rf.vt-pend-diag",
+        "f8.input.ri.rec-pend-diag",
+        "f8.input.ri.recvt-pend-diag",
+        "f8.render.emit-plain",
+        "f8.eof.no-release",
+        "f20.resize.paced",
+        "f20.resize.reflow-main-wrap",
+        "f20.resize.reflow-alt-wrap",
+        "f20.input.rf.vt-pend-diag",
+        "f20.input.ri.rec-pend-diag",
+        "f20.input.ri.recvt-pend-diag",
+        "f20.render.emit-plain",
+        "f20.eof.no-release"
       ]
     },
     "flagged-smoke": {
@@ -3083,12 +3165,15 @@
       "est_s": 20,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Four flagged arms, run only when named, to check the flag wrapper on real hosts.",
+      "about": "Seven flagged arms, run only when named, to check the flag wrapper on real hosts.",
       "arms": [
+        "f0.resize.paced",
         "f2.resize.paced",
         "f4.input.rf.vt-pend-diag",
         "f6.render.emit-plain",
-        "f4.eof.no-release"
+        "f4.eof.no-release",
+        "f8.render.emit-plain",
+        "f20.eof.no-release"
       ]
     }
   },
@@ -3096,7 +3181,9 @@
     "combos": [
       "inbox",
       "newest-matched",
+      "oldest-matched",
       "oldest-dll",
+      "dll-newest",
       "mixed2-first"
     ],
     "repeats": 1

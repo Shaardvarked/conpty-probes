@@ -28,6 +28,12 @@
  *                   is ready. Both with an idle child; then Close.
  *   inflow-N        follow-up: the child never reads; 20 s of input (at most 64 MiB), N s idle, Close;
  *                   the host's commit and working set sampled each second (inblock samples too).
+ *   sigfill-KIND    task 9: calls that signal the host, made back to back from one thread while the host's
+ *                   output goes unread, until one has not returned for 2 s or 6,000 have returned. Then 3 s
+ *                   more with the reader parked, the reader resumes, and the thread gets 10 s to return.
+ *                   KIND idle: an idle child, ResizePseudoConsole between two sizes; flood: a flooding child
+ *                   with a write outstanding, the same resizes; clear: flooding, ClearPseudoConsole; show:
+ *                   flooding, ShowHidePseudoConsole hide and show in turn.
  * For every Close: its start and return (or the limit), the child's exit and the host's exit. */
 #include "common.h"
 #include "../common/wake.h"
@@ -279,6 +285,70 @@ static int start_flood(arm_t *a, sess_opts *o, flood_ctl **ctl, HANDLE *map, int
     return arm_wait_ready(a, 15000) != 0;
 }
 
+/* sigfill: one thread making the same kind of call back to back; the main thread watches its counters. */
+typedef struct {
+    session *s;
+    int op; /* 0 resize, 1 clear, 2 show and hide */
+    LONG cap;
+    volatile LONG started, returned, stop, failed, first_fail_hr, first_fail_at, last_hr;
+    volatile LONG64 t_start_last, t_return_last;
+} sigfill_t;
+
+static DWORD WINAPI sigfill_main(LPVOID p)
+{
+    sigfill_t *f = p;
+    LONG k;
+
+    for (k = 0; k < f->cap && !InterlockedCompareExchange(&f->stop, 0, 0); k++) {
+        HRESULT hr;
+        InterlockedExchange64(&f->t_start_last, ticks());
+        InterlockedIncrement(&f->started);
+        if (f->op == 0) {
+            COORD c = f->s->size;
+            if (k % 2 == 0) {
+                c.X = (SHORT)(c.X + 1);
+                c.Y = (SHORT)(c.Y + 1);
+            }
+            hr = g_api.resize(f->s->pc, c);
+        } else if (f->op == 1) {
+            hr = g_api.clear(f->s->pc, TRUE);
+        } else {
+            hr = api_showhide(f->s->pc, k % 2);
+        }
+        InterlockedExchange64(&f->t_return_last, ticks());
+        InterlockedExchange(&f->last_hr, (LONG)hr);
+        if (FAILED(hr) && InterlockedIncrement(&f->failed) == 1) {
+            InterlockedExchange(&f->first_fail_hr, (LONG)hr);
+            InterlockedExchange(&f->first_fail_at, k + 1);
+        }
+        InterlockedIncrement(&f->returned);
+    }
+    return 0;
+}
+
+static void rec_sigfill(const char *what, sigfill_t *f, session *s, int thread_returned)
+{
+    LONG st = f->started, rt = f->returned;
+
+    rec_begin("sigfill");
+    rec_str("what", what);
+    rec_int("started", st);
+    rec_int("returned", rt);
+    rec_bool("call_outstanding", st > rt);
+    rec_bool("thread_returned", thread_returned);
+    rec_int("failed", f->failed);
+    if (f->failed) {
+        rec_hex("first_fail_hr", (unsigned long)f->first_fail_hr);
+        rec_int("first_fail_at", f->first_fail_at);
+    }
+    rec_hex("last_hr", (unsigned long)f->last_hr);
+    rec_int("t_start_last", f->t_start_last);
+    rec_int("t_return_last", f->t_return_last);
+    rec_int("backlog", sess_backlog(s));
+    rec_int("t", ticks());
+    rec_end();
+}
+
 struct race_arg {
     session *s;
     const ring_host *rh;
@@ -441,6 +511,74 @@ int probe_shutdown(const char *arm)
         Sleep(1500);
         rec_flood("after-resume", ctl);
         close_and_rescue(&a, 10000, NULL, NULL);
+    } else if (strcmp(kind, "sigfill") == 0) {
+        static sigfill_t f; /* the thread may outlive this function's frame */
+        HANDLE th;
+        int idle = strcmp(rel_s, "idle") == 0, parked, out = 0, done = 0, blocked = 0;
+        LONG64 end;
+
+        memset(&f, 0, sizeof f);
+        f.op = strcmp(rel_s, "clear") == 0 ? 1 : strcmp(rel_s, "show") == 0 ? 2 : 0;
+        if (!idle && f.op == 0 && strcmp(rel_s, "flood") != 0)
+            return unsupported("bad arm");
+        if (f.op == 0 && !g_api.resize)
+            return unsupported("no ResizePseudoConsole");
+        if (f.op == 1 && !g_api.clear)
+            return unsupported("no ClearPseudoConsole");
+        if (f.op == 2 && !api_has_showhide())
+            return unsupported("no ShowHidePseudoConsole");
+        if (idle ? !(arm_start(&a, &o, "idle hold=600000 mark=1", 1, FALSE) && arm_wait_ready(&a, 15000))
+                 : !start_flood(&a, &o, &ctl, &map, 0, NULL)) {
+            ret = ST_SETUP_FAILED;
+            goto done;
+        }
+        Sleep(300);
+        if (!idle)
+            rec_flood("flooding", ctl);
+        parked = sess_pause_reader(&a.s, 2000);
+        if (!idle)
+            out = parked && outstanding(ctl);
+        rec_begin("block");
+        rec_bool("parked", parked);
+        rec_bool("outstanding", out);
+        rec_int("backlog", sess_backlog(&a.s));
+        rec_int("t", ticks());
+        rec_end();
+        f.s = &a.s;
+        f.cap = 6000;
+        f.t_start_last = ticks();
+        th = CreateThread(NULL, 0, sigfill_main, &f, 0, NULL);
+        end = ticks() + 60 * g_qpf.QuadPart;
+        while (th && !done && !blocked && ticks() < end) {
+            done = WaitForSingleObject(th, 20) == WAIT_OBJECT_0;
+            blocked = !done && f.started > f.returned && ticks() - f.t_start_last > 2 * g_qpf.QuadPart;
+        }
+        rec_sigfill(done ? "all-returned" : blocked ? "blocked" : "slow", &f, &a.s, done);
+        if (!done) {
+            Sleep(3000);
+            done = th && WaitForSingleObject(th, 0) == WAIT_OBJECT_0;
+            rec_sigfill("held-3s", &f, &a.s, done);
+        }
+        InterlockedExchange(&f.stop, 1);
+        rec_begin("lock-phase");
+        rec_str("what", "resume");
+        rec_int("t", ticks());
+        rec_end();
+        sess_resume_reader(&a.s);
+        if (th && !done)
+            done = WaitForSingleObject(th, 10000) == WAIT_OBJECT_0;
+        rec_sigfill("after-resume", &f, &a.s, done);
+        Sleep(1000);
+        if (!idle)
+            rec_flood("after-resume", ctl);
+        rec_procs(&a, "before-close");
+        close_and_rescue(&a, 10000, NULL, NULL);
+        if (th) {
+            if (!done)
+                done = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0;
+            rec_sigfill("after-close", &f, &a.s, done);
+            CloseHandle(th);
+        }
     } else if (strcmp(kind, "relbefore") == 0 || strcmp(kind, "relready") == 0) {
         /* Follow-up to race: Release before the child exists (relbefore), or after it is ready
          * (relready); an idle child that records every control event; then Close. */

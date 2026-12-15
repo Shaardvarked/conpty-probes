@@ -871,14 +871,16 @@ static void emit_cursor(const char *what)
 
 /* read api=readfile|readconsole|readinput mode=raw|vt|proc|cooked|rec|recmw|recvt
  *      [regime=pend|queue] [cp=65001|keep] [ocp=N] [cap=N] [vtout=1] [qhex=HEX] [detail=N] [quiet=N]
- *      [tail=1]
+ *      [tail=1] [modes=HEX,HEX,...]
  * A reader thread records every read (rd, with rx or ev detail). In regime pend it re-enters the
  * read as soon as one returns, so a read is always pending when the host writes; in regime queue
  * it does one read per BASE-go. BASE-challenge cancels the pending read with CancelSynchronousIo
  * (only the cancellation arms use it); BASE-stop records the totals and exits. vtout=1 sets UTF-8
  * output with VT processing. On each BASE-snapshot the child records its cursor, writes the qhex
- * bytes (if any) to its output, checks the write and records the cursor again. detail limits the
- * rx and ev records; after quiet reads only every 64th read is recorded (the totals stay exact). */
+ * bytes (if any) to its output, checks the write and records the cursor again. With modes, each
+ * BASE-snapshot instead sets the console's input mode to the next value of the list and records the
+ * mode read back (cm), until the list is used up. detail limits the rx and ev records; after quiet
+ * reads only every 64th read is recorded (the totals stay exact). */
 static int mode_read(void)
 {
     const char *apis = arg("api", "readfile"), *mode = arg("mode", "raw"), *regime = arg("regime", "pend");
@@ -890,7 +892,13 @@ static int mode_read(void)
     HANDLE ev[3], thread;
     unsigned char q[256];
     size_t nq;
+    DWORD modes[32];
+    int nmodes = 0, mode_i = 0;
+    char modes_arg[256], *mtok;
 
+    snprintf(modes_arg, sizeof modes_arg, "%s", arg("modes", ""));
+    for (mtok = strtok(modes_arg, ","); mtok && nmodes < 32; mtok = strtok(NULL, ","))
+        modes[nmodes++] = (DWORD)strtoul(mtok, NULL, 16);
     memset(&r, 0, sizeof r);
     r.api = strcmp(apis, "readconsole") == 0 ? API_READCONSOLE
             : strcmp(apis, "readinput") == 0 ? API_READINPUT
@@ -947,6 +955,21 @@ static int mode_read(void)
     emit(1, "READY read");
     for (;;) {
         DWORD w = WaitForMultipleObjects(3, ev, FALSE, 300000);
+        if (w == WAIT_OBJECT_0 + 2 && mode_i < nmodes) {
+            LARGE_INTEGER t0, t1;
+            DWORD now = 0, e;
+            BOOL ok, g;
+            QueryPerformanceCounter(&t0);
+            ok = SetConsoleMode(con_in, modes[mode_i]);
+            e = ok ? 0 : GetLastError();
+            QueryPerformanceCounter(&t1);
+            g = GetConsoleMode(con_in, &now);
+            mode_i++;
+            emit(1, "cm i=%d want=0x%lx ok=%d err=%lu mode_ok=%d mode=0x%lx t0=%lld t1=%lld", mode_i,
+                 (unsigned long)modes[mode_i - 1], ok, (unsigned long)e, g, (unsigned long)now, t0.QuadPart,
+                 t1.QuadPart);
+            continue;
+        }
         if (w == WAIT_OBJECT_0 + 2) {
             LARGE_INTEGER t0, t1;
             DWORD wr = 0;
@@ -1260,8 +1283,9 @@ static const injkind_t inj_kinds[] = {
      {KD(VK_CONTROL, 0, LEFT_CTRL_PRESSED), KD('D', 4, LEFT_CTRL_PRESSED), KU('D', 4, LEFT_CTRL_PRESSED),
       KU(VK_CONTROL, 0, 0)}},
     {"k-up-arrow", 2, {KD(VK_UP, 0, ENHANCED_KEY), KU(VK_UP, 0, ENHANCED_KEY)}},
-    {"k-ctrl-up", 2,
-     {KD(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED), KU(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED)}},
+    {"k-ctrl-up", 4,
+     {KD(VK_CONTROL, 0, LEFT_CTRL_PRESSED), KD(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED),
+      KU(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED), KU(VK_CONTROL, 0, 0)}},
     {"k-home", 2, {KD(VK_HOME, 0, ENHANCED_KEY), KU(VK_HOME, 0, ENHANCED_KEY)}},
     {"k-delete", 2, {KD(VK_DELETE, 0, ENHANCED_KEY), KU(VK_DELETE, 0, ENHANCED_KEY)}},
     {"k-f1", 2, {KD(VK_F1, 0, 0), KU(VK_F1, 0, 0)}},
@@ -1411,21 +1435,19 @@ static int inject_item(HANDLE conin, const char *item, int i)
  * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out), a name from inj_kinds, r-N (a run of
  * N keys in one call) or m-HEX (no input: SetConsoleMode on the console's input with that value, and the
  * mode read back). With a name from inj_kinds in the plan, the helper takes control events itself and
- * records them (H ctrl). */
+ * records them (H ctrl); its handler is installed once it has attached (H attached handler=1). */
 static int mode_inject(void)
 {
     DWORD pid = (DWORD)atoi(arg("pid", "0")), list[64], n;
-    char plan[1024], *items[64], *tok;
+    char plan[2048], *items[128], *tok;
     int burst = atoi(arg("burst", "0")), attached = 0, i = 0, nitems = 0, k, named = 0;
     HANDLE ev[3], conin = INVALID_HANDLE_VALUE;
 
     snprintf(plan, sizeof plan, "%s", arg("plan", ""));
-    for (tok = strtok(plan, ","); tok && nitems < 64; tok = strtok(NULL, ","))
+    for (tok = strtok(plan, ","); tok && nitems < 128; tok = strtok(NULL, ","))
         items[nitems++] = tok;
     for (k = 0; k < nitems; k++)
         named |= inj_kind(items[k]) != NULL;
-    if (named)
-        SetConsoleCtrlHandler(inject_ctrl_handler, TRUE);
     ev[0] = open_ev("go");
     ev[1] = open_ev("challenge");
     ev[2] = open_ev("stop");
@@ -1452,7 +1474,7 @@ static int mode_inject(void)
         if (!attached) {
             BOOL a = AttachConsole(pid);
             DWORD e = a ? 0 : GetLastError(), ce = 0;
-            int has_child = 0, has_self = 0;
+            int has_child = 0, has_self = 0, handler = -1;
             n = a ? GetConsoleProcessList(list, 64) : 0;
             for (k = 0; k < (int)n && k < 64; k++) {
                 has_child |= list[k] == pid;
@@ -1462,11 +1484,14 @@ static int mode_inject(void)
                 conin = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                     OPEN_EXISTING, 0, NULL);
                 ce = conin == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+                /* after attaching: a handler installed before FreeConsole and AttachConsole no longer runs */
+                if (named)
+                    handler = SetConsoleCtrlHandler(inject_ctrl_handler, TRUE) ? 1 : 0;
             }
             attached = a;
-            emit(5, "H attached ok=%d err=%lu members=%lu has_child=%d has_self=%d conin=%d conin_err=%lu", a,
-                 (unsigned long)e, (unsigned long)n, has_child, has_self, conin != INVALID_HANDLE_VALUE,
-                 (unsigned long)ce);
+            emit(5, "H attached ok=%d err=%lu members=%lu has_child=%d has_self=%d conin=%d conin_err=%lu handler=%d",
+                 a, (unsigned long)e, (unsigned long)n, has_child, has_self, conin != INVALID_HANDLE_VALUE,
+                 (unsigned long)ce, handler);
             continue;
         }
         do {

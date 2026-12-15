@@ -52,6 +52,8 @@ def combo_sets(versions, named, hosts=()):
         "inbox": "inbox",
         "newest-matched": f"{newest}--{newest}",
         "oldest-dll": f"{oldest}--none",
+        "dll-newest": f"{newest}--none",
+        "oldest-matched": f"{oldest}--{oldest}",
         "mixed2-first": sets["mixed2"][0] if sets["mixed2"] else None,
         # with --hosts, the pilot also runs the oldest and the newest Terminal host
         "wt-ends": list(dict.fromkeys(sets["wt-hosts"][:1] + sets["wt-hosts"][-1:])),
@@ -188,7 +190,10 @@ def generate(cfg, versions, pilot=False, probes=None, runners=None, adaptive=Non
             "est_s": sum(r["est_s"] for r in job),
             "rows": job,
         })
-    if (not probes or "precond" in probes) and not adaptive and not kind_override:
+    # the Docker precondition jobs go with precond; a run of Terminal hosts alone (--hosts with a set that holds
+    # nothing else) never has them
+    wt_only = bool(hosts) and bool(set_override) and cfg["sets"][set_override] == ["wt-hosts"]
+    if (not probes or "precond" in probes) and not adaptive and not kind_override and not wt_only:
         for runner in cfg["docker_runners"]:
             if runners and runner not in runners:
                 continue

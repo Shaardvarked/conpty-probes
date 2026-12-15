@@ -97,12 +97,15 @@ jobs:
           # each host's release must carry the zip run.ps1 downloads, for every architecture the run uses, or
           # (releases before 1.17) the app bundle, which holds every architecture
           [[ "$HOSTS" =~ ^[0-9.,]*$ ]] || { echo "bad hosts input"; exit 1; }
-          arches=x64
-          if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *arm* ]]; then arches="x64 arm64"; fi
+          arches=""
+          if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *windows-20* ]]; then arches="x64"; fi
+          if [ -z "$RUNNERS" ] || [[ "$RUNNERS" == *arm* ]]; then arches="$arches arm64"; fi
           for h in ${HOSTS//,/ }; do
+            # one release's tag differs from the version in its asset names (as in run.ps1)
+            tag="v$h"; [ "$h" = "1.17.10234.0" ] && tag="v1.17.1023"
             names=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/microsoft/terminal/releases/tags/v$h" | jq -r '.assets[].name') \
-              || { echo "release v$h not found"; exit 1; }
+              "https://api.github.com/repos/microsoft/terminal/releases/tags/$tag" | jq -r '.assets[].name') \
+              || { echo "release $tag not found"; exit 1; }
             for arch in $arches; do
               grep -qxF -e "Microsoft.WindowsTerminal_${h}_$arch.zip" -e "Microsoft.WindowsTerminalPreview_${h}_$arch.zip" \
                 -e "Microsoft.WindowsTerminal_${h}_8wekyb3d8bbwe.msixbundle" \
@@ -150,7 +153,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.manifest.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v7
       - name: Regenerate the manifest

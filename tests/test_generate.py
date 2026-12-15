@@ -65,6 +65,13 @@ pc = {r["combo"] for r in rows(mp)}
 check({f"{V1}--wt1.17.11461.0", f"{V1}--wt1.22.12111.0"} <= pc and f"{V1}--wt1.20.11781.0" not in pc,
       f"pilot combinations {pc}")
 
+# The pilot holds both ends of each kind: the DLL alone of the oldest and of the newest release, and both matched pairs
+mq = generate(cfg, [V1, V2], pilot=True, probes=["env"])
+pq = {r["combo"] for r in rows(mq)}
+check({"inbox", f"{V1}--{V1}", f"{V2}--{V2}", f"{V2}--none"} <= pq, f"pilot combinations of env {pq}")
+mh = generate(cfg, [V1, V2], pilot=True, probes=["hpcon"], set_override="inbox-hosts")
+check({r["combo"] for r in rows(mh)} == {"inbox", f"{V2}--none"}, "the pilot drops the newest DLL alone from inbox-hosts")
+
 # Without --hosts nothing changes: no Terminal host appears
 check(not any("--wt" in r["combo"] for r in rows(generate(cfg, [V1, V2]))), "a wt combination without --hosts")
 
@@ -90,6 +97,20 @@ code, err = cli("--set", "wt-only", "--hosts", "1.15.2874.0", "--probes", "env")
 check(code == 0, f"a wt-only run failed: {err}")
 mw = generate(cfg, [V1], set_override="wt-only", hosts=HOSTS, probes=["env"])
 check({r["combo"] for r in rows(mw)} == set(sets1["wt-hosts"]), "wt-only holds a combination that is not a Terminal host")
+
+# A run of Terminal hosts alone has no Docker precondition job, even with every probe; a run with other
+# combinations keeps them
+check(not any(j["docker"] for j in generate(cfg, [V1], set_override="wt-only", hosts=HOSTS[:1])["jobs"]),
+      "a wt-only run has a Docker job")
+check(any(j["docker"] for j in generate(cfg, [V1], probes=["precond"])["jobs"]), "precond lost its Docker jobs")
+
+# Every flagged arm names an arm its inner probe has, and each flag value has its f0 twin
+fl = cfg["probes"]["flagged"]["arms"]
+known = {(p.get("probe", k), a) for k, p in cfg["probes"].items() for a in p["arms"]}
+for a in fl:
+    f, probe, inner = a.split(".", 2)
+    check((probe, inner) in known, f"flagged arm {a}: {probe} has no arm {inner}")
+    check("f0." + a.split(".", 1)[1] in fl, f"flagged arm {a} has no f0 twin")
 
 # A kind may name a container tag or an exact build; anything else is refused
 for good in ("hv-1809", "hv-20H2", "hv-10.0.17763.316", "hv-1809,hv-10.0.20348.169"):

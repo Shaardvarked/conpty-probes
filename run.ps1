@@ -109,7 +109,9 @@ function Get-WtHost([string]$v) {
     if (-not (Test-Path $exe)) {
         New-Item -ItemType Directory -Force $dir | Out-Null
         $zip = "$dir.zip"
-        $base = "https://github.com/microsoft/terminal/releases/download/v$v"
+        # one release's tag differs from the version in its asset names: Terminal Preview v1.17.1023 holds 1.17.10234.0
+        $tag = if ($v -eq "1.17.10234.0") { "v1.17.1023" } else { "v$v" }
+        $base = "https://github.com/microsoft/terminal/releases/download/$tag"
         $asset = $null
         $tries = 0
         $errs = @()
@@ -134,10 +136,14 @@ function Get-WtHost([string]$v) {
             }
             if ($asset -or $code -ne 404) { break }
         }
-        if (-not $asset) { throw "no Terminal release zip or bundle for $v ($arch): $($errs -join '; ')" }
+        if (-not $asset) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $zip
+            throw "no Terminal release zip or bundle for $v ($arch): $($errs -join '; ')"
+        }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $inner = $zip
         $pkgMember = $null
+        try {
         if ($asset -like "*.msixbundle") {
             # the bundle's package for this architecture, written beside the bundle and opened in its turn
             $za = [System.IO.Compression.ZipFile]::OpenRead($zip)
@@ -162,17 +168,26 @@ function Get-WtHost([string]$v) {
             throw
         } finally { $za.Dispose() }
         Move-Item -Force "$exe.tmp" $exe
-        # an OpenConsole.exe from an app bundle imports the Visual C++ runtime by name (its package depends on the
-        # runtime's own package); which of those DLLs System32 lacks here is recorded, nothing is installed
-        $rt = "MSVCP140.dll", "MSVCP140_1.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"
-        $packages["wt$v"] = [ordered]@{
+        $info = [ordered]@{
             tries  = $tries
             source = "terminal-release"
             asset  = $asset
             member = $member
             sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
             size   = (Get-Item $zip).Length
-            runtime_missing = (@($rt | Where-Object { -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }) -join ",")
+        }
+        if ($asset -like "*.msixbundle") {
+            # an OpenConsole.exe from an app bundle imports the Visual C++ runtime by name (its package depends on
+            # the runtime's own package; the x64 one imports VCRUNTIME140_1.dll too): which of those DLLs System32
+            # lacks here is recorded, nothing is installed
+            $rt = @("MSVCP140.dll", "MSVCP140_1.dll", "VCRUNTIME140.dll")
+            if ($arch -eq "x64") { $rt += "VCRUNTIME140_1.dll" }
+            $info.runtime_missing = (@($rt | Where-Object { -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }) -join ",")
+        }
+        $packages["wt$v"] = $info
+        } finally {
+            # the downloads are not kept: only OpenConsole.exe is used
+            Remove-Item -Force -ErrorAction SilentlyContinue $zip, "$dir.msix"
         }
     }
     return $exe
