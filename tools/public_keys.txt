@@ -580,3 +580,4 @@ input_out_buffer
 input_pipe_flags
 input_server_type
 pace_ms
+input_info_ok

@@ -360,9 +360,10 @@ int probe_duplex(const char *arm)
             rec_int("requested_buffer", DX_BUF);
             rec_int("out_buffer", outsz);
             rec_int("in_buffer", insz);
-            /* the input pipe (ours: the write end) */
+            /* the input pipe (ours: the write end). Its server end is write-only and may not read the pipe's
+             * attributes, so the pipe is asked through the end the host will read from */
             flags = outsz = insz = 0;
-            GetNamedPipeInfo(in_wr, &flags, &outsz, &insz, &maxinst);
+            rec_bool("input_info_ok", GetNamedPipeInfo(in_rd, &flags, &outsz, &insz, &maxinst));
             rec_int("input_server_type", GetFileType(in_wr));
             rec_int("input_client_type", GetFileType(in_rd));
             rec_hex("input_pipe_flags", flags);
