@@ -2925,6 +2925,99 @@
         "q-setdecrqm2026-a",
         "q-decrqssr-silent"
       ]
+    },
+    "input-keys2": {
+      "probe": "input",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 90,
+      "watchdog_s": 400,
+      "claim": "behaviour",
+      "about": "Task 9: more keys through the input pipe. esc: ESC with a control character (Alt with a control key), with each intermediate byte and with each sequence introducer, each followed by plain keys that show what it left behind. alt: ESC with each other printable character. keys2: function keys 13 to 20, more modified function, editing and arrow keys, Alt as an ESC prefix on named keys, keypad keys and kitty reports with sub-parameters.",
+      "arms": [
+        "rf.raw-pend-esc",
+        "rf.vt-pend-esc",
+        "rf.proc-pend-esc",
+        "rc.raw-pend-esc",
+        "ri.rec-pend-esc",
+        "ri.recvt-pend-esc",
+        "rf.raw-pend-alt",
+        "rf.vt-pend-alt",
+        "rf.proc-pend-alt",
+        "rc.raw-pend-alt",
+        "ri.rec-pend-alt",
+        "ri.recvt-pend-alt",
+        "rf.raw-pend-keys2",
+        "rf.vt-pend-keys2",
+        "rf.proc-pend-keys2",
+        "rc.raw-pend-keys2",
+        "ri.rec-pend-keys2",
+        "ri.recvt-pend-keys2"
+      ]
+    },
+    "input-keys2-smoke": {
+      "probe": "input",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 90,
+      "watchdog_s": 400,
+      "claim": "behaviour",
+      "about": "A few input-keys2 arms, run only when named, to check the new items on real hosts.",
+      "arms": [
+        "rf.vt-pend-esc",
+        "ri.rec-pend-esc",
+        "rf.raw-pend-alt",
+        "ri.recvt-pend-keys2"
+      ]
+    },
+    "order-keys": {
+      "probe": "order",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 40,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Task 9: key records of many kinds written by a helper with WriteConsoleInputW (a key-down or a key-up alone, modifier keys alone and around a key, named keys, a repeat count, character-only records, Ctrl+C as a record), each in one call, and what each kind of read returns for it.",
+      "arms": [
+        "rf.raw-inject-keys",
+        "rf.vt-inject-keys",
+        "rf.proc-inject-keys",
+        "rc.raw-inject-keys",
+        "rc.vt-inject-keys",
+        "ri.rec-inject-keys",
+        "ri.recvt-inject-keys"
+      ]
+    },
+    "order-keys-smoke": {
+      "probe": "order",
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 1,
+      "est_s": 40,
+      "watchdog_s": 200,
+      "claim": "behaviour",
+      "about": "Two order-keys arms, run only when named, to check the record injection on real hosts.",
+      "arms": [
+        "rf.vt-inject-keys",
+        "ri.rec-inject-keys"
+      ]
+    },
+    "hpcon": {
+      "set": "escapes",
+      "on_request": true,
+      "repeats": 2,
+      "est_s": 14,
+      "watchdog_s": 150,
+      "claim": "implementation",
+      "about": "Task 9: the heap block behind a pseudoconsole handle and what each pointer-sized slot of it holds (layout); where slot 0 is a pipe, slot 1 a handle and slot 2 the host process, slot 1 set to NULL and its handle closed in place of a release (refclose); and kernel32's ReleasePseudoConsole on a conpty.dll's handle (xrelease). No Close until the waits have ended, as in eof.",
+      "arms": [
+        "layout",
+        "refclose",
+        "xrelease"
+      ]
     }
   },
   "pilot": {

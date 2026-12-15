@@ -1223,15 +1223,110 @@ static BOOL WINAPI on_close_marker(DWORD type)
 
 /* ---------- inject: a helper outside the pseudoconsole ---------- */
 
+/* Key records by name (plan items k-NAME and c-NAME). k-: records with a virtual-key code, the scan code the
+ * keyboard layout gives it, and the control-key state shown; c-: character-only records, virtual-key code and
+ * scan code 0. Each item goes in one WriteConsoleInputW call. */
+typedef struct {
+    char down;
+    WORD vk;
+    WCHAR ch;
+    DWORD state;
+    WORD repeat;
+} injrec_t;
+
+typedef struct {
+    const char *name;
+    int n;
+    injrec_t r[12];
+} injkind_t;
+
+#define KD(vk, ch, st) {1, vk, ch, st, 1}
+#define KU(vk, ch, st) {0, vk, ch, st, 1}
+#define CD(ch) {1, 0, ch, 0, 1}
+#define CU(ch) {0, 0, ch, 0, 1}
+
+static const injkind_t inj_kinds[] = {
+    {"k-down", 1, {KD('B', 'b', 0)}},
+    {"k-up", 1, {KU('C', 'c', 0)}},
+    {"k-shift", 2, {KD(VK_SHIFT, 0, SHIFT_PRESSED), KU(VK_SHIFT, 0, 0)}},
+    {"k-ctrl", 2, {KD(VK_CONTROL, 0, LEFT_CTRL_PRESSED), KU(VK_CONTROL, 0, 0)}},
+    {"k-alt", 2, {KD(VK_MENU, 0, LEFT_ALT_PRESSED), KU(VK_MENU, 0, 0)}},
+    {"k-shift-a", 4,
+     {KD(VK_SHIFT, 0, SHIFT_PRESSED), KD('A', 'A', SHIFT_PRESSED), KU('A', 'A', SHIFT_PRESSED), KU(VK_SHIFT, 0, 0)}},
+    {"k-alt-x", 4,
+     {KD(VK_MENU, 0, LEFT_ALT_PRESSED), KD('X', 'x', LEFT_ALT_PRESSED), KU('X', 'x', LEFT_ALT_PRESSED),
+      KU(VK_MENU, 0, 0)}},
+    {"k-ctrl-d", 4,
+     {KD(VK_CONTROL, 0, LEFT_CTRL_PRESSED), KD('D', 4, LEFT_CTRL_PRESSED), KU('D', 4, LEFT_CTRL_PRESSED),
+      KU(VK_CONTROL, 0, 0)}},
+    {"k-up-arrow", 2, {KD(VK_UP, 0, ENHANCED_KEY), KU(VK_UP, 0, ENHANCED_KEY)}},
+    {"k-ctrl-up", 2,
+     {KD(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED), KU(VK_UP, 0, ENHANCED_KEY | LEFT_CTRL_PRESSED)}},
+    {"k-home", 2, {KD(VK_HOME, 0, ENHANCED_KEY), KU(VK_HOME, 0, ENHANCED_KEY)}},
+    {"k-delete", 2, {KD(VK_DELETE, 0, ENHANCED_KEY), KU(VK_DELETE, 0, ENHANCED_KEY)}},
+    {"k-f1", 2, {KD(VK_F1, 0, 0), KU(VK_F1, 0, 0)}},
+    {"k-f13", 2, {KD(VK_F13, 0, 0), KU(VK_F13, 0, 0)}},
+    {"k-enter", 2, {KD(VK_RETURN, 13, 0), KU(VK_RETURN, 13, 0)}},
+    {"k-tab", 2, {KD(VK_TAB, 9, 0), KU(VK_TAB, 9, 0)}},
+    {"k-bs", 2, {KD(VK_BACK, 8, 0), KU(VK_BACK, 8, 0)}},
+    {"k-esc", 2, {KD(VK_ESCAPE, 27, 0), KU(VK_ESCAPE, 27, 0)}},
+    {"k-rep3", 2, {{1, 'D', 'd', 0, 3}, KU('D', 'd', 0)}},
+    {"k-dd-u", 3, {KD('E', 'e', 0), KD('E', 'e', 0), KU('E', 'e', 0)}},
+    {"c-a", 2, {CD('f'), CU('f')}},
+    {"c-a-down", 1, {CD('g')}},
+    {"c-a-up", 1, {CU('h')}},
+    {"c-up-seq", 6, {CD(27), CU(27), CD('['), CU('['), CD('A'), CU('A')}},
+    {"c-up-seq-down", 3, {CD(27), CD('['), CD('A')}},
+    {"c-euro", 2, {CD(0x20AC), CU(0x20AC)}},
+    {"c-emoji", 4, {CD(0xD83D), CU(0xD83D), CD(0xDE00), CU(0xDE00)}},
+    {"c-emoji-down", 2, {CD(0xD83D), CD(0xDE00)}},
+    {"c-sgr", 11,
+     {CD(27), CD('['), CD('<'), CD('0'), CD(';'), CD('1'), CD('0'), CD(';'), CD('5'), CD('M'), CD('i')}},
+    {"c-esc", 2, {CD(27), CU(27)}},
+    {"c-ctrl-c", 2, {CD(3), CU(3)}},
+    {"k-ctrl-c", 4,
+     {KD(VK_CONTROL, 0, LEFT_CTRL_PRESSED), KD('C', 3, LEFT_CTRL_PRESSED), KU('C', 3, LEFT_CTRL_PRESSED),
+      KU(VK_CONTROL, 0, 0)}},
+};
+
+static const injkind_t *inj_kind(const char *item)
+{
+    size_t k;
+    for (k = 0; k < sizeof inj_kinds / sizeof inj_kinds[0]; k++)
+        if (strcmp(inj_kinds[k].name, item) == 0)
+            return &inj_kinds[k];
+    return NULL;
+}
+
+static BOOL WINAPI inject_ctrl_handler(DWORD type)
+{
+    emit(6, "H ctrl type=%lu", (unsigned long)type);
+    return TRUE; /* the helper is attached to the console too: stay alive when a record becomes a control event */
+}
+
 static int inject_item(HANDLE conin, const char *item, int i)
 {
-    INPUT_RECORD r[2];
+    INPUT_RECORD r[12];
+    const injkind_t *kind = inj_kind(item);
     DWORD n = 0, w = 0;
     LARGE_INTEGER t0, t1;
     BOOL ok;
 
     memset(r, 0, sizeof r);
-    if (strcmp(item, "M1") == 0 || strcmp(item, "M0") == 0 || strcmp(item, "MV") == 0) {
+    if (kind) {
+        int k;
+        for (k = 0; k < kind->n; k++) {
+            const injrec_t *s = &kind->r[k];
+            r[k].EventType = KEY_EVENT;
+            r[k].Event.KeyEvent.bKeyDown = s->down;
+            r[k].Event.KeyEvent.wRepeatCount = s->repeat;
+            r[k].Event.KeyEvent.wVirtualKeyCode = s->vk;
+            r[k].Event.KeyEvent.wVirtualScanCode = s->vk ? (WORD)MapVirtualKeyW(s->vk, MAPVK_VK_TO_VSC) : 0;
+            r[k].Event.KeyEvent.uChar.UnicodeChar = s->ch;
+            r[k].Event.KeyEvent.dwControlKeyState = s->state;
+        }
+        n = (DWORD)kind->n;
+    } else if (strcmp(item, "M1") == 0 || strcmp(item, "M0") == 0 || strcmp(item, "MV") == 0) {
         r[0].EventType = MOUSE_EVENT;
         r[0].Event.MouseEvent.dwMousePosition.X = item[1] == 'V' ? 12 : 10;
         r[0].Event.MouseEvent.dwMousePosition.Y = item[1] == 'V' ? 6 : 5;
@@ -1271,17 +1366,22 @@ static int inject_item(HANDLE conin, const char *item, int i)
  * injects the next plan item (all the rest with burst=1) with WriteConsoleInputW and records it
  * (H inj, the acknowledgement). BASE-challenge detaches (H detached); BASE-stop exits. Plan items,
  * comma-separated: a character (its key press and release), M1 or M0 (left button pressed or
- * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out). */
+ * released at 10,5), MV (a move to 12,6), F1 or F0 (focus in or out), or a name from inj_kinds. With a
+ * name from inj_kinds in the plan, the helper takes control events itself and records them (H ctrl). */
 static int mode_inject(void)
 {
     DWORD pid = (DWORD)atoi(arg("pid", "0")), list[64], n;
-    char plan[512], *items[64], *tok;
-    int burst = atoi(arg("burst", "0")), attached = 0, i = 0, nitems = 0, k;
+    char plan[1024], *items[64], *tok;
+    int burst = atoi(arg("burst", "0")), attached = 0, i = 0, nitems = 0, k, named = 0;
     HANDLE ev[3], conin = INVALID_HANDLE_VALUE;
 
     snprintf(plan, sizeof plan, "%s", arg("plan", ""));
     for (tok = strtok(plan, ","); tok && nitems < 64; tok = strtok(NULL, ","))
         items[nitems++] = tok;
+    for (k = 0; k < nitems; k++)
+        named |= inj_kind(items[k]) != NULL;
+    if (named)
+        SetConsoleCtrlHandler(inject_ctrl_handler, TRUE);
     ev[0] = open_ev("go");
     ev[1] = open_ev("challenge");
     ev[2] = open_ev("stop");

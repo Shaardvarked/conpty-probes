@@ -9,6 +9,8 @@
  *   both-unfenced      20 pipe keys queued and 20 injected keys in one burst, started together
  *   pipe-after-detach  one injected key, the helper detaches, then 20 pipe keys
  *   inject-mfp         the helper injects a mouse press, release and move, focus in and out, then x
+ *   inject-keys        the helper injects key records of many kinds (conchild's inj_kinds), one
+ *                      WriteConsoleInputW call an item, waiting after each until the child's reads stop
  * The helper starts without a console, attaches, records the console's process list and opens a
  * fresh CONIN$ before anything is sent. Per-source order, cross-source order and overtaking are
  * derived from the sends (order-send) and the child's reads. */
@@ -64,9 +66,30 @@ static LONG64 settle(arm_t *a, DWORD first_ms, DWORD quiet_ms)
     return last;
 }
 
+/* The records injected by inject-keys, in order. A plain key follows each record that may become a control
+ * event, so that what it left is read. */
+static const char *const key_plan[] = {
+    "a",        "k-down",   "k-up",          "k-shift", "k-ctrl",  "k-alt",        "k-shift-a", "k-alt-x",
+    "k-ctrl-d", "k-up-arrow", "k-ctrl-up",   "k-home",  "k-delete", "k-f1",        "k-f13",     "k-enter",
+    "k-tab",    "k-bs",     "k-esc",         "k-rep3",  "k-dd-u",  "c-a",          "c-a-down",  "c-a-up",
+    "c-up-seq", "c-up-seq-down", "c-euro",   "c-emoji", "c-emoji-down", "c-sgr",   "c-esc",     "x",
+    "c-ctrl-c", "y",        "k-ctrl-c",      "z",
+};
+#define NKEYPLAN ((int)(sizeof key_plan / sizeof key_plan[0]))
+
+/* Waits until no read has been recorded for quiet_ms (the first within first_ms), from ring index *cursor on. */
+static void settle_from(arm_t *a, LONG64 *cursor, DWORD first_ms, DWORD quiet_ms)
+{
+    LONG64 idx = ring_wait(&a->rh, "rd ", *cursor, first_ms);
+    while (idx) {
+        *cursor = idx + 1;
+        idx = ring_wait(&a->rh, "rd ", *cursor, quiet_ms);
+    }
+}
+
 int probe_order(const char *arm)
 {
-    char api[8] = "", mode[12] = "", cs[24] = "", args[200], plan[200] = "";
+    char api[8] = "", mode[12] = "", cs[24] = "", args[200], plan[700] = "";
     const char *apin;
     arm_t a;
     sess_opts o;
@@ -88,6 +111,9 @@ int probe_order(const char *arm)
         snprintf(plan, sizeof plan, "z");
     } else if (strcmp(cs, "inject-mfp") == 0) {
         snprintf(plan, sizeof plan, "M1,M0,MV,F1,F0,x");
+    } else if (strcmp(cs, "inject-keys") == 0) {
+        for (i = 0; i < NKEYPLAN; i++)
+            snprintf(plan + strlen(plan), sizeof plan - strlen(plan), "%s%s", i ? "," : "", key_plan[i]);
     } else if (strcmp(cs, "pipe-idle") != 0 && strcmp(cs, "pipe") != 0) {
         return unsupported("bad arm");
     }
@@ -105,16 +131,16 @@ int probe_order(const char *arm)
     rec_str("case", cs);
     rec_end();
     if (helper) {
-        WCHAR cmd[1200], wa[900];
-        char a8[900];
+        WCHAR cmd[1600], wa[1300];
+        char a8[1300];
         STARTUPINFOW si;
         BOOL ok;
 
         hev_ok = events_create(&h);
         snprintf(a8, sizeof a8, "inject pid=%lu plan=%s burst=%d ring=%s ev=%s", (unsigned long)a.s.pi.dwProcessId,
                  *plan ? plan : "-", burst, a.rh.name, h.base);
-        MultiByteToWideChar(CP_UTF8, 0, a8, -1, wa, 900);
-        swprintf(cmd, 1200, L"\"%ls\" %ls", g_child_exe, wa);
+        MultiByteToWideChar(CP_UTF8, 0, a8, -1, wa, 1300);
+        swprintf(cmd, 1600, L"\"%ls\" %ls", g_child_exe, wa);
         memset(&si, 0, sizeof si);
         si.cb = sizeof si;
         ok = hev_ok && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &hp);
@@ -180,6 +206,13 @@ int probe_order(const char *arm)
         for (i = 1; i <= 6; i++) {
             inject_next(&a, &h, i, mfp[i - 1]);
             Sleep(50);
+        }
+    } else if (attached && strcmp(cs, "inject-keys") == 0) {
+        LONG64 cursor = 1;
+        settle_from(&a, &cursor, 100, 100);
+        for (i = 1; i <= NKEYPLAN; i++) {
+            inject_next(&a, &h, i, key_plan[i - 1]);
+            settle_from(&a, &cursor, 600, 200);
         }
     }
     settle(&a, 1500, 500);

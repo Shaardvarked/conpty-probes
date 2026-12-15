@@ -38,6 +38,7 @@ REQUIRED = {
     "signals": {"op": 1, "sample": 1, "output": 1, "ring": 1},
     "clearcompat": {"op": 2, "sample": 1, "output": 1, "ring": 1, "cleanup": 1},
     "pack": {"layout": 1, "output": 1, "ring": 1},
+    "hpcon": {"hpcon-layout": 1, "layout": 1, "waits": 1, "output": 1, "ring": 1, "cleanup": 1},
     "duplex": {"duplex-pipe": 1, "duplex": 1, "ring": 1},
     "order": {"ready": 1, "order-arm": 1, "order-end": 1, "output": 1, "ring": 1, "cleanup": 1},
     "shutdown": {"shutdown-arm": 1, "close": 1, "output": 1, "ring": 1, "cleanup": 1},

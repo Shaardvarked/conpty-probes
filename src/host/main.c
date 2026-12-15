@@ -73,6 +73,7 @@ static const struct {
     {"duplex", probe_duplex},     {"tree", probe_tree},             {"nest", probe_nest},
     {"load", probe_load},         {"legacy", probe_legacy},         {"resize", probe_resize},
     {"ident", probe_ident},       {"restrict", probe_restrict},
+    {"hpcon", probe_hpcon},
 };
 
 static const char *status_name(int st)

@@ -333,6 +333,7 @@ int probe_ops(const char *arm);
 int probe_signals(const char *arm);
 int probe_clearcompat(const char *arm);
 int probe_pack(const char *arm);
+int probe_hpcon(const char *arm);
 int probe_input(const char *arm);
 int probe_wake(const char *arm);
 int probe_query(const char *arm);
