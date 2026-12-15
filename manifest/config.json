@@ -122,6 +122,10 @@
     ],
     "wt-only": [
       "wt-hosts"
+    ],
+    "inbox-ends": [
+      "inbox",
+      "matched-ends"
     ]
   },
   "probes": {
@@ -3037,13 +3041,13 @@
       ]
     },
     "flagged": {
-      "set": "escapes",
+      "set": "inbox-ends",
       "on_request": true,
       "repeats": 1,
       "est_s": 20,
       "watchdog_s": 200,
       "claim": "behaviour",
-      "about": "Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE) and both. Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes around a plain line, and the end of a short session. Compared with the same arms without the flags.",
+      "about": "Task 9: arms of other probes run with creation flags added to CreatePseudoConsole: 0x02 (PSEUDOCONSOLE_RESIZE_QUIRK), 0x04 (PSEUDOCONSOLE_WIN32_INPUT_MODE) and both. Paced resizes and two reflow arms, one input of each kind by three readers, the host's bytes around a plain line, and the end of a short session. Compared with the same arms without the flags. On the built-in hosts, with the oldest and the newest package as controls.",
       "arms": [
         "f2.resize.paced",
         "f2.resize.reflow-main-wrap",
@@ -3073,7 +3077,7 @@
     },
     "flagged-smoke": {
       "probe": "flagged",
-      "set": "escapes",
+      "set": "inbox-ends",
       "on_request": true,
       "repeats": 1,
       "est_s": 20,

@@ -86,6 +86,18 @@ code, err = cli("--hosts", "1.17.11461.0")
 check(code != 0 and "needs --set" in err, "--hosts without a set using wt-hosts accepted")
 code, err = cli("--set", "old-hosts", "--hosts", "1.17.11461.0,1.22.12111.0", "--probes", "env")
 check(code == 0, f"a good --hosts run failed: {err}")
+code, err = cli("--set", "wt-only", "--hosts", "1.15.2874.0", "--probes", "env")
+check(code == 0, f"a wt-only run failed: {err}")
+mw = generate(cfg, [V1], set_override="wt-only", hosts=HOSTS, probes=["env"])
+check({r["combo"] for r in rows(mw)} == set(sets1["wt-hosts"]), "wt-only holds a combination that is not a Terminal host")
+
+# A kind may name a container tag or an exact build; anything else is refused
+for good in ("hv-1809", "hv-20H2", "hv-10.0.17763.316", "hv-1809,hv-10.0.20348.169"):
+    code, err = cli("--kind", good, "--set", "inbox-hosts", "--probes", "env")
+    check(code == 0, f"--kind {good!r} refused: {err}")
+for bad in ("hv-", "hv-10..0", "hv-10.0.", "hv-1809;x", "hv-10.0.17763.316/x"):
+    code, err = cli("--kind", bad, "--set", "inbox-hosts", "--probes", "env")
+    check(code != 0 and "bad kind" in err, f"--kind {bad!r} accepted")
 
 print("generate tests:", "FAILED" if fails else "ok", f"({fails} failures)")
 sys.exit(1 if fails else 0)

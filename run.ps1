@@ -162,6 +162,9 @@ function Get-WtHost([string]$v) {
             throw
         } finally { $za.Dispose() }
         Move-Item -Force "$exe.tmp" $exe
+        # an OpenConsole.exe from an app bundle imports the Visual C++ runtime by name (its package depends on the
+        # runtime's own package); which of those DLLs System32 lacks here is recorded, nothing is installed
+        $rt = "MSVCP140.dll", "MSVCP140_1.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll"
         $packages["wt$v"] = [ordered]@{
             tries  = $tries
             source = "terminal-release"
@@ -169,6 +172,7 @@ function Get-WtHost([string]$v) {
             member = $member
             sha256 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
             size   = (Get-Item $zip).Length
+            runtime_missing = (@($rt | Where-Object { -not (Test-Path (Join-Path $env:SystemRoot "System32\$_")) }) -join ",")
         }
     }
     return $exe
