@@ -16,6 +16,8 @@
  * target's number less one and one child is forked; and clone3 with set_tid
  * naming the target's number.
  * Then P and Q are ended and reaped, and everything is done again.
+ * Linux gives out no number below 300 a second time, so on Linux the probe
+ * first forks until a child's number is 400 or more.
  * usage: pidreuse [MAX_FORKS] */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -161,6 +163,13 @@ int main(int argc, char **argv)
 	if (pipe(pg) || pipe(ps) || pipe(hold)) { perror("pipe"); return 2; }
 #ifdef __linux__
 	prctl(PR_SET_CHILD_SUBREAPER, 1);
+	for (int i = 0; i < 2000; i++) {
+		pid_t b = fork();
+		if (b == 0) _exit(0);
+		if (b < 0) break;
+		while (waitpid(b, NULL, 0) < 0 && errno == EINTR) ;
+		if (b >= 400) break;
+	}
 #endif
 	/* group case */
 	pid_t G = fork();

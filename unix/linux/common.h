@@ -85,10 +85,15 @@ static void set_handler(int sig, void (*fn)(int))
 	sigaction(sig, &sa, NULL);
 }
 
+/* owner: what wait_for has read and not yet printed */
+static char acc[8192];
+static size_t accn = 0;
+
 /* owner: drain the report pipe for ms milliseconds, printing each line */
 static void drain(int ms)
 {
 	struct timespec end, now;
+	if (accn) { fwrite(acc, 1, accn, stdout); fflush(stdout); accn = 0; }
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	end.tv_sec += ms / 1000;
 	end.tv_nsec += (long)(ms % 1000) * 1000000;
@@ -113,8 +118,6 @@ static int wait_for(const char *needle, int ms)
 {
 	struct timespec start, now;
 	clock_gettime(CLOCK_MONOTONIC, &start);
-	static char acc[8192];
-	static size_t accn = 0;
 	for (;;) {
 		/* scan accumulated complete lines */
 		char *nl;
