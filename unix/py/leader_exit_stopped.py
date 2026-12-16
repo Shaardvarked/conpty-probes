@@ -188,11 +188,10 @@ def run(case):
         os.close(master)
         master = None
         kit.pause(0.5)
-        items.append(f"handlers that ran from the master's close to 0.5 s after it, in L: {sig['L'].take()}")
-        items += [f"in {k}: {sig[k].take()}" for k in watched]
+        items += [f"handlers that ran in {k} from the master's close to 0.5 s after it: {sig[k].take()}" for k in ["L"] + watched]
         state, n = read_state(log)
-        items.append(f"R's read by then: {state}")
-        items.append(f"times a signal interrupted R's read by then: {n}")
+        items.append(f"R's read 0.5 s after the master's close: {state}")
+        items.append(f"times a signal had interrupted R's read 0.5 s after the master's close: {n}")
     leave.open()
     items.append(f"L's wait status: {kit.reap(lpid, 5.0)}")
     kit.pause(1.0)
@@ -200,13 +199,11 @@ def run(case):
         who = [k for k in watched if k != "F"]
     else:
         who = watched
-    if who:
-        items.append(f"handlers that ran from L's exit to 1 s after it, in {who[0]}: {sig[who[0]].take()}")
-        items += [f"in {k}: {sig[k].take()}" for k in who[1:]]
+    items += [f"handlers that ran in {k} from L's exit to 1 s after it: {sig[k].take()}" for k in who]
     items += [f"ps for {k} 1 s after L's exit: {kit.ps_state(pids[k])}" for k in watched]
     if orphaned:
-        items.append(f"pending signals of F then: {kit.ps_pending(pids['F'])}")
-        items.append(f"kill(F, SIGCONT) from the top process then: {kit.kill_text(pids['F'], signal.SIGCONT)}")
+        items.append(f"pending signals of F 1 s after L's exit: {kit.ps_pending(pids['F'])}")
+        items.append(f"kill(F, SIGCONT) from the top process 1 s after L's exit: {kit.kill_text(pids['F'], signal.SIGCONT)}")
         kit.pause(0.5)
         if not case.endswith("default-hup"):
             items.append(f"handlers that ran in F from that SIGCONT to 0.5 s after it: {sig['F'].take()}")

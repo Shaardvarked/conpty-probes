@@ -71,8 +71,8 @@ int main(int argc, char **argv)
 		pump(400);
 		long t = now_us();
 		item("handlers that ran from the master's close to 0.4 s after it, in L: %s", sigs("L", t1, t));
-		if (j_handlers) item("in J in that time: %s", sigs("J", t1, t));
-		item("L and J then, as /proc shows them: %s / %s", proc_text(L), proc_text(J));
+		if (j_handlers) item("handlers that ran in J from the master's close to 0.4 s after it: %s", sigs("J", t1, t));
+		item("L and J 0.4 s after the master's close, as /proc shows them: %s / %s", proc_text(L), proc_text(J));
 		t1 = now_us();
 	}
 	kill(L, SIGUSR1);

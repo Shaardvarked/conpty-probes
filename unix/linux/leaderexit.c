@@ -7,6 +7,8 @@
  * run, stop: M is a member of L's group. F leads a group of its own, which L makes the foreground group, and
  * writes 5 bytes to the slave, which O does not read before L's exit. B leads a background group. In "stop", S
  * is F's child in F's group and T is B's child in B's group, and both stop themselves (SIGSTOP) at their start.
+ * F and B are L's children, so once L has exited no member of F's or B's group has its parent in another group
+ * of the session.
  * M, F, B, S and T hold the slave and count SIGHUP and SIGCONT. After L's exit O polls and reads the master, and
  * M, F and B each make these calls, one process after the other: a 1-byte write on the slave descriptor, poll for
  * POLLIN with a zero timeout, a read if poll gave anything, tcgetattr, tcgetpgrp, and open("/dev/tty"). Then O
@@ -155,7 +157,7 @@ static int orphaned(const char *cs, const char *run, int dfl)
 	long t2 = now_us();
 	if (!dfl) item("handlers that ran in S from L's exit to 1 s after it: %s", sigs("S", t1, t2));
 	item("S 1 s after L's exit, as /proc shows it: %s", proc_text(S));
-	item("kill(S, SIGCONT) by O then: %s", res(kill(S, SIGCONT)));
+	item("kill(S, SIGCONT) by O 1 s after L's exit: %s", res(kill(S, SIGCONT)));
 	pump(500);
 	if (!dfl) item("handlers that ran in S from that SIGCONT to 0.5 s after it: %s", sigs("S", t2, now_us()));
 	{
@@ -251,18 +253,18 @@ int main(int argc, char **argv)
 
 	pid_t three[] = { M, F, B };
 	long t1 = now_us();
-	item("signals before L's exit, in M, F and B: %s / %s / %s", sigs("M", 0, t1), sigs("F", 0, t1), sigs("B", 0, t1));
+	item("handlers that ran before L's exit, in M, F and B: %s / %s / %s", sigs("M", 0, t1), sigs("F", 0, t1), sigs("B", 0, t1));
 	kill(L, SIGUSR1);
 	item("L's wait status: %s", reap_text(L, 3000));
 	untrack(L);
 	pump(500);
 	long t2 = now_us();
-	item("handlers that ran from L's exit to 0.5 s after it, in M: %s", sigs("M", t1, t2));
-	item("in F: %s", sigs("F", t1, t2));
-	item("in B: %s", sigs("B", t1, t2));
+	item("handlers that ran in M from L's exit to 0.5 s after it: %s", sigs("M", t1, t2));
+	item("handlers that ran in F from L's exit to 0.5 s after it: %s", sigs("F", t1, t2));
+	item("handlers that ran in B from L's exit to 0.5 s after it: %s", sigs("B", t1, t2));
 	if (stop) {
-		item("in S: %s", sigs("S", t1, t2));
-		item("in T: %s", sigs("T", t1, t2));
+		item("handlers that ran in S from L's exit to 0.5 s after it: %s", sigs("S", t1, t2));
+		item("handlers that ran in T from L's exit to 0.5 s after it: %s", sigs("T", t1, t2));
 		item("S and T 0.5 s after L's exit, as /proc shows them: %s / %s", proc_text(S), proc_text(T));
 	}
 	master_test(m, "after L's exit");
@@ -274,7 +276,7 @@ int main(int argc, char **argv)
 	pump(500);
 	long t4 = now_us();
 	item("handlers that ran from the master's close to 0.5 s after it, in M, F and B: %s / %s / %s", sigs("M", t3, t4), sigs("F", t3, t4), sigs("B", t3, t4));
-	if (stop) item("in S and T in that time: %s / %s", sigs("S", t3, t4), sigs("T", t3, t4));
+	if (stop) item("handlers that ran from the master's close to 0.5 s after it, in S and T: %s / %s", sigs("S", t3, t4), sigs("T", t3, t4));
 	calls("after the master's close", three, t4);
 	if (stop) {
 		long t5 = now_us();

@@ -21,7 +21,7 @@ static void call(const char *what, int r, int watch)
 	item("%s: %s", what, v);
 	if (watch) {
 		pump(200);
-		item("handlers that ran after that call, in G and in P: %s / %s", sigs("G", t - 1000, now_us()), sigs("P", t - 1000, now_us()));
+		item("handlers that ran in G and in P in the 0.2 s after this call (%s): %s / %s", what, sigs("G", t - 1000, now_us()), sigs("P", t - 1000, now_us()));
 	}
 }
 
@@ -54,17 +54,17 @@ int main(int argc, char **argv)
 	}
 	pump(100);
 	call("G and P alive, flags 0 on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, 0), 1);
-	call("PIDFD_SIGNAL_PROCESS_GROUP on P's pidfd (P leads no group) with signal 0", pss(fdP, 0, PIDFD_SIGNAL_PROCESS_GROUP), 0);
-	call("the same with SIGUSR2", pss(fdP, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
-	call("PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
+	call("G and P alive, PIDFD_SIGNAL_PROCESS_GROUP on P's pidfd (P leads no group) with signal 0", pss(fdP, 0, PIDFD_SIGNAL_PROCESS_GROUP), 0);
+	call("G and P alive, PIDFD_SIGNAL_PROCESS_GROUP on P's pidfd (P leads no group) with SIGUSR2", pss(fdP, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
+	call("G and P alive, PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
 	kill(G, SIGKILL);
 	item("G's wait status after O's SIGKILL: %s", reap_text(G, 3000));
 	untrack(G);
-	item("P then, as /proc shows it: %s", proc_text(P));
+	item("P after G was killed and reaped, as /proc shows it: %s", proc_text(P));
 	call("G reaped and P alive, flags 0 on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, 0), 1);
-	call("PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with SIGUSR2 then", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
-	call("a flag that does not exist (1<<3) on G's pidfd", pss(fdG, SIGUSR2, 1u << 3), 0);
-	call("PIDFD_SIGNAL_PROCESS_GROUP together with PIDFD_SIGNAL_THREAD on G's pidfd", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP | PIDFD_SIGNAL_THREAD), 0);
+	call("G reaped and P alive, PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 1);
+	call("G reaped and P alive, a flag that does not exist (1<<3) on G's pidfd", pss(fdG, SIGUSR2, 1u << 3), 0);
+	call("G reaped and P alive, PIDFD_SIGNAL_PROCESS_GROUP together with PIDFD_SIGNAL_THREAD on G's pidfd", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP | PIDFD_SIGNAL_THREAD), 0);
 	call("a flag that does not exist (1<<3) on descriptor -1", pss(-1, SIGUSR2, 1u << 3), 0);
 	call("PIDFD_SIGNAL_PROCESS_GROUP on descriptor -1", pss(-1, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 0);
 	call("flags 0 on descriptor -1", pss(-1, SIGUSR2, 0), 0);
@@ -72,7 +72,7 @@ int main(int argc, char **argv)
 	item("P's wait status after O's SIGKILL: %s", reap_text(P, 3000));
 	untrack(P);
 	call("G and P both reaped, PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with signal 0", pss(fdG, 0, PIDFD_SIGNAL_PROCESS_GROUP), 0);
-	call("the same with SIGUSR2", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 0);
+	call("G and P both reaped, PIDFD_SIGNAL_PROCESS_GROUP on G's pidfd with SIGUSR2", pss(fdG, SIGUSR2, PIDFD_SIGNAL_PROCESS_GROUP), 0);
 	call("flags 0 on P's pidfd with SIGUSR2", pss(fdP, SIGUSR2, 0), 0);
 	cleanup(NULL, 0);
 	finish("pidfdgrp", run);

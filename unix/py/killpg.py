@@ -56,7 +56,7 @@ def absent():
     taken = rc != 0 or any(str(pid) in row for row in rows)
     items = [f"the number is free, by ps: {'no' if taken else 'yes'}"]
     if not taken:
-        items += [f"kill(-number, 0){how}: {r}" for how, r in both(-pid, 0)]
+        items += [f"kill(the free number as a group, 0){how}: {r}" for how, r in both(-pid, 0)]
     return items
 
 
@@ -84,14 +84,14 @@ def zombie():
             how = "ps"
             break
         time.sleep(0.01)
-    items = [f"the child has exited and is not reaped, shown by: {how}", f"ps for it: {kit.ps_state(pid)}",
+    items = [f"the child has exited and is not reaped, shown by: {how}", f"ps for the child: {kit.ps_state(pid)}",
              "getpgid(the child): " + kit.group_text(lambda: os.getpgid(pid), {pid: "its own number"})]
     for sig in (0, signal.SIGTERM, signal.SIGSTOP, signal.SIGCONT):
         name = "0" if sig == 0 else sig.name
-        items += [f"kill(its group, {name}){how}: {r}" for how, r in both(-pid, sig)]
+        items += [f"kill(the child's group, {name}){how}: {r}" for how, r in both(-pid, sig)]
         items.append(f"kill(the child, {name}): {kit.kill_text(pid, sig)}")
     items.append(f"the child's wait status: {kit.reap(pid, 3.0)}")
-    items += [f"after the reap, kill(its group, 0){how}: {r}" for how, r in both(-pid, 0)]
+    items += [f"after the reap, kill(the child's group, 0){how}: {r}" for how, r in both(-pid, 0)]
     return items
 
 

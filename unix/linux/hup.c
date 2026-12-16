@@ -141,40 +141,40 @@ int main(int argc, char **argv)
 	if (holder) {
 		pump(500);
 		long mid = now_us();
-		item("signals from O's close of its master descriptor to 0.5 s after it, H still holding the master, in L: %s", sigs("L", t1, mid));
-		item("in M in that time: %s", sigs("M", t1, mid));
-		item("in F in that time: %s", sigs("F", t1, mid));
+		item("handlers that ran in L from O's close of its master descriptor to 0.5 s after it, H still holding the master: %s", sigs("L", t1, mid));
+		item("handlers that ran in M from O's close of its master descriptor to 0.5 s after it, H still holding the master: %s", sigs("M", t1, mid));
+		item("handlers that ran in F from O's close of its master descriptor to 0.5 s after it, H still holding the master: %s", sigs("F", t1, mid));
 		t1 = now_us();
 		kill(H, SIGTERM);
 		if (!said("H", "closed", t1, 3000)) item("H did not close");
 	}
 	pump(500);
 	long t2 = now_us();
-	item("signals from the master's close to 0.5 s after it, in L: %s", sigs("L", t1, t2));
-	item("in M: %s", sigs("M", t1, t2));
-	item("in F: %s", sigs("F", t1, t2));
-	item("L, M and F then, as /proc shows them: %s / %s / %s", proc_text(L), proc_text(M), proc_text(F));
+	item("handlers that ran in L from the master's last close to 0.5 s after it: %s", sigs("L", t1, t2));
+	item("handlers that ran in M from the master's last close to 0.5 s after it: %s", sigs("M", t1, t2));
+	item("handlers that ran in F from the master's last close to 0.5 s after it: %s", sigs("F", t1, t2));
+	item("L, M and F 0.5 s after the master's last close, as /proc shows them: %s / %s / %s", proc_text(L), proc_text(M), proc_text(F));
 
 	pid_t three[] = { L, M, F };
 	const char *who[] = { "L", "M", "F" };
 	for (int i = 0; i < 3; i++) { long t = now_us(); kill(three[i], SIGUSR1); said(who[i], "io done", t, 2000); }
-	ask("after the close, a 1-byte write on the slave descriptor by L, M and F", "io write=", three, who, 3, t2);
-	ask("poll for POLLIN with a zero timeout", "io poll=", three, who, 3, t2);
-	ask("a read", "io read=", three, who, 3, t2);
-	ask("tcgetattr", "io tcgetattr=", three, who, 3, t2);
-	ask("a new open of the slave by name", "io open=", three, who, 3, t2);
-	item("F's 1-byte write on its second open of the slave: %s", or_none(said("F", "io write2=", t2, 0)));
+	ask("after the master's last close, a 1-byte write on the slave descriptor by L, M and F", "io write=", three, who, 3, t2);
+	ask("after the master's last close, poll for POLLIN with a zero timeout by L, M and F", "io poll=", three, who, 3, t2);
+	ask("after the master's last close, a read by L, M and F", "io read=", three, who, 3, t2);
+	ask("after the master's last close, tcgetattr by L, M and F", "io tcgetattr=", three, who, 3, t2);
+	ask("after the master's last close, a new open of the slave by name by L, M and F", "io open=", three, who, 3, t2);
+	item("after the master's last close, F's 1-byte write on its second open of the slave: %s", or_none(said("F", "io write2=", t2, 0)));
 	long t3 = now_us();
-	item("signals while those calls were made, in L, M and F: %s / %s / %s", sigs("L", t2, t3), sigs("M", t2, t3), sigs("F", t2, t3));
+	item("handlers that ran while those calls were made, in L, M and F: %s / %s / %s", sigs("L", t2, t3), sigs("M", t2, t3), sigs("F", t2, t3));
 
 	kill(L, SIGKILL);
 	item("L's wait status after O's SIGKILL: %s", reap_text(L, 3000));
 	untrack(L);
 	pump(400);
 	long t4 = now_us();
-	item("signals from L's death to 0.4 s after it, in M: %s", sigs("M", t3, t4));
-	item("in F after L's death: %s", sigs("F", t3, t4));
-	item("M and F then, as /proc shows them: %s / %s", proc_text(M), proc_text(F));
+	item("handlers that ran in M from L's death to 0.4 s after it: %s", sigs("M", t3, t4));
+	item("handlers that ran in F from L's death to 0.4 s after it: %s", sigs("F", t3, t4));
+	item("M and F 0.4 s after L's death, as /proc shows them: %s / %s", proc_text(M), proc_text(F));
 	pid_t all[] = { M, F, H };
 	cleanup(all, 3);
 	finish(cs, run);

@@ -59,18 +59,18 @@ int main(int argc, char **argv)
 	if (!said("L", "ready", 0, 4000)) { item("L did not get ready"); pid_t a[] = { L }; cleanup(a, 1); finish(cs, run); return 1; }
 	item("L's terminal number in /proc/self/stat, the slave open, is not 0: %s", or_none(said("L", "a ", 0, 0)));
 	item("L's close of its slave descriptor, the slave's only open: %s", or_none(said("L", "b ", 0, 0)));
-	item("its terminal number after that is the same: %s", or_none(said("L", "c ", 0, 0)));
+	item("L's terminal number after that close is the same: %s", or_none(said("L", "c ", 0, 0)));
 	if (devtty) {
-		item("open(\"/dev/tty\") by L then: %s", or_none(said("L", "d ", 0, 0)));
-		item("its terminal number after closing that descriptor is the same: %s", or_none(said("L", "e ", 0, 0)));
+		item("open(\"/dev/tty\") by L after that close: %s", or_none(said("L", "d ", 0, 0)));
+		item("L's terminal number after closing the /dev/tty descriptor is the same: %s", or_none(said("L", "e ", 0, 0)));
 	}
 	pump(300);
 	long t1 = now_us();
-	item("signals in L before the master's close: %s", sigs("L", 0, t1));
+	item("handlers that ran in L before the master's close: %s", sigs("L", 0, t1));
 	close(m);
 	pump(400);
-	item("signals in L from the master's close to 0.4 s after it: %s", sigs("L", t1, now_us()));
-	item("L then, as /proc shows it: %s", proc_text(L));
+	item("handlers that ran in L from the master's close to 0.4 s after it: %s", sigs("L", t1, now_us()));
+	item("L 0.4 s after the master's close, as /proc shows it: %s", proc_text(L));
 	pid_t all[] = { L };
 	cleanup(all, 1);
 	finish(cs, run);

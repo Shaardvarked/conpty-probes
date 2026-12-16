@@ -332,7 +332,7 @@ int main(int argc, char **argv)
 		char a[16];
 		snprintf(a, sizeof a, "%s", kp);
 		kq = kill0(Q);
-		snprintf(extra, sizeof extra, "P and Q closed their pipes when told to exit: %s, %s; kill(P's number, 0) and kill(Q's number, 0) then: %s, %s; ",
+		snprintf(extra, sizeof extra, "P and Q closed their pipes when told to exit: %s, %s; kill(P's number, 0) and kill(Q's number, 0) after that: %s, %s; ",
 		         pe ? "yes" : "no", qe ? "yes" : "no", a, kq);
 	}
 	t[0].what = "G's number (a group's until its last member ended)";

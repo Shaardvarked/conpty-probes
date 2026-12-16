@@ -68,12 +68,12 @@ def run(case):
         os.close(master)
         return ["the processes did not get ready"]
     t = int(text)
-    items = [f"ps for T before the leader's exit: {kit.ps_state(t)}", f"handlers that ran in T before it: {sig_t.take()}"]
+    items = [f"ps for T before the leader's exit: {kit.ps_state(t)}", f"handlers that ran in T before the leader's exit: {sig_t.take()}"]
     leave.open()
     items.append(f"the leader's wait status: {kit.reap(lpid, 5.0)}")
     kit.pause(1.0)
     items.append(f"handlers that ran in T from the leader's exit to 1 s after it: {sig_t.take()}")
-    items.append(f"ps for T then: {kit.ps_state(t)}")
+    items.append(f"ps for T 1 s after the leader's exit: {kit.ps_state(t)}")
     done.open(2)
     kit.pause(0.3)
     if kit.ps_state(t) != "gone":

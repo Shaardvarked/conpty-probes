@@ -21,7 +21,8 @@ F_GETFL again, and a read if the descriptor is then non-blocking. Then open("/de
 open("/dev/tty") and a blocking open of the slave by name, each made by a helper process (C's child) that is killed
 if the open has not returned after 2 s; and a new non-blocking open of the slave by name, with tcgetattr and poll on
 it (and, in leader-exited only, a 1-byte write). Every open here is made with O_NOCTTY. F_GETFL and F_SETFL are
-libc's fcntl called directly, with errno set to 0 before the call. A group number is given as whose it is.
+libc's fcntl called directly, with errno set to 0 before the call; isatty and tcgetpgrp are libc's functions, and
+the two ioctl calls are made directly. A group number is given as whose it is.
 "Handlers that ran" are counted for each process between the points the items name.
 """
 import fcntl
@@ -58,25 +59,25 @@ def helper(f):
 def calls(case, name, first, second, third, groups):
     it = []
     it.append(f"first descriptor, fstat: {kit.fstat_text(first)}")
-    it.append(f"isatty: {'true' if os.isatty(first) else 'false'}")
-    it.append("ioctl(TIOCGPGRP): " + kit.group_text(lambda: struct.unpack("i", fcntl.ioctl(first, termios.TIOCGPGRP, b"\0\0\0\0"))[0], groups))
-    it.append("tcgetpgrp: " + kit.group_text(lambda: os.tcgetpgrp(first), groups))
-    it.append(f"tcgetattr: {kit.ok(termios.tcgetattr, first)}")
-    it.append(f"ioctl(TIOCGWINSZ): {kit.ok(fcntl.ioctl, first, termios.TIOCGWINSZ, bytes(8))}")
-    it.append(f"F_GETFL: {kit.flags_text(kit.raw_fcntl(first, fcntl.F_GETFL))}")
+    it.append(f"first descriptor, isatty: {'true' if os.isatty(first) else 'false'}")
+    it.append("first descriptor, ioctl(TIOCGPGRP): " + kit.group_text(lambda: struct.unpack("i", fcntl.ioctl(first, termios.TIOCGPGRP, b"\0\0\0\0"))[0], groups))
+    it.append("first descriptor, tcgetpgrp: " + kit.group_text(lambda: os.tcgetpgrp(first), groups))
+    it.append(f"first descriptor, tcgetattr: {kit.ok(termios.tcgetattr, first)}")
+    it.append(f"first descriptor, ioctl(TIOCGWINSZ): {kit.ok(fcntl.ioctl, first, termios.TIOCGWINSZ, bytes(8))}")
+    it.append(f"first descriptor, F_GETFL: {kit.flags_text(kit.raw_fcntl(first, fcntl.F_GETFL))}")
     ready = kit.ready_text(first)
-    it.append(f"select with a zero timeout: {ready}")
-    it.append(f"poll for POLLIN and POLLOUT with a zero timeout: {kit.poll_text(first)}")
-    it.append(f"a 1-byte write: {kit.write_text(first)}")
-    it.append("a read: " + (kit.read_text(first) if "readable" in ready else "not made, select did not say readable"))
+    it.append(f"first descriptor, select with a zero timeout: {ready}")
+    it.append(f"first descriptor, poll for POLLIN and POLLOUT with a zero timeout: {kit.poll_text(first)}")
+    it.append(f"first descriptor, a 1-byte write: {kit.write_text(first)}")
+    it.append("first descriptor, a read: " + (kit.read_text(first) if "readable" in ready else "not made, select did not say readable"))
     it.append(f"second descriptor (opened non-blocking), a read: {kit.read_text(second)}")
-    it.append(f"a 1-byte write on it: {kit.write_text(second)}")
+    it.append(f"second descriptor (opened non-blocking), a 1-byte write: {kit.write_text(second)}")
     before = kit.raw_fcntl(third, fcntl.F_GETFL)
     it.append(f"third descriptor, F_GETFL: {kit.flags_text(before)}")
-    it.append("F_SETFL adding O_NONBLOCK: " + kit.call_text(kit.raw_fcntl(third, fcntl.F_SETFL, (before[0] if before[0] >= 0 else os.O_RDWR) | os.O_NONBLOCK)))
+    it.append("third descriptor, F_SETFL adding O_NONBLOCK: " + kit.call_text(kit.raw_fcntl(third, fcntl.F_SETFL, (before[0] if before[0] >= 0 else os.O_RDWR) | os.O_NONBLOCK)))
     after = kit.raw_fcntl(third, fcntl.F_GETFL)
-    it.append(f"F_GETFL after that: {kit.flags_text(after)}")
-    it.append("a read on it then: " + (kit.read_text(third) if after[0] >= 0 and after[0] & os.O_NONBLOCK else "not made, the descriptor is not non-blocking"))
+    it.append(f"third descriptor, F_GETFL after that F_SETFL: {kit.flags_text(after)}")
+    it.append("third descriptor, a read after that F_SETFL: " + (kit.read_text(third) if after[0] >= 0 and after[0] & os.O_NONBLOCK else "not made, the descriptor is not non-blocking"))
     it.append("open(\"/dev/tty\") with O_NONBLOCK: " + open_close("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK))
     it.append("open(\"/dev/tty\"), blocking, made by a helper: " + helper(lambda: open_close("/dev/tty", os.O_RDWR | os.O_NOCTTY)))
     it.append("a new blocking open of the slave by name, made by a helper: " + helper(lambda: open_close(name, os.O_RDWR | os.O_NOCTTY)))
@@ -86,10 +87,10 @@ def calls(case, name, first, second, third, groups):
         it.append(f"a new non-blocking open of the slave by name: {kit.en(e.errno)}")
     else:
         it.append("a new non-blocking open of the slave by name: opens")
-        it.append(f"tcgetattr on the new descriptor: {kit.ok(termios.tcgetattr, fresh)}")
-        it.append(f"poll on the new descriptor: {kit.poll_text(fresh)}")
+        it.append(f"tcgetattr on the descriptor of that new non-blocking open: {kit.ok(termios.tcgetattr, fresh)}")
+        it.append(f"poll for POLLIN and POLLOUT with a zero timeout on the descriptor of that new non-blocking open: {kit.poll_text(fresh)}")
         if case == "leader-exited":
-            it.append(f"a 1-byte write on the new descriptor: {kit.write_text(fresh)}")
+            it.append(f"a 1-byte write on the descriptor of that new non-blocking open: {kit.write_text(fresh)}")
         os.close(fresh)
     return it
 
@@ -147,11 +148,11 @@ def run(case):
         master = None
         kit.pause(0.3)
         items.append(f"handlers that ran in L from the master's close to 0.3 s after it: {sig_l.take()}")
-        items.append(f"in C: {sig_c.take()}")
+        items.append(f"handlers that ran in C from the master's close to 0.3 s after it: {sig_c.take()}")
     if case.endswith("leader-exited"):
         leave.open()
         items.append(f"L's wait status: {kit.reap(lpid, 5.0)}")
-        items.append(f"handlers that ran in L from then until it exited: {sig_l.take()}")
+        items.append("handlers that ran in L " + ("from 0.3 s after the master's close until it exited" if case.startswith("master-closed") else "before it exited") + f": {sig_l.take()}")
     go.open()
     text = os.read(rep_r, 65536).decode() if select.select([rep_r], [], [], 20)[0] else ""
     os.close(rep_r)
@@ -160,7 +161,7 @@ def run(case):
     items += text.split("; ") if text else ["C made no report"]
     if not case.endswith("leader-exited"):
         items.append(f"handlers that ran in L while C made its calls: {sig_l.take()}")
-        items.append(f"in C while it made them: {sig_c.take()}")
+        items.append(f"handlers that ran in C while it made its calls: {sig_c.take()}")
         leave.open()
         items.append(f"L's wait status at the end: {kit.reap(lpid, 5.0)}")
     if master is not None:

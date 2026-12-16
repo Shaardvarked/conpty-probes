@@ -180,13 +180,12 @@ def run(case):
     if case.startswith("xsess"):
         cmd["P0"].open()
         items.append(f"P after its setsid: {said(log, 'P', 'setsid ') or 'no answer'}")
-        items.append(f"getpgid(M) from P then: {said(log, 'P', 'getpgid ') or 'no answer'}")
+        items.append(f"getpgid(M) from P after P's setsid: {said(log, 'P', 'getpgid ') or 'no answer'}")
     if case == "setpgid":
         cmd["L"].open()
         items.append(f"L's wait status: {kit.reap(l, 5.0)}")
         kit.pause(0.3)
-        items.append(f"handlers that ran from L's exit to 0.3 s after it, in M: {sig['M'].take()}")
-        items += [f"in {k} in that time: {sig[k].take()}" for k in ("T", "K")]
+        items += [f"handlers that ran in {k} from L's exit to 0.3 s after it: {sig[k].take()}" for k in ("M", "T", "K")]
     if case != "ordinary-not-stopped":
         os.kill(m, signal.SIGSTOP)
         for _ in range(100):
@@ -203,7 +202,7 @@ def run(case):
         if counted:
             items.append(f"handlers that ran in M from {after} to 1 s after it: {sig['M'].take()}")
         items.append(f"ps for M 1 s after {after}: {kit.ps_state(m)}")
-        items.append(f"pending signals of M then: {kit.ps_pending(m)}")
+        items.append(f"pending signals of M 1 s after {after}: {kit.ps_pending(m)}")
 
     if case == "xsess-P-then-A":
         cmd["P"].open()
@@ -213,9 +212,9 @@ def run(case):
         cmd["K"].open()
         items.append(f"K before its setpgid, its parent is L: {said(log, 'K', 'before setpgid, its parent is L: ') or 'no answer'}")
         items.append(f"K's setpgid into T's group: {said(log, 'K', 'setpgid ') or 'no answer'}")
-        items.append(f"K after it: {said(log, 'K', 'after ') or 'no answer'}")
+        items.append(f"K after its setpgid: {said(log, 'K', 'after ') or 'no answer'}")
         look("K's setpgid")
-        items += [f"handlers that ran in {k} in that second: {sig[k].take()}" for k in ("T", "K")]
+        items += [f"handlers that ran in {k} from K's setpgid to 1 s after it: {sig[k].take()}" for k in ("T", "K")]
     else:
         cmd["X"].open()
         items.append(f"L reaped {xname}: {'yes' if said(log, 'L', f'reaped {xname}', 3.0) is not None else 'not within 3 s'}")

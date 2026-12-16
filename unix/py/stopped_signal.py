@@ -58,21 +58,21 @@ def run(case):
     items = [f"the child after SIGSTOP: {kit.status(st)}, ps {kit.ps_state(pid)}"]
     os.kill(pid, sig)
     end = gone(pid, 1.0)
-    items.append(f"after {name}, sent while it is stopped: " + (end or "alive one second later"))
+    items.append(f"the child after {name}, sent while it is stopped: " + (end or "alive one second later"))
     if end is None:
-        items.append(f"ps for it then: {kit.ps_state(pid)}")
-        items.append(f"its pending signals then: {kit.ps_pending(pid)}")
+        items.append(f"ps for the child one second after {name}: {kit.ps_state(pid)}")
+        items.append(f"the child's pending signals one second after {name}: {kit.ps_pending(pid)}")
         if mode == "handler":
-            items.append(f"handlers that ran in it by then: {count.take()}")
+            items.append(f"handlers that ran in the child from {name} to one second after it: {count.take()}")
         os.kill(pid, signal.SIGCONT)
         end = gone(pid, 0.5)
-        items.append("after SIGCONT: " + (end or "alive half a second later"))
+        items.append("the child after SIGCONT: " + (end or "alive half a second later"))
         if end is None:
             if mode == "handler":
-                items.append(f"handlers that ran in it from SIGCONT to then: {count.take()}")
-            items.append(f"ps for it then: {kit.ps_state(pid)}")
+                items.append(f"handlers that ran in the child from SIGCONT to half a second after it: {count.take()}")
+            items.append(f"ps for the child half a second after SIGCONT: {kit.ps_state(pid)}")
             done.open()
-            items.append(f"told to exit: {kit.reap(pid, 3.0)}")
+            items.append(f"the child's wait status once told to exit: {kit.reap(pid, 3.0)}")
     count.close()
     return items
 

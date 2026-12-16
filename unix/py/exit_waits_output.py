@@ -7,7 +7,8 @@ The top process holds the master of a pty and does not read it unless a case say
 with the slave as its controlling terminal and ignores SIGHUP. In every case but "no-output" S fills the slave's
 output: it sets O_NONBLOCK on its slave descriptor, writes 256 bytes at a time until a write would block, and then
 clears O_NONBLOCK again (in the two "nonblocking" cases it leaves it set). The terminal keeps the settings it was
-opened with. S then exits, by _exit, when the top process says so, and the top process looks every 2 ms for the
+opened with; its output speed is printed as tcgetattr gives it (bits a second on Darwin and the BSDs; on Linux the
+constant of the speed, 15 for 38400). S then exits, by _exit, when the top process says so, and the top process looks every 2 ms for the
 moment S can be reaped. S's descriptor and the top process's are separate opens of the slave.
 
 "held" cases: the top process holds the slave too, through two opens of its own (one of them non-blocking) made
@@ -67,7 +68,7 @@ def leader(case, master, slave, rep_w, go):
                 break
         if not case.endswith("nonblocking"):
             fcntl.fcntl(slave, fcntl.F_SETFL, fl)
-    os.write(rep_w, f"{n}\t{kit.flags_text(kit.raw_fcntl(slave, fcntl.F_GETFL))}".encode())
+    os.write(rep_w, f"{n}\t{kit.flags_text(kit.raw_fcntl(slave, fcntl.F_GETFL))}\t{termios.tcgetattr(slave)[5]}".encode())
     go.wait(120)
     os._exit(0)
 
@@ -136,8 +137,9 @@ def run(case):
             if fd is not None:
                 os.close(fd)
         return ["S did not get ready"]
-    queued, state = text.split("\t")
+    queued, state, ospeed = text.split("\t")
     queued = int(queued)
+    items.append(f"the terminal's output speed, as tcgetattr gives it to S: {ospeed}")
     if case != "no-output":
         items.append(f"bytes the slave took in 256-byte writes before one would block: {queued}")
     items.append(f"S's slave descriptor as S exits: {state}")
@@ -150,61 +152,61 @@ def run(case):
     if case.endswith("slow-reader"):
         took, st, nread = slow_reader(master, pid, 6.0)
         if took is not None:
-            items.append(f"the exit, the master read 64 bytes every 0.25 s: done in {took:.3f} s")
-            items.append(f"bytes read from the master by then, of those the slave took: {nread} of {queued}")
+            items.append(f"S's exit, the master read 64 bytes every 0.25 s: done in {took:.3f} s")
+            items.append(f"bytes read from the master by the end of that wait, of those the slave took: {nread} of {queued}")
             done = (took, st)
         else:
-            items.append("the exit, the master read 64 bytes every 0.25 s: not done after 6 s")
-            items.append(f"bytes read from the master by then, of those the slave took: {nread} of {queued}")
+            items.append("S's exit, the master read 64 bytes every 0.25 s: not done after 6 s")
+            items.append(f"bytes read from the master by the end of that wait, of those the slave took: {nread} of {queued}")
             t1 = time.monotonic()
             read_dry(master)
             done = kit.wait_end(pid, 2.0)
-            items.append("after the rest was read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
+            items.append("S's exit after the rest was read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
     else:
         limit = 8.0 if case.endswith("8s") else 1.5
         done = kit.wait_end(pid, limit)
         if done:
-            items.append(f"the exit: done in {done[0]:.3f} s")
+            items.append(f"S's exit: done in {done[0]:.3f} s")
         else:
-            items.append(f"the exit: not done after {limit:g} s")
-            items.append(f"ps for S then: {kit.ps_state(pid)}")
-            items.append(f"kill(S's group, 0) then: {kit.kill_text(-pid, 0)}")
-            items.append(f"kill(S, 0) then: {kit.kill_text(pid, 0)}")
+            items.append(f"S's exit: not done after {limit:g} s")
+            items.append(f"ps for S while its exit is not done: {kit.ps_state(pid)}")
+            items.append(f"kill(S's group, 0) while S's exit is not done: {kit.kill_text(-pid, 0)}")
+            items.append(f"kill(S, 0) while S's exit is not done: {kit.kill_text(pid, 0)}")
             if sys.platform == "darwin":
-                items.append(f"the kill system call with its third argument 0, at S's group with signal 0: {kit.raw_kill(-pid, 0, 0)}")
-                items.append(f"the same at S with signal 0: {kit.raw_kill(pid, 0, 0)}")
-            items.append(f"kill(S's group, SIGCONT) then: {kit.kill_text(-pid, signal.SIGCONT)}")
+                items.append(f"the kill system call with its third argument 0, at S's group with signal 0, while S's exit is not done: {kit.raw_kill(-pid, 0, 0)}")
+                items.append(f"the kill system call with its third argument 0, at S with signal 0, while S's exit is not done: {kit.raw_kill(pid, 0, 0)}")
+            items.append(f"kill(S's group, SIGCONT) while S's exit is not done: {kit.kill_text(-pid, signal.SIGCONT)}")
             t1 = time.monotonic()
             if case.endswith("then-close"):
                 os.close(master)
                 master = None
                 done = kit.wait_end(pid, 3.0)
-                items.append("after the master's close, nothing read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
+                items.append("S's exit after the master's close, nothing read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
             else:
                 n = read_dry(master)
                 done = kit.wait_end(pid, 2.0)
                 items.append(f"bytes then read from the master, of those the slave took: {n} of {queued}")
-                items.append("after that read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
+                items.append("S's exit after the master was read dry: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
     if not done and master is not None:
         t1 = time.monotonic()
         os.close(master)
         master = None
         skip_own = True
         done = kit.wait_end(pid, 3.0)
-        items.append("after the master's close: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
+        items.append("S's exit after the master's close: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
     if done:
         items.append(f"S's wait status: {kit.status(done[1])}")
     else:
         items.append(f"S at the end: {kit.reap(pid, 0.5)}")
     if held and not skip_own and (master is not None or case == "close-first"):
         where = "the master closed" if master is None else "the master open"
-        items.append(f"the top process's own slave descriptors after the exit, {where}, a write through the non-blocking one: {kit.write_text(own_nb)}")
-        items.append(f"tcgetattr on the other: {kit.ok(termios.tcgetattr, own)}")
+        items.append(f"after S's exit, {where}, a 1-byte write on the top process's own non-blocking slave descriptor: {kit.write_text(own_nb)}")
+        items.append(f"after S's exit, {where}, tcgetattr on the top process's own blocking slave descriptor: {kit.ok(termios.tcgetattr, own)}")
         before = kit.raw_fcntl(own, fcntl.F_GETFL)
-        items.append(f"F_GETFL on it: {kit.flags_text(before)}")
+        items.append(f"after S's exit, {where}, F_GETFL on that blocking descriptor: {kit.flags_text(before)}")
         if before[0] >= 0:
-            items.append(f"F_SETFL adding O_NONBLOCK: {kit.call_text(kit.raw_fcntl(own, fcntl.F_SETFL, before[0] | os.O_NONBLOCK))}")
-            items.append(f"F_GETFL after that: {kit.flags_text(kit.raw_fcntl(own, fcntl.F_GETFL))}")
+            items.append(f"after S's exit, {where}, F_SETFL adding O_NONBLOCK on that descriptor: {kit.call_text(kit.raw_fcntl(own, fcntl.F_SETFL, before[0] | os.O_NONBLOCK))}")
+            items.append(f"after S's exit, {where}, F_GETFL on that descriptor after that F_SETFL: {kit.flags_text(kit.raw_fcntl(own, fcntl.F_GETFL))}")
     for fd in (master, own, own_nb):
         if fd is not None:
             os.close(fd)

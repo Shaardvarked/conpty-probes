@@ -88,23 +88,20 @@ def run(case):
         return ["the processes did not get ready"]
     fgrp, clocal = info.split("\t")
     items = [f"the terminal's foreground group once the target is reaped: {fgrp}", f"CLOCAL on the terminal, as the leader read it back: {clocal}",
-             f"handlers that ran before anything was done, in the leader: {sig['leader'].take()}", f"in fg before anything was done: {sig['fg'].take()}",
-             f"in bg before anything was done: {sig['bg'].take()}"]
+             f"handlers that ran in the leader before anything was done: {sig['leader'].take()}", f"handlers that ran in fg before anything was done: {sig['fg'].take()}",
+             f"handlers that ran in bg before anything was done: {sig['bg'].take()}"]
 
     def close_master():
         os.close(master)
         kit.pause(1.0)
-        items.append(f"handlers that ran from the master's close to 1 s after it, in the leader: {sig['leader'].take()}")
-        items.append(f"in fg: {sig['fg'].take()}")
-        items.append(f"in bg: {sig['bg'].take()}")
+        items.extend([f"handlers that ran in {'the leader' if k == 'leader' else k} from the master's close to 1 s after it: {sig[k].take()}" for k in ("leader", "fg", "bg")])
 
     def end_leader():
         leave.open()
         items.append(f"the leader's wait status: {kit.reap(lpid, 5.0)}")
         kit.pause(1.0)
         sig["leader"].take()
-        items.append(f"handlers that ran from the leader's exit to 1 s after it, in fg: {sig['fg'].take()}")
-        items.append(f"in bg: {sig['bg'].take()}")
+        items.extend([f"handlers that ran in {k} from the leader's exit to 1 s after it: {sig[k].take()}" for k in ("fg", "bg")])
 
     for step in ((end_leader, close_master) if case == "exit-first" else (close_master, end_leader)):
         step()
