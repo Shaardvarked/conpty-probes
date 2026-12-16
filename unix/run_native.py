@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Builds and runs the probes on this machine and writes one text file per probe.
 
-  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse]
+  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|second]
 
 Darwin: the Python probes, darwin/holder_ioctl.c and c/pidreuse.c. Linux: the Python probes, the C probes of
 linux/ and c/pidreuse.c (through sudo when sudo asks for no password, so that it can set the next process
 number). Each probe runs in a session led by this program's child, with no controlling terminal. Nothing is
 installed, and nothing is written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only
-c/pidreuse.c is built and run."""
+c/pidreuse.c is built and run. With "second" the second batch is run and nothing else: py/kq_signal.py,
+kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, and on Darwin darwin/spawn.c.
+traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
+refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
+killed; one that SIGKILL does not end either is left, and the next probe starts."""
 import os
 import platform
 import subprocess
@@ -43,24 +47,56 @@ def system(out):
 
 def build(out, src, name, notes):
     exe = out / "bin" / name
-    r = subprocess.run(["cc", "-O2", "-o", str(exe), str(src)], capture_output=True, text=True)
+    r = subprocess.run(["cc", "-O2", "-Wno-deprecated-declarations", "-o", str(exe), str(src)], capture_output=True, text=True)
     if r.returncode != 0:
         notes.append(f"build of {name} failed: {r.stderr.strip()[:400]}")
         return None
     return exe
 
 
-def run(out, outfile, label, cmd, timeout):
+def run(out, outfile, label, cmd, timeout, env=None):
     with open(out / f"{outfile}.txt", "a") as f:
         f.write(f"##### {label}\n")
         f.flush()
         try:
-            r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, timeout=timeout)
-            f.write(f"##### exit {r.returncode}\n")
-        except subprocess.TimeoutExpired:
-            f.write(f"##### timeout after {timeout} s\n")
+            p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env)
         except OSError as e:
             f.write(f"##### not run: {e}\n")
+            return
+        try:
+            f.write(f"##### exit {p.wait(timeout=timeout)}\n")
+        except subprocess.TimeoutExpired:
+            p.kill()
+            try:
+                p.wait(timeout=10)
+                f.write(f"##### timeout after {timeout} s\n")
+            except subprocess.TimeoutExpired:
+                f.write(f"##### timeout after {timeout} s, and SIGKILL did not end it\n")
+
+
+def second(runs, out, notes, py):
+    """The second batch."""
+    darwin = os.uname().sysname == "Darwin"
+    for name in ("kq_signal", "kq_proc", "kq_tty", "proc_state"):
+        run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 900)
+    env = dict(os.environ)
+    if darwin:
+        exe = build(out, HERE / "darwin" / "attach.c", "attach", notes)
+        if exe:
+            r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
+            if r.returncode != 0:
+                notes.append(f"codesign of attach failed: {r.stderr.strip()[:300]}")
+            env["PROBE_ATTACH"] = str(exe)
+        notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
+    run(out, "traced", f"traced {runs}", py("traced.py", str(runs)), 900, env)
+    if darwin:
+        exe = build(out, HERE / "darwin" / "spawn.c", "spawn", notes)
+        if exe:
+            run(out, "spawn", f"spawn {runs}", [str(exe), str(runs)], 300)
+    sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
+    run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(os.getuid())), 300)
+    run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1500)
 
 
 def work(runs, out, only="all"):
@@ -72,7 +108,9 @@ def work(runs, out, only="all"):
     def py(name, *args):
         return [sys.executable, "-I", str(HERE / "py" / name), *args]
 
-    if only != "pidreuse":
+    if only == "second":
+        second(runs, out, notes, py)
+    elif only != "pidreuse":
         for variant in ("close-first", "exit-first"):
             for _ in range(runs):
                 run(out, "leader_exit_hup", f"leader_exit_hup {variant}", py("leader_exit_hup.py", variant), 120)
@@ -95,7 +133,7 @@ def work(runs, out, only="all"):
                     exes[name] = build(out, HERE / "linux" / f"{name}.c", name, notes)
                 for _ in range(runs if exes[name] else 0):
                     run(out, name, " ".join([name, *args]), [str(exes[name]), *args], 120)
-    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes)
+    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only != "second" else None
     if exe:
         sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
         run(out, "pidreuse", "pidreuse", (["sudo", "-n"] if sudo else []) + [str(exe)], 3300)
@@ -108,8 +146,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse"):
-        sys.exit(f"unknown choice {only!r}: all or pidreuse")
+    if only not in ("all", "pidreuse", "second"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse or second")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

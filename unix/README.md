@@ -9,6 +9,11 @@ of process numbers. They print what happened; they judge nothing.
 - `darwin/`: C, for Darwin.
 - `c/`: C, for both.
 - `run_native.py RUNS OUTDIR` builds and runs them on the machine it is started on.
+- `run_native.py RUNS OUTDIR second` runs the second batch alone: kqueue watches on processes, signals and terminal
+  descriptors (`py/kq_proc.py`, `kq_signal.py`, `kq_tty.py`), what the system answers about a process in each of its
+  states (`py/proc_state.py`), a traced child and a debugger's attach (`py/traced.py`, `darwin/attach.c`), a process
+  with other user ids (`py/refuse.py`), what the master's side does to a session (`py/tty_master.py`) and
+  `posix_spawn`'s attributes (`darwin/spawn.c`). These print one line a case a run; `py/kit.py` holds what they share.
 - `qemu.sh VERSION RUNS OUTDIR` boots a mainline kernel build in QEMU and runs the Linux probes in it.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.
