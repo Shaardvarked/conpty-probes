@@ -4,7 +4,7 @@
 #   sh unix/qemu.sh VERSION RUNS OUTDIR [WHAT]    VERSION as in https://kernel.ubuntu.com/mainline/ (v6.1, v7.4-rc7)
 #
 # WHAT: "sessid": only c/sessid.c runs in the guest. "python": only the Python probes of the first batch.
-# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. Any other word,
+# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
 # Needs gcc with a static libc, cpio, dpkg-deb, curl, ldd, python3, ps and qemu-system-x86_64. The kernel image is
@@ -36,6 +36,7 @@ for p in hup oldpgrp lastslave leader pidfdgrp leaderexit pidfdstate pidfdtrace;
 done
 gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
 gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
+gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
 SECOND="refuse tty_master master_end"
 python_lines() {      # one line of run.list for each probe named, each with the time run_native.py allows it
@@ -52,7 +53,7 @@ pidfdtrace_lines() {
         i=$((i + 1))
     done
 }
-if [ "$ONLY" != sessid ]; then      # this machine's python3 and ps, with what they load
+if [ "$ONLY" != sessid ] && [ "$ONLY" != facts ]; then      # this machine's python3 and ps, with what they load
     PYBIN=$(readlink -f "$(command -v python3)")
     PYLIB=$(python3 -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
     mkdir -p "$WORK/root/usr/bin" "$WORK/root/bin" "$WORK/root/etc" "$WORK/root/probes/py" "$WORK/root$(dirname "$PYLIB")"
@@ -77,6 +78,8 @@ elif [ "$ONLY" = python ]; then
     python_lines 1500 $FIRST > "$WORK/root/run.list"
 elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
+elif [ "$ONLY" = facts ]; then
+    echo "/probes/ptyfacts $RUNS" > "$WORK/root/run.list"
 elif [ "$ONLY" = pidfdstate ]; then
     i=1
     while [ "$i" -le "$RUNS" ]; do

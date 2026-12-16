@@ -64,7 +64,7 @@ jobs:
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "second", "followup", "third", "both"), probes
+          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "second", "followup", "third", "both"), probes
           print(f"probes={probes}")
           PY
 

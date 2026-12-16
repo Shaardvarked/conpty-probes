@@ -1,8 +1,9 @@
 #!/bin/sh
 # For a machine without Python: builds c/sessid.c and c/pidreuse.c, runs them, and writes OUTDIR/system.txt,
 # OUTDIR/sessid.txt and OUTDIR/pidreuse.txt in the layout unix/run_native.py uses.
-#   sh unix/run_pidreuse.sh OUTDIR [all|pidreuse|sessid [RUNS]]
-# "pidreuse" or "sessid" as the second word runs that probe alone; RUNS is for sessid (3 when not given).
+#   sh unix/run_pidreuse.sh OUTDIR [all|pidreuse|sessid|facts [RUNS]]
+# "pidreuse" or "sessid" as the second word runs that probe alone; RUNS is for sessid (3 when not given). "facts"
+# builds and runs c/ptyfacts.c alone, RUNS times, and writes OUTDIR/ptyfacts.txt.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$1
@@ -30,4 +31,11 @@ if [ "$only" = all ] || [ "$only" = pidreuse ]; then
     echo "build of pidreuse failed: $(head -c 400 "$out/build.err")" >> "$out/notes.txt"
   fi
 fi
-rm -f "$out/sessid.bin" "$out/pidreuse.bin" "$out/build.err"
+if [ "$only" = facts ]; then
+  if cc -O2 -o "$out/ptyfacts.bin" "$here/c/ptyfacts.c" 2> "$out/build.err"; then
+    { echo "##### ptyfacts $runs"; "$out/ptyfacts.bin" "$runs" 2>&1; echo "##### exit $?"; } > "$out/ptyfacts.txt"
+  else
+    echo "build of ptyfacts failed: $(head -c 400 "$out/build.err")" >> "$out/notes.txt"
+  fi
+fi
+rm -f "$out/sessid.bin" "$out/pidreuse.bin" "$out/ptyfacts.bin" "$out/build.err"
