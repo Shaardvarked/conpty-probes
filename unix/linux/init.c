@@ -1,8 +1,9 @@
 /* PID 1 for a kernel booted in QEMU with this program and the probes in its
  * initramfs. It mounts /proc, /dev and /dev/pts, sends output to the second
- * serial port, runs each line of /run.list as a command (in a session led by
- * a child of PID 1, as under a shell), and resets the machine, which ends
- * QEMU when it was started with -no-reboot. */
+ * serial port, runs each line of /run.list as a command, one after the other
+ * (all of them in one session, led by a child of PID 1 that has no
+ * controlling terminal), reaps the orphans they leave, and resets the
+ * machine, which ends QEMU when it was started with -no-reboot. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -37,8 +38,10 @@ int main(void)
 		dup2(fd, 1);
 		dup2(fd, 2);
 	}
+	if (fd > 2) close(fd);
 	int nul = open("/dev/null", O_RDONLY);
 	if (nul >= 0) dup2(nul, 0);
+	if (nul > 2) close(nul);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	uname(&u);
 	printf("== system: %s %s %s %s\n", u.sysname, u.release, u.version, u.machine);
@@ -48,7 +51,7 @@ int main(void)
 	if (sh == 0) {
 		char line[512];
 		setsid();
-		FILE *f = fopen("/run.list", "r");
+		FILE *f = fopen("/run.list", "re");
 		if (!f) printf("no /run.list: %s\n", strerror(errno));
 		while (f && fgets(line, sizeof line, f)) {
 			char *argv[16];
@@ -74,7 +77,10 @@ int main(void)
 		fflush(stdout);
 		_exit(0);
 	}
-	while (waitpid(sh, &st, 0) < 0 && errno == EINTR) ;
+	for (;;) {                               /* PID 1 reaps the orphans the probes leave, as they come */
+		pid_t w = waitpid(-1, &st, 0);
+		if (w == sh || (w < 0 && errno != EINTR)) break;
+	}
 	while (waitpid(-1, &st, WNOHANG) > 0) ;
 	fflush(stdout);
 	sync();

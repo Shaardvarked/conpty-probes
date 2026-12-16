@@ -1,180 +1,227 @@
 #!/usr/bin/env python3
-"""A process group with a stopped member loses its last connection to the
-rest of its session.  Does the group get SIGHUP and SIGCONT?  No terminal.
+"""A process group loses its last member whose parent is in another group of the same session. Is the group sent
+SIGHUP and SIGCONT? No terminal is involved.
 
-"ordinary": L leads a new session; T, L's child, leads group G; M, T's child,
-    is in G.  The parent stops M, then T exits (L reaps it).  G's only link to
-    its session was T's parent L.
-"xsess-A-exits": L leads a new session; A, L's child, leads group G; P, A's
-    child, is in G and forks M (in G); then P calls setsid(), so M's parent is
-    in another session from before the stop.  The parent stops M, then A exits.
-"xsess-P-then-A": as above, but first P (M's parent, in the other session)
-    exits; 1 s later A exits.
+  python3 -I orphaned_group.py RUNS [case ...]
 
-M catches SIGHUP and SIGCONT and logs them.  Every process this probe starts is
-ended by its exact pid at the end if alive.
+L leads a new session. M is the member the cases look at; it counts SIGHUP and SIGCONT unless the case says
+otherwise. The top process stops M with SIGSTOP (and waits until ps shows it stopped) before the step that takes
+the group's last such member away, and looks at M one second after that step.
+
+ordinary              T, L's child, leads a group; M is T's child in that group. T exits and L reaps it.
+ordinary-not-stopped  the same, but M is not stopped.
+ordinary-default      as ordinary, but M has SIGHUP and SIGCONT at their default actions.
+xsess-A-exits         A, L's child, leads a group; P is A's child in it and forks M (in the group); then P calls
+                      setsid, so M's parent is in another session. A exits and L reaps it.
+xsess-P-then-A        the same, but first P exits (A reaps it) and the top process looks at M a second later; then
+                      A exits.
+setpgid               K is L's child, in L's group; T, K's child, leads a group; M is T's child in that group. L
+                      exits and is reaped, so K's parent is outside the session. Then, with M stopped, K moves
+                      itself into T's group with setpgid: no member of the group has a parent in another group of
+                      the session any more, and no process has exited. K and T count SIGHUP and SIGCONT too.
+
+Each process says at its start which group and session it is in and who its parent is, as whose number each is.
+Every process is told to exit at the end, and any that ps still shows is sent SIGKILL by its number.
 """
-import errno
 import os
 import select
 import signal
-import subprocess
 import sys
-import time
 
-T0 = time.monotonic()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
 
-
-def stamp(fd, who, what):
-    try:
-        os.write(fd, ("%10.6f %-6s %s\n" % (time.monotonic() - T0, who, what)).encode())
-    except OSError:
-        pass
+CASES = ["ordinary", "ordinary-not-stopped", "ordinary-default", "xsess-A-exits", "xsess-P-then-A", "setpgid"]
+BOTH = (signal.SIGHUP, signal.SIGCONT)
 
 
-def ps_stat(pid):
-    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return r.stdout.strip() or "gone"
-
-
-def idle_reaping(cmd_fd):
-    """Wait for one byte on cmd_fd, reaping children meanwhile; then exit."""
+def serve(gate, log, who, kids):
+    """Waits until the gate is opened, reaping children meanwhile and saying whom."""
     while True:
-        r, _, _ = select.select([cmd_fd], [], [], 0.02)
+        r, _, _ = select.select([gate.r], [], [], 0.02)
         try:
-            while os.waitpid(-1, os.WNOHANG)[0] > 0:
-                pass
+            while True:
+                p, _ = os.waitpid(-1, os.WNOHANG)
+                if p <= 0:
+                    break
+                log.put(who, f"reaped {kids.get(p, 'another process')}")
         except ChildProcessError:
             pass
         if r:
-            os.read(cmd_fd, 1)
-            os._exit(0)
+            os.read(gate.r, 1)
+            return
 
 
-def member_m(log):
-    signal.signal(signal.SIGHUP, lambda s, f: stamp(log, "M", "got SIGHUP"))
-    signal.signal(signal.SIGCONT, lambda s, f: stamp(log, "M", "got SIGCONT"))
-    stamp(log, "M", "ready: pgrp %d, sid %d, parent %d" % (os.getpgrp(), os.getsid(0), os.getppid()))
-    while True:
-        time.sleep(0.01)
+def where(names):
+    """"in T's group, in L's session, its parent is T" for the calling process."""
+    return f"in {names.get(os.getpgrp(), 'another')} group, in {names.get(os.getsid(0), 'another')} session, its parent is {names.get(os.getppid(), 'another process').replace(chr(39) + 's', '')}"
 
 
-def run(scenario):
-    global T0
-    T0 = time.monotonic()
-    log_r, log_w = os.pipe()
-    pid_r, pid_w = os.pipe()
-    cmds = {k: os.pipe() for k in ("L", "X", "P")}  # X is T or A
-    ready_r, ready_w = os.pipe()
-    l = os.fork()
-    if l == 0:
-        os.setsid()
-        x = os.fork()
-        if x == 0:
-            os.setpgid(0, 0)
-            if scenario == "ordinary":
+def member(case, log, sig, names, done):
+    if case == "ordinary-default":
+        kit.unwatched(*BOTH)
+    else:
+        sig["M"].watch(*BOTH)
+    log.put("M", f"pid {os.getpid()}")
+    log.put("M", "start " + where(names))
+    done.wait(120)
+    os._exit(0)
+
+
+def session(case, log, sig, cmd, done):
+    """L and everything below it."""
+    os.setsid()
+    kit.unwatched()
+    names = {os.getpid(): "L's"}
+    log.put("L", f"pid {os.getpid()}")
+    if case == "setpgid":
+        k = os.fork()
+        if k == 0:
+            names[os.getpid()] = "K's"
+            sig["K"].watch(*BOTH)
+            t = os.fork()
+            if t == 0:
+                os.setpgid(0, 0)
+                names[os.getpid()] = "T's"
+                sig["T"].watch(*BOTH)
                 m = os.fork()
                 if m == 0:
-                    member_m(log_w)
-                os.write(pid_w, b"M %d\n" % m)
-            else:
-                p = os.fork()
-                if p == 0:
-                    m = os.fork()
-                    if m == 0:
-                        member_m(log_w)
-                    os.write(pid_w, b"M %d\n" % m)
-                    time.sleep(0.1)
-                    os.setsid()
-                    try:                                   # some systems refuse this for a process of another session
-                        where = "M is in pgrp %d" % os.getpgid(m)
-                    except OSError as e:
-                        where = "getpgid(M) fails with %s" % errno.errorcode.get(e.errno, str(e.errno))
-                    stamp(log_w, "P", "setsid done: sid %d; %s" % (os.getsid(0), where))
-                    os.write(ready_w, b"p")
-                    idle_reaping(cmds["P"][0])
-                os.write(pid_w, b"P %d\n" % p)
-            idle_reaping(cmds["X"][0])
-        os.setpgid(x, x)
-        os.write(pid_w, b"X %d\n" % x)
-        idle_reaping(cmds["L"][0])
-    pids = {"L": l}
-    want = {"X", "M"} | ({"P"} if scenario != "ordinary" else set())
-    buf = b""
-    while not want.issubset(pids):
-        buf += os.read(pid_r, 100)
-        *lines, buf = buf.split(b"\n")
-        for line in lines:
-            k, v = line.decode().split()
-            pids[k] = int(v)
-    if scenario != "ordinary":
-        os.read(ready_r, 1)
-    time.sleep(0.4)
-    m = pids["M"]
-    os.kill(m, signal.SIGSTOP)
-    time.sleep(0.2)
-    stamp(log_w, "parent", "stopped M %d: ps %s" % (m, ps_stat(m)))
-    xname = "T" if scenario == "ordinary" else "A"
-    if scenario == "xsess-P-then-A":
-        stamp(log_w, "parent", "tells P (M's parent, other session) to exit")
-        os.write(cmds["P"][1], b"x")
-        time.sleep(1.0)
-        stamp(log_w, "parent", "1 s later M: ps %s" % ps_stat(m))
-    stamp(log_w, "parent", "tells %s to exit" % xname)
-    os.write(cmds["X"][1], b"x")
-    time.sleep(1.0)
-    stamp(log_w, "parent", "1 s later M: ps %s" % ps_stat(m))
-    # clean up: M by SIGKILL, the rest by their own exit or SIGKILL
-    for k in ("M",):
-        if ps_stat(pids[k]) != "gone":
-            os.kill(pids[k], signal.SIGKILL)
-    if scenario != "ordinary":
+                    member(case, log, sig, names, done)
+                log.put("T", f"pid {os.getpid()}")
+                serve(cmd["T"], log, "T", {m: "M"})
+                os._exit(0)
+            os.setpgid(t, t)
+            log.put("K", f"pid {os.getpid()}")
+            serve(cmd["K"], log, "K", {t: "T"})
+            log.put("K", "before setpgid, its parent is L: " + ("yes" if os.getppid() in names and names[os.getppid()] == "L's" else "no"))
+            log.put("K", "setpgid " + kit.attempt(os.setpgid, 0, t))
+            log.put("K", "after " + where({**names, t: "T's"}))
+            serve(cmd["K2"], log, "K", {t: "T"})
+            os._exit(0)
+        serve(cmd["L"], log, "L", {k: "K"})
+        os._exit(0)
+    xname = "T" if case.startswith("ordinary") else "A"
+    x = os.fork()
+    if x == 0:
+        os.setpgid(0, 0)
+        kit.unwatched()
+        names[os.getpid()] = f"{xname}'s"
+        log.put(xname, f"pid {os.getpid()}")
+        if xname == "T":
+            m = os.fork()
+            if m == 0:
+                member(case, log, sig, names, done)
+            serve(cmd["X"], log, xname, {m: "M"})
+            os._exit(0)
+        p = os.fork()
+        if p == 0:
+            names[os.getpid()] = "P's"
+            m = os.fork()
+            if m == 0:
+                member(case, log, sig, names, done)
+            log.put("P", f"pid {os.getpid()}")
+            serve(cmd["P0"], log, "P", {m: "M"})           # until M has said where it is
+            os.setsid()
+            log.put("P", "setsid " + ("leads a session of its own" if os.getsid(0) == os.getpid() else "does not lead a session"))
+            log.put("P", "getpgid " + kit.group_text(lambda: os.getpgid(m), {k: v + " group" for k, v in names.items()}))
+            serve(cmd["P"], log, "P", {m: "M"})
+            os._exit(0)
+        serve(cmd["X"], log, xname, {p: "P"})
+        os._exit(0)
+    os.setpgid(x, x)
+    serve(cmd["L"], log, "L", {x: xname})
+    os._exit(0)
+
+
+def said(log, who, prefix, wait=5.0):
+    """The rest of the first record of `who` that starts with prefix; waits up to `wait` seconds for it."""
+    for _ in range(int(wait / 0.1)):
+        for _, w, what in log.read(0.1):
+            if w == who and what.startswith(prefix):
+                return what[len(prefix):].strip()
+    return None
+
+
+def run(case):
+    log = kit.Log()
+    sig = {k: kit.Signals() for k in ("M", "K", "T")}
+    cmd = {k: kit.Gate() for k in ("L", "X", "P0", "P", "K", "K2", "T")}
+    done = kit.Gate()
+    l = os.fork()
+    if l == 0:
         try:
-            os.write(cmds["P"][1], b"x")
-        except OSError:
-            pass
-    os.write(cmds["L"][1], b"x")
-    os.waitpid(l, 0)
-    time.sleep(0.3)
-    for k in sorted(pids):
-        if ps_stat(pids[k]) != "gone":
-            stamp(log_w, "parent", "%s %d still there: SIGKILL" % (k, pids[k]))
+            session(case, log, sig, cmd, done)
+        finally:
+            os._exit(1)
+    xname = "T" if case.startswith("ordinary") or case == "setpgid" else "A"
+    roles = ["M", xname] + (["P"] if case.startswith("xsess") else []) + (["K"] if case == "setpgid" else [])
+    pids = {k: said(log, k, "pid ") for k in roles}
+    start = said(log, "M", "start ")
+
+    def finish(items):
+        done.open(4)
+        for g in cmd.values():
             try:
-                os.kill(pids[k], signal.SIGKILL)
+                g.open()
             except OSError:
                 pass
-    os.close(log_w)
-    out = b""
-    while True:
-        ready, _, _ = select.select([log_r], [], [], 1.0)
-        if not ready:
-            break
-        chunk = os.read(log_r, 65536)
-        if not chunk:
-            break
-        out += chunk
-    for fd in [log_r, pid_r, pid_w, ready_r, ready_w] + [f for p in cmds.values() for f in p]:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    return sorted(out.decode().splitlines())
+        kit.reap(l, 3.0)
+        kit.pause(0.3)
+        kit.end_all([int(v) for v in pids.values() if v and kit.ps_state(int(v)) != "gone"])
+        for s in sig.values():
+            s.close()
+        log.close()
+        return items
+
+    if start is None or not all(pids.values()):
+        return finish(["the processes did not get ready"])
+    m = int(pids["M"])
+    items = [f"M at its start: {start}"]
+    if case.startswith("xsess"):
+        cmd["P0"].open()
+        items.append(f"P after its setsid: {said(log, 'P', 'setsid ') or 'no answer'}")
+        items.append(f"getpgid(M) from P then: {said(log, 'P', 'getpgid ') or 'no answer'}")
+    if case == "setpgid":
+        cmd["L"].open()
+        items.append(f"L's wait status: {kit.reap(l, 5.0)}")
+        kit.pause(0.3)
+        items.append(f"handlers that ran from L's exit to 0.3 s after it, in M: {sig['M'].take()}")
+        items += [f"in {k} in that time: {sig[k].take()}" for k in ("T", "K")]
+    if case != "ordinary-not-stopped":
+        os.kill(m, signal.SIGSTOP)
+        for _ in range(100):
+            if kit.ps_state(m).startswith("T"):
+                break
+            kit.pause(0.02)
+        items.append(f"ps for M after the top process's SIGSTOP: {kit.ps_state(m)}")
+    counted = case != "ordinary-default"
+    if counted:
+        sig["M"].take()
+
+    def look(after):
+        kit.pause(1.0)
+        if counted:
+            items.append(f"handlers that ran in M from {after} to 1 s after it: {sig['M'].take()}")
+        items.append(f"ps for M 1 s after {after}: {kit.ps_state(m)}")
+        items.append(f"pending signals of M then: {kit.ps_pending(m)}")
+
+    if case == "xsess-P-then-A":
+        cmd["P"].open()
+        items.append(f"A reaped P: {'yes' if said(log, 'A', 'reaped P', 3.0) is not None else 'not within 3 s'}")
+        look("P's exit")
+    if case == "setpgid":
+        cmd["K"].open()
+        items.append(f"K before its setpgid, its parent is L: {said(log, 'K', 'before setpgid, its parent is L: ') or 'no answer'}")
+        items.append(f"K's setpgid into T's group: {said(log, 'K', 'setpgid ') or 'no answer'}")
+        items.append(f"K after it: {said(log, 'K', 'after ') or 'no answer'}")
+        look("K's setpgid")
+        items += [f"handlers that ran in {k} in that second: {sig[k].take()}" for k in ("T", "K")]
+    else:
+        cmd["X"].open()
+        items.append(f"L reaped {xname}: {'yes' if said(log, 'L', f'reaped {xname}', 3.0) is not None else 'not within 3 s'}")
+        look(f"{xname}'s exit")
+    return finish(items)
 
 
-def kernel():
-    u = os.uname()
-    tags = [p[5:].split("/")[0] for p in u.version.replace(";", " ").split() if p.startswith("root:xnu")]
-    return " ".join([u.sysname, u.release, u.machine] + tags)
-
-
-def main():
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    scenarios = sys.argv[2:] or ["ordinary", "xsess-A-exits", "xsess-P-then-A"]
-    print("== orphaned_group", kernel())
-    for sc in scenarios:
-        for i in range(runs):
-            print("--- scenario %s run %d" % (sc, i + 1))
-            print("\n".join(run(sc)), flush=True)
-
-
-main()
+if __name__ == "__main__":
+    kit.main("orphaned_group", [(c, lambda c=c: run(c)) for c in CASES])

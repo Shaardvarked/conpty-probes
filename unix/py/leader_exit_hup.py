@@ -1,128 +1,118 @@
 #!/usr/bin/env python3
-"""Does a session leader's exit send SIGHUP to the terminal's foreground group
-on this kernel, after the master has been closed?
+"""Who is signalled when a session leader exits and when the master is closed, in either order.
 
-Layout: a "leader" leads the session and holds the
-slave as its controlling terminal; a "target" has its own group, which the
-leader makes the foreground group; the target leaves one child ("fg") in that
-group and exits, and the leader reaps it.  A second child ("bg") runs in a
-group of its own, in the background.  Both children hold the slave and catch
-SIGHUP.
+  python3 -I leader_exit_hup.py RUNS [case ...]
 
-Variant "close-first": the parent closes the master, and a second later tells
-the leader to exit.  Variant "exit-first": the other order.
+The top process holds the master of a pty. A leader leads a new session with the slave as its controlling terminal.
+A "target" process leads a group of its own, which the leader makes the terminal's foreground group; the target
+leaves one child, fg, in that group and exits, and the leader reaps it, so fg's group has no member whose parent is
+in the session. A second child of the leader, bg, runs in a background group of its own. fg and bg hold the slave.
+The leader, fg and bg count SIGHUP and SIGCONT; none of them is stopped.
 
-Each line of output: seconds since the start, who, what.
+exit-first           the leader exits (by _exit) and is reaped; a second later the top process closes the master.
+close-first          the top process closes the master; a second later the leader exits.
+close-first-clocal   as close-first, but the leader set CLOCAL on the terminal first (and read it back).
 """
-import fcntl
 import os
-import select
 import signal
 import sys
 import termios
-import time
 
-T0 = time.monotonic()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
 
-
-def stamp(fd, who, what):
-    os.write(fd, ("%7.3f %-7s %s\n" % (time.monotonic() - T0, who, what)).encode())
-
-
-def holder(name, log, slave, seconds):
-    signal.signal(signal.SIGHUP, lambda s, f: stamp(log, name, "got SIGHUP"))
-    signal.signal(signal.SIGCONT, lambda s, f: stamp(log, name, "got SIGCONT"))
-    stamp(log, name, "ready, pgrp %d" % os.getpgrp())
-    end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        time.sleep(0.05)
-    try:
-        os.write(slave, b"x")
-        stamp(log, name, "write to the terminal: ok")
-    except OSError as e:
-        stamp(log, name, "write to the terminal: errno %d" % e.errno)
-    os._exit(0)
+CASES = ["exit-first", "close-first", "close-first-clocal"]
+BOTH = (signal.SIGHUP, signal.SIGCONT)
 
 
-def leader(log, slave, cmd_r):
-    os.setsid()
-    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-    signal.signal(signal.SIGHUP, lambda s, f: stamp(log, "leader", "got SIGHUP"))
+def leader(case, master, slave, sig, ready, leave, done, info_w):
+    os.close(master)
+    kit.take_terminal(slave)
+    sig["leader"].watch(*BOTH)
     signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-    go_r, go_w = os.pipe()
-
+    if case.endswith("clocal"):
+        a = termios.tcgetattr(slave)
+        a[2] |= termios.CLOCAL
+        termios.tcsetattr(slave, termios.TCSANOW, a)
+    go = kit.Gate()
     bg = os.fork()
     if bg == 0:
         os.setpgid(0, 0)
-        os.close(cmd_r)
-        holder("bg", log, slave, 4.0)
+        sig["bg"].watch(*BOTH)
+        ready.open()
+        done.wait(120)
+        os._exit(0)
     os.setpgid(bg, bg)
-
     target = os.fork()
     if target == 0:
         os.setpgid(0, 0)
-        os.close(cmd_r)
-        os.read(go_r, 1)
+        go.wait(30)
         if os.fork() == 0:
-            holder("fg", log, slave, 4.0)
+            sig["fg"].watch(*BOTH)
+            ready.open()
+            done.wait(120)
         os._exit(0)
     os.setpgid(target, target)
     os.tcsetpgrp(slave, target)
-    os.write(go_w, b"g")
+    go.open()
     os.waitpid(target, 0)
-    stamp(log, "leader", "target reaped; foreground group is %d" % os.tcgetpgrp(slave))
-    os.read(cmd_r, 1)
-    stamp(log, "leader", "exits now")
+    fgrp = "the group fg is in" if os.tcgetpgrp(slave) == target else "another group"
+    clocal = "set" if termios.tcgetattr(slave)[2] & termios.CLOCAL else "clear"
+    os.write(info_w, f"{fgrp}\t{clocal}".encode())
+    leave.wait(120)
     os._exit(0)
 
 
-def kernel():
-    u = os.uname()
-    tags = [p[5:].split("/")[0] for p in u.version.replace(";", " ").split() if p.startswith("root:xnu")]
-    return " ".join([u.sysname, u.release, u.machine] + tags)
-
-
-def main():
-    variant = sys.argv[1]
+def run(case):
     master, slave = os.openpty()
-    log_r, log_w = os.pipe()
-    cmd_r, cmd_w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(master)
-        os.close(cmd_w)
-        os.close(log_r)
-        leader(log_w, slave, cmd_r)
+    sig = {k: kit.Signals() for k in ("leader", "fg", "bg")}
+    ready, leave, done = kit.Gate(), kit.Gate(), kit.Gate()
+    info_r, info_w = os.pipe()
+    lpid = os.fork()
+    if lpid == 0:
+        try:
+            os.close(info_r)
+            leader(case, master, slave, sig, ready, leave, done, info_w)
+        finally:
+            os._exit(1)
     os.close(slave)
-    os.close(cmd_r)
-    time.sleep(0.8)
-    if variant == "close-first":
-        stamp(log_w, "parent", "closes the master")
+    os.close(info_w)
+    up = ready.wait(20) and ready.wait(20)
+    info = os.read(info_r, 200).decode() if up and kit.select.select([info_r], [], [], 20)[0] else ""
+    os.close(info_r)
+    if "\t" not in info:
+        done.open(4)
+        kit.end_all([lpid])
+        kit.reap(lpid, 2.0)
         os.close(master)
-        time.sleep(1.0)
-        stamp(log_w, "parent", "tells the leader to exit")
-        os.write(cmd_w, b"x")
-    else:
-        stamp(log_w, "parent", "tells the leader to exit")
-        os.write(cmd_w, b"x")
-        time.sleep(1.0)
-        stamp(log_w, "parent", "closes the master")
+        return ["the processes did not get ready"]
+    fgrp, clocal = info.split("\t")
+    items = [f"the terminal's foreground group once the target is reaped: {fgrp}", f"CLOCAL on the terminal, as the leader read it back: {clocal}",
+             f"handlers that ran before anything was done, in the leader: {sig['leader'].take()}", f"in fg before anything was done: {sig['fg'].take()}",
+             f"in bg before anything was done: {sig['bg'].take()}"]
+
+    def close_master():
         os.close(master)
-    os.waitpid(pid, 0)
-    stamp(log_w, "parent", "leader reaped")
-    os.close(log_w)
-    out = b""
-    while True:
-        ready, _, _ = select.select([log_r], [], [], 8.0)
-        if not ready:
-            break
-        chunk = os.read(log_r, 65536)
-        if not chunk:
-            break
-        out += chunk
-    lines = sorted(out.decode().splitlines())
-    print("== leader_exit_hup %s, %s" % (variant, kernel()))
-    print("\n".join(lines))
+        kit.pause(1.0)
+        items.append(f"handlers that ran from the master's close to 1 s after it, in the leader: {sig['leader'].take()}")
+        items.append(f"in fg: {sig['fg'].take()}")
+        items.append(f"in bg: {sig['bg'].take()}")
+
+    def end_leader():
+        leave.open()
+        items.append(f"the leader's wait status: {kit.reap(lpid, 5.0)}")
+        kit.pause(1.0)
+        sig["leader"].take()
+        items.append(f"handlers that ran from the leader's exit to 1 s after it, in fg: {sig['fg'].take()}")
+        items.append(f"in bg: {sig['bg'].take()}")
+
+    for step in ((end_leader, close_master) if case == "exit-first" else (close_master, end_leader)):
+        step()
+    done.open(4)
+    for s in sig.values():
+        s.close()
+    return items
 
 
-main()
+if __name__ == "__main__":
+    kit.main("leader_exit_hup", [(c, lambda c=c: run(c)) for c in CASES])

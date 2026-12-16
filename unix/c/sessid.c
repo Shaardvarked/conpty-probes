@@ -9,14 +9,17 @@
  * Cases (one line each, in this order, for every run):
  *   leader-alive   S lives.
  *   leader-exited  O has told S to exit; S called _exit(0) and O has not waited for it. O knows of the exit by the
- *                  end of file on a pipe whose only write end S held, and asks 0.2 s after that.
- *   leader-reaped  O has reaped S (the line gives S's wait status).
+ *                  end of file on a pipe whose only write end S held; where the probe was built with waitid it
+ *                  then waits until waitid with WNOWAIT says S can be reaped; and it asks 0.2 s after that. The
+ *                  first item says which of the two showed the exit.
+ *   leader-reaped  O has reaped S (the first item gives S's wait status).
  * Items: what each call returned. A returned number is printed as the process whose number it is ("S's number",
- * "Q's number", "W's number", "O's number"), any other as "another number"; a failed call as its errno's name.
- * "no answer in 5 s" means that Q or W did not write its line.
+ * "Q's number", "W's number", "O's number"), 0 as "0", any other as "another number"; a failed call as its
+ * errno's name. "no answer in 5 s" means that Q or W did not write its line in that time, "its pipe was closed"
+ * that it had ended.
  *
- * Q and W end when O closes the pipes it asks them through, or by themselves after 60 s; O signals no process
- * except with signal 0.
+ * Q and W end when O closes the pipes it asks them through, or by themselves after 60 s, and are left for the
+ * system to reap; O signals no process except with signal 0.
  * usage: sessid [RUNS] */
 #include <errno.h>
 #include <poll.h>
@@ -26,6 +29,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static pid_t O, S, Q, W;
@@ -47,6 +51,7 @@ static const char *ename(int e)
 static const char *who(long v)
 {
 	if (v == -1) return ename(errno);
+	if (v == 0) return "0";
 	if (v == S) return "S's number";
 	if (v == Q) return "Q's number";
 	if (v == W) return "W's number";
@@ -57,7 +62,7 @@ static const char *who(long v)
 /* Q's and W's part: one line for each byte O sends, until O closes its end. */
 static void member(int is_q, int cmd, int res)
 {
-	char c, line[400], a[40], b[40], d[40];
+	char c, line[400], a[40], b[40], d[40], e[40];
 	alarm(60);
 	while (read(cmd, &c, 1) == 1) {
 		int n;
@@ -70,7 +75,8 @@ static void member(int is_q, int cmd, int res)
 			snprintf(a, sizeof a, "%s", who(getsid(Q)));
 			snprintf(b, sizeof b, "%s", who(getpgid(Q)));
 			snprintf(d, sizeof d, "%s", who(getsid(0)));
-			n = snprintf(line, sizeof line, "W getsid(Q): %s; W getpgid(Q): %s; W getsid(0): %s\n", a, b, d);
+			snprintf(e, sizeof e, "%s", who(getpgid(0)));
+			n = snprintf(line, sizeof line, "W getsid(Q): %s; W getpgid(Q): %s; W getsid(0): %s; W getpgid(0): %s\n", a, b, d, e);
 		}
 		if (write(res, line, (size_t)n) != n)
 			break;
@@ -83,14 +89,25 @@ static void ask(int cmd, int res, const char *name, char *out, size_t size)
 {
 	size_t n = 0;
 	struct pollfd p = { res, POLLIN, 0 };
+	struct timespec t0, t;
 	if (write(cmd, "a", 1) != 1) {
 		snprintf(out, size, "%s: could not be asked (%s)", name, ename(errno));
 		return;
 	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	while (n + 1 < size) {
 		char c;
-		if (poll(&p, 1, 5000) <= 0 || read(res, &c, 1) != 1) {
+		long left;
+		ssize_t r;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		left = 5000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000);
+		if (left <= 0 || poll(&p, 1, (int)left) <= 0) {
 			snprintf(out, size, "%s: no answer in 5 s", name);
+			return;
+		}
+		r = read(res, &c, 1);
+		if (r != 1) {
+			snprintf(out, size, "%s: its pipe was closed", name);
 			return;
 		}
 		if (c == '\n')
@@ -112,7 +129,7 @@ static void line(const char *what, int run, int cq, int rq, int cw, int rw, cons
 	snprintf(k, sizeof k, "%s", r == 0 ? "0" : ename(errno));
 	r = kill(-S, 0);
 	snprintf(g, sizeof g, "%s", r == 0 ? "0" : ename(errno));
-	printf("sessid %s run %d: %sO kill(S, 0): %s; O kill(-S, 0): %s; %s; %s; O getsid(Q): %s; O getpgid(Q): %s\n",
+	printf("%s run %d: %sO kill(S, 0): %s; O kill(-S, 0): %s; %s; %s; O getsid(Q): %s; O getpgid(Q): %s\n",
 	       what, run, extra, k, g, q, w, a, b);
 	fflush(stdout);
 }
@@ -128,7 +145,7 @@ static void pipe_or_die(int fd[2])
 static void one(int run)
 {
 	int to_s[2], gone[2], pids[2], cq[2], rq[2], cw[2], rw[2], status = 0;
-	char c, extra[80];
+	char c, extra[160];
 	struct pollfd p;
 	pid_t got[2];
 
@@ -174,7 +191,7 @@ static void one(int run)
 	close(to_s[0]); close(gone[1]); close(pids[1]);
 	close(cq[0]); close(rq[1]); close(cw[0]); close(rw[1]);
 	if (read(pids[0], got, sizeof got) != sizeof got) {
-		printf("sessid set-up run %d: S did not report its children\n", run);
+		printf("leader-alive run %d: S did not report its children\n", run);
 		close(to_s[1]);
 		waitpid(S, &status, 0);
 		goto out;
@@ -188,16 +205,31 @@ static void one(int run)
 		perror("write");
 	p.fd = gone[0]; p.events = POLLIN; p.revents = 0;
 	if (poll(&p, 1, 5000) <= 0 || read(gone[0], &c, 1) != 0) {
-		printf("sessid leader-exited run %d: S's exit was not seen in 5 s\n", run);
+		printf("leader-exited run %d: S's exit was not seen in 5 s\n", run);
 	} else {
+		const char *how = "the end of file on its pipe";
+#ifdef HAVE_WAITID
+		int i;
+		how = "the end of file on its pipe, waitid not having said so in 2 s";
+		for (i = 0; i < 1000; i++) {
+			siginfo_t si;
+			memset(&si, 0, sizeof si);
+			if (waitid(P_PID, (id_t)S, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == S) {
+				how = "waitid with WNOWAIT";
+				break;
+			}
+			usleep(2000);
+		}
+#endif
 		usleep(200 * 1000);
-		line("leader-exited", run, cq[1], rq[0], cw[1], rw[0], "");
+		snprintf(extra, sizeof extra, "S has exited and is not reaped, shown by: %s; ", how);
+		line("leader-exited", run, cq[1], rq[0], cw[1], rw[0], extra);
 	}
 
 	if (waitpid(S, &status, 0) == S && WIFEXITED(status))
-		snprintf(extra, sizeof extra, "S reaped: exit %d; ", WEXITSTATUS(status));
+		snprintf(extra, sizeof extra, "S's wait status: exited %d; ", WEXITSTATUS(status));
 	else
-		snprintf(extra, sizeof extra, "S reaped: status 0x%x; ", status);
+		snprintf(extra, sizeof extra, "S's wait status: status 0x%x; ", status);
 	line("leader-reaped", run, cq[1], rq[0], cw[1], rw[0], extra);
 out:
 	close(to_s[1]); close(gone[0]); close(pids[0]);
@@ -210,10 +242,15 @@ int main(int argc, char **argv)
 	int runs = argc > 1 ? atoi(argv[1]) : 1, i;
 	O = getpid();
 	signal(SIGPIPE, SIG_IGN);
-	printf("== sessid probe; O leads its session: %s; O leads its group: %s\n",
-	       getsid(0) == O ? "yes" : "no", getpgrp() == O ? "yes" : "no");
+	printf("== sessid; O leads its session: %s; O leads its group: %s; built with waitid: %s\n",
+	       getsid(0) == O ? "yes" : "no", getpgrp() == O ? "yes" : "no",
+#ifdef HAVE_WAITID
+	       "yes"
+#else
+	       "no"
+#endif
+	       );
 	for (i = 1; i <= runs; i++)
 		one(i);
-	printf("== done\n");
 	return 0;
 }

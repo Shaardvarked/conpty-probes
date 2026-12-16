@@ -1,56 +1,62 @@
-/* kernel/sys.c: can a session leader stop being one, or leave its group?
- * L: setsid() then tries setsid(), setpgid(0,0), setpgid(0, pgid of a sibling
- * group in its session). O (L's parent, another session) tries setpgid(L, L)
- * and setpgid(L, O's pgid). A third process T (not L's parent) tries setpgid(L, L). */
+/* Can a session leader stop leading its session or its group through setsid or setpgid (Linux)?
+ * usage: leader RUN
+ *
+ * O (the owner) forks L, which calls setsid; K is L's child and leads a group of its own in L's session. N is
+ * another child of O that leads nothing and stays in O's session. L tries setsid again, setpgid(0, 0), and
+ * setpgid into K's group. O, L's parent, tries setpgid(L, L) and setpgid(L, O's own group), and, for comparison,
+ * setpgid(N, N). X, a child of O and so no parent of L or of N, tries setpgid(L, L) and setpgid(N, N). */
 #include "common.h"
 
-static void r(const char *what, int v)
+int main(int argc, char **argv)
 {
-	recf("%s -> %d %s", what, v, v < 0 ? strerrorname_np(errno) : "");
-}
-
-int main(void)
-{
+	const char *run = argc > 1 ? argv[1] : "1";
 	owner_init();
-	printf("== leader probe, owner pid %d pgid %d\n", getpid(), getpgid(0));
+	pid_t N = fork();
+	if (N == 0) { role = "N"; idle(); }
+	track(N);
 	pid_t L = fork();
 	if (L == 0) {
 		role = "L";
 		close(rep_r);
-		r("setsid() first", setsid());
+		recf("a %s", res(setsid()));
 		pid_t k = fork();
-		if (k == 0) { role = "K"; setpgid(0, 0); for (;;) pause(); }
+		if (k == 0) { role = "K"; setpgid(0, 0); idle(); }
 		setpgid(k, k);
-		msleep(50);
-		r("setsid() again", setsid());
-		r("setpgid(0, 0)", setpgid(0, 0));
-		char b[64]; snprintf(b, sizeof b, "setpgid(0, %d) (child K's group, same session)", k);
-		r(b, setpgid(0, k));
-		recf("still sid=%d pgid=%d pid=%d", getsid(0), getpgid(0), getpid());
-		recf("ready K=%d", k);
-		for (;;) pause();
+		recf("b %s", res(setsid()));
+		recf("c %s", res(setpgid(0, 0)));
+		recf("d %s", res(setpgid(0, k)));
+		recf("e %s", getsid(0) == getpid() && getpgid(0) == getpid() ? "yes" : "no");
+		recf("ready %d", k);
+		idle();
 	}
 	track(L);
 	pid_t K = 0;
-	if (!wait_for("ready K=", 3000)) { pid_t a[] = { L }; cleanup(a, 1); return 1; }
-	sscanf(strstr(lastline, "ready K="), "ready K=%d", &K);
+	const char *rdy = said("L", "ready ", 0, 4000);
+	if (!rdy) { item("L did not get ready"); pid_t a[] = { L, N }; cleanup(a, 2); finish("leader", run); return 1; }
+	sscanf(rdy, "%d", &K);
 	track(K);
-	errno = 0; int v = setpgid(L, L);
-	printf("   O: setpgid(L=%d, L) -> %d %s\n", L, v, v < 0 ? strerrorname_np(errno) : "");
-	errno = 0; v = setpgid(L, getpgid(0));
-	printf("   O: setpgid(L, O's pgid %d) -> %d %s\n", getpgid(0), v, v < 0 ? strerrorname_np(errno) : "");
-	pid_t T = fork();
-	track(T);
-	if (T == 0) {
-		role = "T";
-		errno = 0; int x = setpgid(L, L);
-		recf("third party: setpgid(L, L) -> %d %s", x, x < 0 ? strerrorname_np(errno) : "");
+	item("L's first setsid: %s", or_none(said("L", "a ", 0, 0)));
+	item("L's second setsid: %s", or_none(said("L", "b ", 0, 0)));
+	item("setpgid(0, 0) by L: %s", or_none(said("L", "c ", 0, 0)));
+	item("setpgid(0, K's group) by L: %s", or_none(said("L", "d ", 0, 0)));
+	item("L still leads its session and its group after those calls: %s", or_none(said("L", "e ", 0, 0)));
+	item("setpgid(L, L) by O, L's parent: %s", res(setpgid(L, L)));
+	item("setpgid(L, O's group) by O: %s", res(setpgid(L, getpgid(0))));
+	item("setpgid(N, N) by O, N's parent: %s", res(setpgid(N, N)));
+	pid_t X = fork();
+	if (X == 0) {
+		role = "X";
+		recf("f %s", res(setpgid(L, L)));
+		recf("g %s", res(setpgid(N, N)));
+		rec("done");
 		_exit(0);
 	}
-	{ int st; waitpid(T, &st, 0); untrack(T); }
-	drain(200);
-	pid_t all[] = { L, K };
-	cleanup(all, 2);
-	printf("== done\n");
+	track(X);
+	said("X", "done", 0, 3000);
+	item("setpgid(L, L) by X, not L's parent: %s", or_none(said("X", "f ", 0, 0)));
+	item("setpgid(N, N) by X, not N's parent: %s", or_none(said("X", "g ", 0, 0)));
+	pid_t all[] = { L, K, N, X };
+	cleanup(all, 4);
+	finish("leader", run);
 	return 0;
 }

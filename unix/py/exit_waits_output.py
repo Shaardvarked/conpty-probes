@@ -1,67 +1,63 @@
 #!/usr/bin/env python3
-"""Does a session leader's exit wait in
-ttywait() while the PTY master is open and output is queued but unread?
+"""Does a session leader's exit wait for output that the master's side has not read?
 
-The parent holds the master.  The child S leads a new session with the slave as
-its controlling terminal, fills the output queue with non-blocking writes, and
-exits when told.
+  python3 -I exit_waits_output.py RUNS [case ...]
 
-variant "open-unread": the master stays open and unread; after 1.5 s the parent
-  looks (waitpid, ps, kill(-pgid, 0), kill(pid, 0), and the same through the raw
-  syscall with posix=0), then reads the master dry, and times the exit's end.
-variant "close-first": the parent closes the master before S exits.
-variant "no-output":   S queues nothing; the master stays open (control).
-In all but "open-unread-noholder" the parent also keeps its own slave descriptor
-open, so that S's close of its own is not the slave's last close.
+The top process holds the master of a pty and does not read it unless a case says so. A child S leads a new session
+with the slave as its controlling terminal and ignores SIGHUP. In every case but "no-output" S fills the slave's
+output: it sets O_NONBLOCK on its slave descriptor, writes 256 bytes at a time until a write would block, and then
+clears O_NONBLOCK again (in the two "nonblocking" cases it leaves it set). The terminal keeps the settings it was
+opened with. S then exits, by _exit, when the top process says so, and the top process looks every 2 ms for the
+moment S can be reaped. S's descriptor and the top process's are separate opens of the slave.
 
-No run can leave S stuck: in "open-unread" the parent drains the master, which
-empties the queue that ttywait waits on, and closes it as a second resort.
+"held" cases: the top process holds the slave too, through two opens of its own (one of them non-blocking) made
+before S exits, so S's close is not the slave's last close. "last" cases: S's descriptor is the only open of the
+slave.
+
+no-output                 held; S writes nothing.
+close-first               held; the top process closes the master 0.2 s before S exits.
+unread-held               held. If the exit is not done after 1.5 s the top process looks at S (ps, kill with signal
+                          0 at S and at its group, kill with SIGCONT at the group, and on Darwin the kill system call
+                          with its third argument 0), then reads the master until it is empty and times the rest.
+unread-held-nonblocking   the same, S's descriptor left non-blocking.
+unread-held-8s            as unread-held, but the top process waits 8 s before it reads.
+unread-held-then-close    as unread-held, but instead of reading the top process closes the master.
+unread-last               as unread-held, S's descriptor the only open of the slave.
+unread-last-nonblocking   the same, S's descriptor left non-blocking.
+unread-last-devtty        as unread-last; S opened /dev/tty once and closed it again before writing.
+unread-last-slow-reader   as unread-last, but from the exit on the top process reads 64 bytes of the master every
+                          0.25 s, for 6 s at most, then reads the rest.
+unread-last-then-close    as unread-last, but instead of reading the top process closes the master.
+
+After the exit, in the held cases, the top process tries its own slave descriptors: a 1-byte write through the
+non-blocking one, and tcgetattr, F_GETFL, F_SETFL adding O_NONBLOCK and F_GETFL again on the other. It does that
+with the master still open, except in close-first; a case that had to close the master to end the exit skips it.
+A run that cannot end S's exit says so, sends S SIGKILL and goes on.
 """
-import ctypes
-import errno
 import fcntl
 import os
 import select
 import signal
-import subprocess
 import sys
 import termios
 import time
 
-if sys.platform == "darwin":
-    LIBC = ctypes.CDLL(None, use_errno=True)
-    LIBC.syscall.argtypes = [ctypes.c_int]   # the rest are variadic
-    LIBC.syscall.restype = ctypes.c_int
-SYS_KILL = 37  # Darwin's number; the raw call is made on Darwin only
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
+
+CASES = ["no-output", "close-first", "unread-held", "unread-held-nonblocking", "unread-held-8s", "unread-held-then-close", "unread-last",
+         "unread-last-nonblocking", "unread-last-devtty", "unread-last-slow-reader", "unread-last-then-close"]
 
 
-def raw_kill(pid, sig, posix):
-    if sys.platform != "darwin":
-        return "n/a"
-    ctypes.set_errno(0)
-    rc = LIBC.syscall(SYS_KILL, ctypes.c_int(pid), ctypes.c_int(sig), ctypes.c_int(posix))
-    return 0 if rc == 0 else errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
-
-
-def libc_kill(pid, sig):
-    try:
-        os.kill(pid, sig)
-        return 0
-    except OSError as e:
-        return errno.errorcode.get(e.errno, str(e.errno))
-
-
-def ps_stat(pid):
-    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return r.stdout.strip() or "-"
-
-
-def child(slave, cmd_r, rep_w, fill):
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # the master's close must not end S
-    os.setsid()
-    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+def leader(case, master, slave, rep_w, go):
+    os.close(master)
+    kit.unwatched()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    kit.take_terminal(slave)
+    if case.endswith("devtty"):
+        os.close(os.open("/dev/tty", os.O_RDWR))
     n = 0
-    if fill:
+    if case != "no-output":
         fl = fcntl.fcntl(slave, fcntl.F_GETFL)
         fcntl.fcntl(slave, fcntl.F_SETFL, fl | os.O_NONBLOCK)
         while True:
@@ -69,112 +65,151 @@ def child(slave, cmd_r, rep_w, fill):
                 n += os.write(slave, b"x" * 256)
             except BlockingIOError:
                 break
-    os.write(rep_w, b"%d\n" % n)
-    os.read(cmd_r, 1)
+        if not case.endswith("nonblocking"):
+            fcntl.fcntl(slave, fcntl.F_SETFL, fl)
+    os.write(rep_w, f"{n}\t{kit.flags_text(kit.raw_fcntl(slave, fcntl.F_GETFL))}".encode())
+    go.wait(120)
     os._exit(0)
 
 
-def wait_end(pid, timeout):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        got, _ = os.waitpid(pid, os.WNOHANG)
-        if got == pid:
-            return time.monotonic() - t0
-        time.sleep(0.002)
-    return None
-
-
-def drain_master(master):
-    fl = fcntl.fcntl(master, fcntl.F_GETFL)
-    fcntl.fcntl(master, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+def read_dry(master):
+    os.set_blocking(master, False)
     total = 0
     while True:
         try:
             chunk = os.read(master, 65536)
-        except BlockingIOError:
+        except OSError:
             break
-        except OSError as e:
-            return total, errno.errorcode.get(e.errno)
         if not chunk:
             break
         total += len(chunk)
-    return total, None
+    return total
 
 
-def run(variant):
-    hold = not variant.endswith("-noholder")
+def slow_reader(master, pid, limit):
+    """Reads 64 bytes of the master every 0.25 s until S can be reaped or limit seconds passed: (seconds or None, wait status, bytes read)."""
+    os.set_blocking(master, False)
+    t0 = time.monotonic()
+    nread, due = 0, t0 + 0.25
+    while True:
+        got, st = os.waitpid(pid, os.WNOHANG)
+        now = time.monotonic()
+        if got == pid:
+            return now - t0, st, nread
+        if now - t0 >= limit:
+            return None, None, nread
+        if now >= due:
+            try:
+                nread += len(os.read(master, 64))
+            except OSError:
+                pass
+            due += 0.25
+        time.sleep(0.002)
+
+
+def run(case):
+    held = not case.startswith("unread-last")
     master, slave = os.openpty()
-    cmd_r, cmd_w = os.pipe()
+    name = os.ttyname(slave)
     rep_r, rep_w = os.pipe()
+    go = kit.Gate()
     pid = os.fork()
     if pid == 0:
-        os.close(master)
-        os.close(cmd_w)
         os.close(rep_r)
-        child(slave, cmd_r, rep_w, variant != "no-output")
-    if not hold:
-        os.close(slave)
-        slave = None
-    os.close(cmd_r)
+        try:
+            leader(case, master, slave, rep_w, go)
+        finally:
+            os._exit(1)
     os.close(rep_w)
-    queued = int(os.read(rep_r, 64).decode().strip())
-    out = ["queued %d bytes" % queued]
-    if variant == "close-first":
+    own = own_nb = None
+    if held:
+        own = os.open(name, os.O_RDWR | os.O_NOCTTY)
+        own_nb = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    os.close(slave)
+    text = os.read(rep_r, 200).decode() if select.select([rep_r], [], [], 30)[0] else ""
+    os.close(rep_r)
+    items = []
+    if "\t" not in text:
+        kit.end_all([pid])
+        kit.reap(pid, 2.0)
+        for fd in (master, own, own_nb):
+            if fd is not None:
+                os.close(fd)
+        return ["S did not get ready"]
+    queued, state = text.split("\t")
+    queued = int(queued)
+    if case != "no-output":
+        items.append(f"bytes the slave took in 256-byte writes before one would block: {queued}")
+    items.append(f"S's slave descriptor as S exits: {state}")
+    if case == "close-first":
         os.close(master)
         master = None
-        out.append("master closed")
         time.sleep(0.2)
-    os.write(cmd_w, b"x")
-    took = wait_end(pid, 1.5)
-    if took is not None:
-        out.append("exit done in %.3fs" % took)
-    else:
-        out.append("exit NOT done after 1.5s (ps %s)" % ps_stat(pid))
-        out.append("kill(-pgid,0)=%s kill(pid,0)=%s kill(-pgid,SIGCONT)=%s raw posix=0: kill(-pgid,0)=%s kill(pid,0)=%s"
-                   % (libc_kill(-pid, 0), libc_kill(pid, 0), libc_kill(-pid, signal.SIGCONT),
-                      raw_kill(-pid, 0, 0), raw_kill(pid, 0, 0)))
-        t0 = time.monotonic()
-        n, err = drain_master(master)
-        took = wait_end(pid, 2.0)
+    go.open()
+    skip_own = False
+    if case.endswith("slow-reader"):
+        took, st, nread = slow_reader(master, pid, 6.0)
         if took is not None:
-            out.append("after reading %d bytes from the master: exit done %.3fs later" % (n, time.monotonic() - t0))
+            items.append(f"the exit, the master read 64 bytes every 0.25 s: done in {took:.3f} s")
+            items.append(f"bytes read from the master by then, of those the slave took: {nread} of {queued}")
+            done = (took, st)
         else:
-            out.append("after reading %d bytes: still not done; closing the master" % n)
-            os.close(master)
-            master = None
-            took = wait_end(pid, 3.0)
-            out.append("after close: %s" % ("done" if took is not None else "STILL NOT DONE"))
-    if master is not None:
+            items.append("the exit, the master read 64 bytes every 0.25 s: not done after 6 s")
+            items.append(f"bytes read from the master by then, of those the slave took: {nread} of {queued}")
+            t1 = time.monotonic()
+            read_dry(master)
+            done = kit.wait_end(pid, 2.0)
+            items.append("after the rest was read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
+    else:
+        limit = 8.0 if case.endswith("8s") else 1.5
+        done = kit.wait_end(pid, limit)
+        if done:
+            items.append(f"the exit: done in {done[0]:.3f} s")
+        else:
+            items.append(f"the exit: not done after {limit:g} s")
+            items.append(f"ps for S then: {kit.ps_state(pid)}")
+            items.append(f"kill(S's group, 0) then: {kit.kill_text(-pid, 0)}")
+            items.append(f"kill(S, 0) then: {kit.kill_text(pid, 0)}")
+            if sys.platform == "darwin":
+                items.append(f"the kill system call with its third argument 0, at S's group with signal 0: {kit.raw_kill(-pid, 0, 0)}")
+                items.append(f"the same at S with signal 0: {kit.raw_kill(pid, 0, 0)}")
+            items.append(f"kill(S's group, SIGCONT) then: {kit.kill_text(-pid, signal.SIGCONT)}")
+            t1 = time.monotonic()
+            if case.endswith("then-close"):
+                os.close(master)
+                master = None
+                done = kit.wait_end(pid, 3.0)
+                items.append("after the master's close, nothing read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
+            else:
+                n = read_dry(master)
+                done = kit.wait_end(pid, 2.0)
+                items.append(f"bytes then read from the master, of those the slave took: {n} of {queued}")
+                items.append("after that read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
+    if not done and master is not None:
+        t1 = time.monotonic()
         os.close(master)
-    if slave is not None:
-        try:
-            os.write(slave, b"y")
-            out.append("parent's slave write after: ok")
-        except OSError as e:
-            out.append("parent's slave write after: %s" % errno.errorcode.get(e.errno))
-        try:
-            fcntl.fcntl(slave, fcntl.F_SETFL, fcntl.fcntl(slave, fcntl.F_GETFL) | os.O_NONBLOCK)
-            out.append("its fcntl(O_NONBLOCK): ok")
-        except OSError as e:
-            out.append("its fcntl(O_NONBLOCK): %s" % errno.errorcode.get(e.errno))
-        os.close(slave)
-    os.close(cmd_w)
-    os.close(rep_r)
-    return "; ".join(out)
+        master = None
+        skip_own = True
+        done = kit.wait_end(pid, 3.0)
+        items.append("after the master's close: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 3 s"))
+    if done:
+        items.append(f"S's wait status: {kit.status(done[1])}")
+    else:
+        items.append(f"S at the end: {kit.reap(pid, 0.5)}")
+    if held and not skip_own and (master is not None or case == "close-first"):
+        where = "the master closed" if master is None else "the master open"
+        items.append(f"the top process's own slave descriptors after the exit, {where}, a write through the non-blocking one: {kit.write_text(own_nb)}")
+        items.append(f"tcgetattr on the other: {kit.ok(termios.tcgetattr, own)}")
+        before = kit.raw_fcntl(own, fcntl.F_GETFL)
+        items.append(f"F_GETFL on it: {kit.flags_text(before)}")
+        if before[0] >= 0:
+            items.append(f"F_SETFL adding O_NONBLOCK: {kit.call_text(kit.raw_fcntl(own, fcntl.F_SETFL, before[0] | os.O_NONBLOCK))}")
+            items.append(f"F_GETFL after that: {kit.flags_text(kit.raw_fcntl(own, fcntl.F_GETFL))}")
+    for fd in (master, own, own_nb):
+        if fd is not None:
+            os.close(fd)
+    return items
 
 
-def kernel():
-    u = os.uname()
-    tags = [p[5:].split("/")[0] for p in u.version.replace(";", " ").split() if p.startswith("root:xnu")]
-    return " ".join([u.sysname, u.release, u.machine] + tags)
-
-
-def main():
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    print("== exit_waits_output", kernel())
-    for variant in ("open-unread-noholder", "no-output", "close-first", "open-unread"):
-        for i in range(runs):
-            print("%-11s run %d: %s" % (variant, i + 1, run(variant)), flush=True)
-
-
-main()
+if __name__ == "__main__":
+    kit.main("exit_waits_output", [(c, lambda c=c: run(c)) for c in CASES])

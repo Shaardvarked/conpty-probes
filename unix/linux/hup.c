@@ -1,71 +1,86 @@
-/* What the master's close does to a session on its slave.
- * usage: hup CLOCAL(0|1) HOLDER(0|1)
- *   O (owner) holds the master; L is the session leader (slave is its ctty),
- *   M is a member of L's group, F is a job in its own group made foreground.
- *   F also opens the slave a second time (its own open file).
- *   HOLDER=1: a child H of O holds the same master file; O closes first, then H.
- * After the close(s), O sends SIGUSR1 to L, M, F: each writes 1 byte to the
- * slave (and F to its own open too) and reports errno, a poll+read result
- * and tcgetattr's errno. Then O kills L (SIGKILL) alone and watches what F
- * and M get from L's exit, then cleans up. */
+/* What the master's close does to a session on its slave (Linux).
+ * usage: hup CASE RUN      CASE: plain, clocal, second-holder, clocal-second-holder
+ *
+ * O (the owner) holds the master. L leads a session with the slave as its controlling terminal. M is a member
+ * of L's group. F leads a group of its own, which L makes the foreground group; F also opens the slave a second
+ * time by name. L, M and F count SIGHUP and SIGCONT. "clocal": L set CLOCAL on the terminal first. "second-holder":
+ * H, a child of O, holds the same open master; O closes its descriptor first, H closes its own half a second
+ * later, and only that is the master's close.
+ * Half a second after the close L, M and F each make these calls, one process after the other: a 1-byte write on
+ * the slave descriptor, poll for POLLIN with a zero timeout, a read if poll gave anything, tcgetattr, and a new
+ * open of the slave by name (O_NONBLOCK, O_NOCTTY); F also writes 1 byte to its second open.
+ * Then O kills L alone (SIGKILL), reaps it, and looks at M and F 0.4 s later. */
 #include "common.h"
 #include <pty.h>
 
 static int s_fd = -1, s2_fd = -1;
+static char name[128];
 
 static void io_test(void)
 {
-	char c = 'x';
+	char c = 'x', b[16];
 	ssize_t w = write(s_fd, &c, 1);
-	recf("write(slave)=%zd errno=%s", w, w < 0 ? strerrorname_np(errno) : "-");
+	recf("io write=%s", w < 0 ? en(errno) : "writes 1");
 	struct pollfd p = { .fd = s_fd, .events = POLLIN };
 	int pr = poll(&p, 1, 0);
+	recf("io poll=%s", pr < 0 ? en(errno) : poll_names(pr ? p.revents : 0));
 	if (pr > 0) {
-		char b[16];
 		ssize_t r = read(s_fd, b, sizeof b);
-		recf("poll revents=0x%x read=%zd errno=%s", p.revents, r, r < 0 ? strerrorname_np(errno) : "-");
-	} else recf("poll=%d (not readable)", pr);
+		if (r < 0) recf("io read=%s", en(errno)); else if (r == 0) rec("io read=end of file (0 bytes)"); else recf("io read=%zd bytes", r);
+	} else rec("io read=not made, poll gave nothing");
 	struct termios t;
-	int g = tcgetattr(s_fd, &t);
-	recf("tcgetattr=%d errno=%s", g, g < 0 ? strerrorname_np(errno) : "-");
+	recf("io tcgetattr=%s", tcgetattr(s_fd, &t) < 0 ? en(errno) : "succeeds");
+	int d = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
+	recf("io open=%s", d < 0 ? en(errno) : "opens");
+	if (d >= 0) close(d);
 	if (s2_fd >= 0) {
 		w = write(s2_fd, &c, 1);
-		recf("write(own slave open)=%zd errno=%s", w, w < 0 ? strerrorname_np(errno) : "-");
+		recf("io write2=%s", w < 0 ? en(errno) : "writes 1");
 	}
+	rec("io done");
 }
 
 static void member_loop(void)
 {
-	for (;;) {
-		pause();
-		if (got_usr1) { got_usr1 = 0; io_test(); }
+	for (;;) { wait_flag(SIGUSR1, &got_usr1); io_test(); }
+}
+
+static void ask(const char *what, const char *key, pid_t *pids, const char **who, int n, long since)
+{
+	char all[400] = "";
+	const char *first = NULL;
+	int same = 1;
+	for (int i = 0; i < n; i++) {
+		const char *v = or_none(said(who[i], key, since, 0));
+		char one[120];
+		if (!first) first = v; else if (strcmp(first, v)) same = 0;
+		snprintf(one, sizeof one, "%s%s %s", i ? ", " : "", who[i], v);
+		strncat(all, one, sizeof all - strlen(all) - 1);
 	}
+	(void)pids;
+	item("%s: %s", what, same ? first : all);
 }
 
 int main(int argc, char **argv)
 {
-	int clocal = argc > 1 ? atoi(argv[1]) : 0;
-	int holder = argc > 2 ? atoi(argv[2]) : 0;
-	char name[128];
+	const char *cs = argc > 1 ? argv[1] : "plain", *run = argc > 2 ? argv[2] : "1";
+	int clocal = !strncmp(cs, "clocal", 6), holder = strstr(cs, "second-holder") != NULL;
 	pid_t L = 0, H = 0, M = 0, F = 0;
 
 	owner_init();
-	printf("== hup probe: CLOCAL=%d holder=%d owner pid %d\n", clocal, holder, getpid());
 	int m = posix_openpt(O_RDWR | O_NOCTTY);
-	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { perror("pty"); return 2; }
-	printf("   slave %s\n", name);
+	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { item("no pty: %s", en(errno)); finish(cs, run); return 2; }
 
 	if (holder) {
 		H = fork();
 		if (H == 0) {
 			role = "H";
 			set_handler(SIGTERM, h_term);
-			rec("ready, holds the master");
-			while (!got_term) pause();
-			rec("closing its master copy");
+			rec("ready");
+			wait_flag(SIGTERM, &got_term);
 			close(m);
 			rec("closed");
-			for (;;) pause();
+			idle();
 		}
 		track(H);
 	}
@@ -80,76 +95,88 @@ int main(int argc, char **argv)
 		set_handler(SIGHUP, h_hup);
 		set_handler(SIGCONT, h_cont);
 		set_handler(SIGUSR1, h_usr1);
-		if (setsid() < 0) { rec("setsid failed"); _exit(1); }
+		if (setsid() < 0) { rec("failed setsid"); _exit(1); }
 		s_fd = open(name, O_RDWR);
-		if (s_fd < 0) { rec("open slave failed"); _exit(1); }
-		if (ioctl(s_fd, TIOCSCTTY, 0) < 0) recf("TIOCSCTTY errno=%s", strerrorname_np(errno));
+		if (s_fd < 0) { rec("failed open"); _exit(1); }
+		if (ioctl(s_fd, TIOCSCTTY, 0) < 0) { rec("failed TIOCSCTTY"); _exit(1); }
+		struct termios t;
 		if (clocal) {
-			struct termios t;
 			tcgetattr(s_fd, &t);
 			t.c_cflag |= CLOCAL;
-			if (tcsetattr(s_fd, TCSANOW, &t)) rec("tcsetattr failed");
+			tcsetattr(s_fd, TCSANOW, &t);
 		}
-		{
-			struct termios t;
-			tcgetattr(s_fd, &t);
-			recf("slave c_cflag CLOCAL=%d, sid=%d pgid=%d", !!(t.c_cflag & CLOCAL), getsid(0), getpgid(0));
-		}
+		tcgetattr(s_fd, &t);
+		recf("clocal %s", t.c_cflag & CLOCAL ? "set" : "clear");
 		pid_t m_pid = fork();
-		if (m_pid == 0) {
-			role = "M";
-			rec("member of L's group");
-			member_loop();
-		}
+		if (m_pid == 0) { role = "M"; member_loop(); }
 		pid_t f_pid = fork();
 		if (f_pid == 0) {
+			char c;
 			role = "F";
 			setpgid(0, 0);
 			s2_fd = open(name, O_RDWR | O_NOCTTY);
-			if (s2_fd < 0) recf("second open failed errno=%s", strerrorname_np(errno));
-			char c; ssize_t r = read(sync_p[0], &c, 1); (void)r; /* wait until made foreground */
-			recf("fg job, pgid=%d tcgetpgrp=%d", getpgid(0), tcgetpgrp(s_fd));
+			ssize_t r = read(sync_p[0], &c, 1); (void)r; /* until made the foreground group */
+			recf("fg %s", tcgetpgrp(s_fd) == getpgid(0) ? "F's group" : "another group");
 			member_loop();
 		}
 		setpgid(f_pid, f_pid);
-		if (tcsetpgrp(s_fd, f_pid)) recf("tcsetpgrp errno=%s", strerrorname_np(errno));
+		tcsetpgrp(s_fd, f_pid);
 		{ ssize_t r = write(sync_p[1], "g", 1); (void)r; }
-		recf("ready M=%d F=%d", m_pid, f_pid);
+		recf("ready %d %d", m_pid, f_pid);
 		member_loop();
 	}
 	track(L);
 	close(sync_p[0]); close(sync_p[1]);
 
-	if (!wait_for("ready M=", 3000)) { printf("   leader not ready\n"); pid_t a[] = { L, H }; cleanup(a, 2); return 1; }
-	sscanf(strstr(lastline, "ready M="), "ready M=%d F=%d", &M, &F);
+	const char *rdy = said("L", "ready ", 0, 4000);
+	if (!rdy || (holder && !said("H", "ready", 0, 4000))) { item("the processes did not get ready"); pid_t a[] = { L, H }; cleanup(a, 2); finish(cs, run); return 1; }
+	sscanf(rdy, "%d %d", &M, &F);
 	track(M); track(F);
-	drain(200);
-	proc_state("L", L); proc_state("M", M); proc_state("F", F);
+	item("CLOCAL on the terminal, as L read it back: %s", or_none(said("L", "clocal ", 0, 1000)));
+	item("the terminal's foreground group: %s", or_none(said("F", "fg ", 0, 1000)));
+	pump(200);
 
-	rec("closing the master");
+	long t1 = now_us();
 	close(m);
-	rec("closed the master");
-	drain(500);
 	if (holder) {
-		printf("   -- after the owner's close (holder still has the master):\n");
-		proc_state("L", L);
+		pump(500);
+		long mid = now_us();
+		item("signals from O's close of its master descriptor to 0.5 s after it, H still holding the master, in L: %s", sigs("L", t1, mid));
+		item("in M in that time: %s", sigs("M", t1, mid));
+		item("in F in that time: %s", sigs("F", t1, mid));
+		t1 = now_us();
 		kill(H, SIGTERM);
-		drain(500);
+		if (!said("H", "closed", t1, 3000)) item("H did not close");
 	}
-	printf("   -- io test (SIGUSR1 to L, M, F):\n");
-	kill(L, SIGUSR1); drain(150);
-	kill(M, SIGUSR1); drain(150);
-	kill(F, SIGUSR1); drain(150);
-	proc_state("L", L); proc_state("M", M); proc_state("F", F);
-	printf("   -- SIGKILL to L only; what do F and M get from L's exit?\n");
-	rec("SIGKILL to L");
+	pump(500);
+	long t2 = now_us();
+	item("signals from the master's close to 0.5 s after it, in L: %s", sigs("L", t1, t2));
+	item("in M: %s", sigs("M", t1, t2));
+	item("in F: %s", sigs("F", t1, t2));
+	item("L, M and F then, as /proc shows them: %s / %s / %s", proc_text(L), proc_text(M), proc_text(F));
+
+	pid_t three[] = { L, M, F };
+	const char *who[] = { "L", "M", "F" };
+	for (int i = 0; i < 3; i++) { long t = now_us(); kill(three[i], SIGUSR1); said(who[i], "io done", t, 2000); }
+	ask("after the close, a 1-byte write on the slave descriptor by L, M and F", "io write=", three, who, 3, t2);
+	ask("poll for POLLIN with a zero timeout", "io poll=", three, who, 3, t2);
+	ask("a read", "io read=", three, who, 3, t2);
+	ask("tcgetattr", "io tcgetattr=", three, who, 3, t2);
+	ask("a new open of the slave by name", "io open=", three, who, 3, t2);
+	item("F's 1-byte write on its second open of the slave: %s", or_none(said("F", "io write2=", t2, 0)));
+	long t3 = now_us();
+	item("signals while those calls were made, in L, M and F: %s / %s / %s", sigs("L", t2, t3), sigs("M", t2, t3), sigs("F", t2, t3));
+
 	kill(L, SIGKILL);
-	{ int st; waitpid(L, &st, 0); describe_status("L", L, st); }
-	drain(400);
-	proc_state("M", M); proc_state("F", F);
+	item("L's wait status after O's SIGKILL: %s", reap_text(L, 3000));
+	untrack(L);
+	pump(400);
+	long t4 = now_us();
+	item("signals from L's death to 0.4 s after it, in M: %s", sigs("M", t3, t4));
+	item("in F after L's death: %s", sigs("F", t3, t4));
+	item("M and F then, as /proc shows them: %s / %s", proc_text(M), proc_text(F));
 	pid_t all[] = { M, F, H };
 	cleanup(all, 3);
-	drain(50);
-	printf("== done\n");
+	finish(cs, run);
 	return 0;
 }

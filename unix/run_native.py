@@ -3,11 +3,12 @@
 
   python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|sessid|second|followup|third|both]
 
-Darwin: the Python probes, darwin/holder_ioctl.c and c/pidreuse.c. Linux: the Python probes, the C probes of
-linux/ and c/pidreuse.c (through sudo when sudo asks for no password, so that it can set the next process
-number). Each probe runs in a session led by this program's child, with no controlling terminal. Nothing is
-installed, and nothing is written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only
-c/pidreuse.c is built and run, with "sessid" only c/sessid.c (which "all" runs too). With "second" the second batch is run and nothing else: py/kq_signal.py,
+"all" (the default) is the first batch: the Python probes of py/ named in FIRST, c/sessid.c and c/pidreuse.c, and
+on Linux the C probes of linux/. pidreuse runs through sudo where sudo asks for no password (Linux only), so that
+it can set the next process number. All probes run one after the other in one session, led by this program's
+child, which has no controlling terminal; their standard input is /dev/null. Nothing is installed, and nothing is
+written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only c/pidreuse.c is built and run,
+with "sessid" only c/sessid.c. With "second" the second batch is run and nothing else: py/kq_signal.py,
 kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, and on Darwin darwin/spawn.c.
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
 refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
@@ -31,7 +32,7 @@ def sh(cmd):
 
 def system(out):
     u = os.uname()
-    lines = [f"uname: {u.sysname} {u.release} {u.version} {u.machine}", f"python: {platform.python_version()}"]
+    lines = [f"uname: {u.sysname} {u.release} {u.version} {u.machine}", f"python: {platform.python_version()}", f"runs as root: {'yes' if os.geteuid() == 0 else 'no'}"]
     if u.sysname == "Darwin":
         lines += [f"sw_vers: {sh(['/usr/bin/sw_vers', '-productVersion'])} {sh(['/usr/bin/sw_vers', '-buildVersion'])}"]
     if u.sysname == "Linux":
@@ -46,21 +47,26 @@ def system(out):
     (out / "system.txt").write_text("\n".join(lines) + "\n")
 
 
-def build(out, src, name, notes):
+def build(out, src, name, notes, first=()):
+    """Compiles src. `first` are options tried first and left out if the build fails with them."""
     exe = out / "bin" / name
-    r = subprocess.run(["cc", "-O2", "-Wno-deprecated-declarations", "-o", str(exe), str(src)], capture_output=True, text=True)
-    if r.returncode != 0:
-        notes.append(f"build of {name} failed: {r.stderr.strip()[:400]}")
-        return None
-    return exe
+    for opts in ([list(first), []] if first else [[]]):
+        r = subprocess.run(["cc", "-O2", "-Wno-deprecated-declarations", *opts, "-o", str(exe), str(src)], capture_output=True, text=True)
+        if r.returncode == 0:
+            if first and not opts:
+                notes.append(f"{name} was built without {' '.join(first)}")
+            return exe
+    notes.append(f"build of {name} failed: {r.stderr.strip()[:400]}")
+    return None
 
 
 def descendants(pid):
     """The processes that have pid for an ancestor, as ps lists them now."""
     kids = {}
-    for line in subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines():
-        a, b = line.split()
-        kids.setdefault(int(b), []).append(int(a))
+    for line in subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True).stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
     out, todo = [], [pid]
     while todo:
         for k in kids.get(todo.pop(), []):
@@ -160,9 +166,14 @@ def third(runs, out, notes):
 
 
 def sessid(runs, out, notes):
-    exe = build(out, HERE / "c" / "sessid.c", "sessid", notes)
+    exe = build(out, HERE / "c" / "sessid.c", "sessid", notes, first=("-DHAVE_WAITID",))
     if exe:
         run(out, "sessid", f"sessid {runs}", [str(exe), str(runs)], 300)
+
+
+FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
+LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2"]), ("lastslave", ["devtty", "bare"]),
+           ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"])]
 
 
 def work(runs, out, only="all"):
@@ -191,32 +202,19 @@ def work(runs, out, only="all"):
         sessid(runs, out, notes)
     elif only != "pidreuse":
         sessid(runs, out, notes)
-        for variant in ("close-first", "exit-first"):
-            for _ in range(runs):
-                run(out, "leader_exit_hup", f"leader_exit_hup {variant}", py("leader_exit_hup.py", variant), 120)
-        run(out, "leader_exit_unread", "leader_exit_unread", py("leader_exit_unread.py"), 300)
-        for _ in range(runs):
-            run(out, "holder_calls", "holder_calls", py("holder_calls.py"), 60)
-        for name in ("leader_exit_stopped", "last_close", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg"):
-            run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 600)
-
-        if sysname == "Darwin":
-            exe = build(out, HERE / "darwin" / "holder_ioctl.c", "holder_ioctl", notes)
-            for _ in range(runs if exe else 0):
-                run(out, "holder_ioctl", "holder_ioctl", [str(exe)], 60)
+        for name in FIRST:
+            run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
         if sysname == "Linux":
-            cases = ([("hup", [a, b]) for a in "01" for b in "01"] + [("oldpgrp", [m]) for m in ("a", "a2", "b", "b2")]
-                     + [("lastslave", []), ("leader", []), ("pidfdgrp", [])] + [("leaderexit", [m]) for m in ("run", "stop")])
-            exes = {}
-            for name, args in cases:
-                if name not in exes:
-                    exes[name] = build(out, HERE / "linux" / f"{name}.c", name, notes)
-                for _ in range(runs if exes[name] else 0):
-                    run(out, name, " ".join([name, *args]), [str(exes[name]), *args], 120)
+            for name, cases in LINUX_C:
+                exe = build(out, HERE / "linux" / f"{name}.c", name, notes)
+                for case in cases if exe else []:
+                    for n in range(1, runs + 1):
+                        args = ([case] if case else []) + [str(n)]
+                        run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
     exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only in ("all", "pidreuse") else None
     if exe:
         sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
-        run(out, "pidreuse", "pidreuse", (["sudo", "-n"] if sudo else []) + [str(exe)], 3300)
+        run(out, "pidreuse", "pidreuse 1", (["sudo", "-n"] if sudo else []) + [str(exe), "1"], 3300)
     notes = list(dict.fromkeys(notes))                   # a note that two batches wrote alike is kept once
     (out / "notes.txt").write_text("\n".join(notes) + ("\n" if notes else ""))
     for f in (out / "bin").iterdir():

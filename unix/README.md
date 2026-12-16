@@ -4,18 +4,22 @@ Small programs that record what a kernel does around a pseudo-terminal's session
 master's close, the last close of the slave, stopped jobs, orphaned process groups, signals to a group, and the reuse
 of process numbers. They print what happened; they judge nothing.
 
-- `py/`: Python 3, standard library only. They run on Darwin and Linux.
+- `py/`: Python 3, standard library only. They run on Darwin, Linux and the BSDs.
 - `linux/`: C, for Linux and glibc. `init.c` is the first process of a guest booted by `qemu.sh`.
 - `darwin/`: C, for Darwin.
-- `c/`: C, for both.
-- `run_native.py RUNS OUTDIR` builds and runs them on the machine it is started on.
+- `c/`: C, for all of them.
+- Every probe prints one line for each run of each of its cases: `case run N: item; item; ...`, an item being
+  `what: result`. `py/kit.py` and `linux/common.h` hold what the probes share.
+- `run_native.py RUNS OUTDIR` builds and runs the first batch on the machine it is started on: `c/sessid.c`, the
+  Python probes `leader_exit_hup`, `leader_exit_stopped`, `last_close`, `holder_calls`, `exit_waits_output`,
+  `stopped_signal`, `orphaned_group` and `killpg`, on Linux the C probes of `linux/`, and `c/pidreuse.c`.
 - `run_native.py RUNS OUTDIR sessid` runs `c/sessid.c` alone: what `getsid` and `getpgid` answer about a process of a
   session whose leader is alive, has exited, and has been reaped, asked from inside and from outside that session.
 - `run_native.py RUNS OUTDIR second` runs the second batch alone: kqueue watches on processes, signals and terminal
   descriptors (`py/kq_proc.py`, `kq_signal.py`, `kq_tty.py`), what the system answers about a process in each of its
   states (`py/proc_state.py`), a traced child and a debugger's attach (`py/traced.py`, `darwin/attach.c`), a process
   with other user ids (`py/refuse.py`), what the master's side does to a session (`py/tty_master.py`) and
-  `posix_spawn`'s attributes (`darwin/spawn.c`). These print one line a case a run; `py/kit.py` holds what they share.
+  `posix_spawn`'s attributes (`darwin/spawn.c`).
 - `run_native.py RUNS OUTDIR third` runs the third batch alone (Darwin): what a failing `posix_spawn` does to the
   caller's SIGCHLD and children (`darwin/spawn_fail.c`), what the system answers at the pty, descriptor and process
   ceilings (`darwin/ceilings.c`; the pty case on a runner's machine alone), and how long `fork` and `posix_spawn`

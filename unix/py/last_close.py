@@ -1,118 +1,88 @@
 #!/usr/bin/env python3
-"""Does the session leader's exit still hang up the foreground group
-when the leader's own descriptor is the slave's last open?
+"""Is the foreground group signalled at a session leader's exit when the leader's descriptor is the slave's last open?
 
-The parent holds the master.  The leader leads the session, holds the slave as
-its controlling terminal, and makes T's group the foreground group.  T catches
-SIGHUP and logs it.  Variants:
-  "T-holds"      T keeps its slave descriptor (control).
-  "T-none"       T closes its slave descriptor; nothing else in the session has
-                 the slave open, so the leader's exit closes the last one.
-  "T-devtty"     T opens /dev/tty once and closes it, then closes its slave
-                 descriptor (cttyopen keeps an open and a reference on the slave).
-Each run: the leader exits with the master open; 0.5 s later T reports and exits.
+  python3 -I last_close.py RUNS [case ...]
+
+The top process holds the master of a pty and keeps it open; it does not hold the slave. The leader leads a new
+session with the slave as its controlling terminal, ignores SIGHUP, and makes T's group the foreground group. T is
+the leader's child and leads that group; it counts SIGHUP and SIGCONT. The leader exits (by _exit) and is reaped.
+
+T-holds    T keeps its slave descriptor.
+T-none     T closes its slave descriptor before the leader exits, so the leader's is the slave's only open.
+T-devtty   T opens /dev/tty once and closes it again, then closes its slave descriptor.
+
+The top process looks at T (ps) and at what ran in T one second after the leader's exit, then tells T to exit.
 """
-import errno
 import os
-import select
 import signal
-import subprocess
 import sys
-import termios
-import fcntl
-import time
 
-T0 = time.monotonic()
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
 
-
-def stamp(fd, who, what):
-    try:
-        os.write(fd, ("%10.6f %-6s %s\n" % (time.monotonic() - T0, who, what)).encode())
-    except OSError:
-        pass
+CASES = ["T-holds", "T-none", "T-devtty"]
 
 
-def ps_stat(pid):
-    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return r.stdout.strip() or "gone"
-
-
-def run(variant):
-    global T0
-    T0 = time.monotonic()
+def run(case):
     master, slave = os.openpty()
-    log_r, log_w = os.pipe()
-    cmd_r, cmd_w = os.pipe()
+    sig_t = kit.Signals()
+    ready, leave, done = kit.Gate(), kit.Gate(), kit.Gate()
     pid_r, pid_w = os.pipe()
-    a = os.fork()
-    if a == 0:
-        os.close(master)
-        os.setsid()
-        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-        go_r, go_w = os.pipe()
-        t = os.fork()
-        if t == 0:
-            os.setpgid(0, 0)
-            signal.signal(signal.SIGHUP, lambda s, f: stamp(log_w, "T", "got SIGHUP"))
-            os.read(go_r, 1)
-            if variant == "T-devtty":
-                fd = os.open("/dev/tty", os.O_RDWR)
-                os.close(fd)
-                stamp(log_w, "T", "opened and closed /dev/tty")
-            if variant != "T-holds":
-                os.close(slave)
-                stamp(log_w, "T", "closed its slave descriptor")
-            os.write(pid_w, b"%d\n" % os.getpid())
-            time.sleep(1.5)
-            stamp(log_w, "T", "done")
+    lpid = os.fork()
+    if lpid == 0:
+        try:
+            os.close(master)
+            os.close(pid_r)
+            kit.take_terminal(slave)
+            kit.unwatched()
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            go = kit.Gate()
+            t = os.fork()
+            if t == 0:
+                os.setpgid(0, 0)
+                sig_t.watch(signal.SIGHUP, signal.SIGCONT)
+                go.wait(30)
+                if case == "T-devtty":
+                    os.close(os.open("/dev/tty", os.O_RDWR))
+                if case != "T-holds":
+                    os.close(slave)
+                ready.open()
+                done.wait(120)
+                os._exit(0)
+            os.setpgid(t, t)
+            os.tcsetpgrp(slave, t)
+            os.write(pid_w, f"{t}".encode())
+            go.open()
+            leave.wait(120)
+        finally:
             os._exit(0)
-        os.setpgid(t, t)
-        os.tcsetpgrp(slave, t)
-        os.write(go_w, b"g")
-        os.read(cmd_r, 1)
-        stamp(log_w, "leader", "exits now")
-        os._exit(0)
     os.close(slave)
-    t = int(os.read(pid_r, 32).decode().strip())
-    time.sleep(0.2)
-    os.write(cmd_w, b"x")
-    os.waitpid(a, 0)
-    stamp(log_w, "parent", "leader reaped")
-    time.sleep(1.6)
-    if ps_stat(t) != "gone":
-        stamp(log_w, "parent", "T %d still there: SIGKILL" % t)
-        os.kill(t, signal.SIGKILL)
+    os.close(pid_w)
+    text = os.read(pid_r, 30).decode() if kit.select.select([pid_r], [], [], 20)[0] else ""
+    os.close(pid_r)
+    if not text or not ready.wait(20):
+        done.open(2)
+        kit.end_all([lpid])
+        kit.reap(lpid, 2.0)
+        os.close(master)
+        return ["the processes did not get ready"]
+    t = int(text)
+    items = [f"ps for T before the leader's exit: {kit.ps_state(t)}", f"handlers that ran in T before it: {sig_t.take()}"]
+    leave.open()
+    items.append(f"the leader's wait status: {kit.reap(lpid, 5.0)}")
+    kit.pause(1.0)
+    items.append(f"handlers that ran in T from the leader's exit to 1 s after it: {sig_t.take()}")
+    items.append(f"ps for T then: {kit.ps_state(t)}")
+    done.open(2)
+    kit.pause(0.3)
+    if kit.ps_state(t) != "gone":
+        items.append("T at the end: still there, sent SIGKILL")
+        kit.end_all([t])
     os.close(master)
-    os.close(log_w)
-    out = b""
-    while True:
-        ready, _, _ = select.select([log_r], [], [], 1.0)
-        if not ready:
-            break
-        chunk = os.read(log_r, 65536)
-        if not chunk:
-            break
-        out += chunk
-    for fd in (log_r, cmd_r, cmd_w, pid_r, pid_w):
-        os.close(fd)
-    return sorted(out.decode().splitlines())
+    sig_t.close()
+    return items
 
 
-def kernel():
-    u = os.uname()
-    tags = [p[5:].split("/")[0] for p in u.version.replace(";", " ").split() if p.startswith("root:xnu")]
-    return " ".join([u.sysname, u.release, u.machine] + tags)
-
-
-def main():
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    print("== last_close", kernel())
-    for variant in ("T-holds", "T-none", "T-devtty"):
-        for i in range(runs):
-            print("--- %s run %d" % (variant, i + 1))
-            print("\n".join(run(variant)), flush=True)
-
-
-main()
+if __name__ == "__main__":
+    kit.main("last_close", [(c, lambda c=c: run(c)) for c in CASES])

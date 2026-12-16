@@ -7,9 +7,17 @@ import fcntl
 import os
 import select
 import signal
+import stat
+import subprocess
 import sys
 import termios
 import time
+
+try:                                    # libc called directly, for the calls whose own return value and errno are wanted
+    import ctypes
+    LIBC = ctypes.CDLL(None, use_errno=True)
+except Exception:                        # a Python without ctypes: the cases that need it say "not run here"
+    ctypes = LIBC = None
 
 NAMES = {}
 for _n in sorted(dir(signal)):
@@ -216,6 +224,231 @@ def end_all(pids):
             os.kill(p, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+TIMES = {1: "once", 2: "twice"}
+
+
+class Signals:
+    """Counts the signals whose handlers ran in one process, whatever becomes of the process afterwards.
+
+    The top process makes one of these before it forks. The process to be watched installs its handlers and calls
+    watch(): from then on the interpreter's own C handler writes each signal's number to a pipe at the moment it
+    runs. The top process calls take() to get, as words, what ran since its last take(): "SIGHUP once, SIGCONT
+    once", or "no signal". Two signals of one kind that are pending together reach a process as one, so "once" is
+    one run of the handler. The order in which handlers ran is not given."""
+
+    def __init__(self):
+        self.r, self.w = os.pipe()
+        os.set_blocking(self.r, False)
+        os.set_blocking(self.w, False)
+
+    def watch(self, *sigs):
+        for s in sigs:
+            signal.signal(s, lambda n, f: None)
+        signal.set_wakeup_fd(self.w, warn_on_full_buffer=False)
+
+    def take(self):
+        seen = []
+        while True:
+            try:
+                chunk = os.read(self.r, 4096)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            seen += list(chunk)
+        if not seen:
+            return "no signal"
+        return ", ".join(f"{NAMES.get(n, n)} {TIMES.get(seen.count(n), f'{seen.count(n)} times')}" for n in sorted(set(seen)))
+
+    def close(self):
+        os.close(self.r)
+        os.close(self.w)
+
+
+def unwatched(*sigs):
+    """For a process that must not write to the pipe of the process it was forked from: no counting, and the named
+    signals at their default action."""
+    signal.set_wakeup_fd(-1)
+    for s in sigs:
+        signal.signal(s, signal.SIG_DFL)
+
+
+def ps_state(pid):
+    """The state ps gives for a process, or "gone". A "<" or "N" (priority) and the CPU number that some systems add
+    after a "/" are left out."""
+    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    s = r.stdout.strip().split("/")[0].replace("<", "").replace("N", "")
+    return s or "gone"
+
+
+def ps_pending(pid):
+    """The pending signals ps gives for a process, by name, where the system's ps shows them (Darwin's shows none
+    for any process): "none", "SIGHUP", "not shown by ps here", or "gone"."""
+    if os.uname().sysname == "Darwin":
+        return "not shown by ps here"
+    r = subprocess.run(["/bin/ps", "-o", "sig=", "-p", str(pid)], capture_output=True, text=True)
+    s = r.stdout.strip()
+    if not s:
+        return "gone" if r.returncode else "not shown by ps here"
+    try:
+        mask = int(s, 16)
+    except ValueError:
+        return f"ps printed {s}"
+    return ", ".join(NAMES.get(n, str(n)) for n in range(1, 65) if mask >> (n - 1) & 1) or "none"
+
+
+def raw_fcntl(fd, cmd, arg=None):
+    """libc's fcntl, called directly with errno set to 0 first: (return value, errno's name or None when errno is
+    still 0)."""
+    f = LIBC.fcntl
+    f.restype = ctypes.c_int
+    f.argtypes = [ctypes.c_int, ctypes.c_int]
+    ctypes.set_errno(0)
+    r = f(fd, cmd) if arg is None else f(fd, cmd, ctypes.c_int(arg))
+    e = ctypes.get_errno()
+    return r, (en(e) if e else None)
+
+
+def flags_text(pair):
+    """What F_GETFL gave, in words: the access mode and whether O_NONBLOCK is set; other bits are not shown."""
+    r, err = pair
+    if r < 0:
+        return f"returns {r}, {err}" if err else f"returns {r} and leaves errno 0"
+    mode = {os.O_RDONLY: "read-only", os.O_WRONLY: "write-only", os.O_RDWR: "read-write"}.get(r & os.O_ACCMODE, "access mode 3")
+    return f"{mode}, {'non-blocking' if r & os.O_NONBLOCK else 'blocking'}"
+
+
+def call_text(pair):
+    """A raw call's result in words: "0", or "-1, ENOTTY"."""
+    r, err = pair
+    return str(r) if r >= 0 else (f"{r}, {err}" if err else f"{r} and leaves errno 0")
+
+
+def raw_read(fd, n):
+    """libc's read, called directly, so that a read which a signal interrupts is seen as such (the interpreter's own
+    read starts again without saying so): (the bytes, None) or (None, errno's name)."""
+    f = LIBC.read
+    f.restype = ctypes.c_ssize_t
+    f.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+    buf = ctypes.create_string_buffer(n)
+    ctypes.set_errno(0)
+    r = f(fd, buf, n)
+    e = ctypes.get_errno()
+    return (buf.raw[:r], None) if r >= 0 else (None, en(e))
+
+
+def read_text(fd, n=16):
+    """One read through the interpreter, in words."""
+    try:
+        d = os.read(fd, n)
+    except OSError as e:
+        return en(e.errno)
+    return "end of file (0 bytes)" if not d else f"{len(d)} bytes"
+
+
+def write_text(fd, data=b"x"):
+    try:
+        return f"writes {os.write(fd, data)}"
+    except OSError as e:
+        return en(e.errno)
+
+
+def ready_text(fd):
+    """select with a zero timeout on one descriptor, in words."""
+    try:
+        r, w, x = select.select([fd], [fd], [fd], 0)
+    except OSError as e:
+        return en(e.errno)
+    return ", ".join(n for n, got in (("readable", r), ("writable", w), ("exceptional", x)) if got) or "nothing ready"
+
+
+POLL_BITS = [(n, getattr(select, n)) for n in ("POLLIN", "POLLPRI", "POLLOUT", "POLLERR", "POLLHUP", "POLLNVAL") if hasattr(select, n)]
+
+
+def poll_text(fd):
+    """poll for POLLIN and POLLOUT with a zero timeout on one descriptor: the bits it returned, by name."""
+    try:
+        p = select.poll()
+        p.register(fd, select.POLLIN | select.POLLOUT)
+        got = p.poll(0)
+    except OSError as e:
+        return en(e.errno)
+    if not got:
+        return "nothing"
+    ev = got[0][1]
+    rest = ev & ~sum(v for _, v in POLL_BITS)
+    return "|".join([n for n, v in POLL_BITS if ev & v] + ([f"{rest:#x}"] if rest else []))
+
+
+def fstat_text(fd):
+    try:
+        st = os.fstat(fd)
+    except OSError as e:
+        return en(e.errno)
+    return "a character device" if stat.S_ISCHR(st.st_mode) else f"mode {st.st_mode:o}"
+
+
+def group_text(f, names):
+    """A call that gives a process group or session number, in words: names is {number: whose it is}."""
+    try:
+        v = f()
+    except OSError as e:
+        return en(e.errno)
+    return names.get(v, "another number")
+
+
+def ok(f, *a):
+    """"succeeds", or the errno's name, for a call whose value is not wanted (termios calls too)."""
+    try:
+        f(*a)
+    except OSError as e:
+        return en(e.errno)
+    except termios.error as e:
+        return en(e.args[0])
+    return "succeeds"
+
+
+def kill_text(pid, sig):
+    """kill through the interpreter: "0" or the errno's name. Never called with 0, 1 or -1."""
+    assert pid not in (0, 1, -1)
+    try:
+        os.kill(pid, sig)
+    except OSError as e:
+        return en(e.errno)
+    return "0"
+
+
+def raw_kill(pid, sig, posix):
+    """Darwin's kill system call with its third argument, which libc's kill sets to 1: "0" or the errno's name."""
+    assert pid not in (0, 1, -1)
+    f = LIBC.syscall
+    f.restype = ctypes.c_int
+    f.argtypes = [ctypes.c_int]                  # the rest are variadic
+    ctypes.set_errno(0)
+    r = f(37, ctypes.c_int(pid), ctypes.c_int(sig), ctypes.c_int(posix))
+    return "0" if r == 0 else en(ctypes.get_errno())
+
+
+def wait_end(pid, timeout):
+    """(seconds, wait status) once the child can be reaped, looking every 2 ms; None when it cannot within timeout."""
+    t0 = time.monotonic()
+    while True:
+        got, st = os.waitpid(pid, os.WNOHANG)
+        if got == pid:
+            return time.monotonic() - t0, st
+        if time.monotonic() - t0 >= timeout:
+            return None
+        time.sleep(0.002)
+
+
+def in_a_child(f, timeout=10.0):
+    """Runs f() in a child and gives its text, or None when it has not answered in time (the child is then killed)."""
+    a = Aside(f)
+    text = a.result(timeout)
+    a.end()
+    return text
 
 
 def header(name):

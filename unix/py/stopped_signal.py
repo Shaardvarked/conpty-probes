@@ -1,128 +1,81 @@
 #!/usr/bin/env python3
-"""A stopped process (SIGSTOP) is sent SIGHUP or SIGTERM.
+"""A stopped process is sent SIGHUP or SIGTERM: does it die at once, or does the signal wait for a SIGCONT?
 
-mode "default": the signal is at its default action.  Does the process die at
-once, or stay stopped until SIGCONT?
-mode "handler": a handler is installed.  Does it run before a SIGCONT?
+  python3 -I stopped_signal.py RUNS [case ...]
 
-The child is in a group of its own; the parent watches it with waitpid and ps.
-Output: one line per run.  Run as: python3 -I stopped_signal.py RUNS
+The top process forks a child, which leads a group of its own, and stops it with SIGSTOP (and waits until the
+stop is reported). Then it sends the signal, and for one second looks every 2 ms whether the child can be reaped.
+If the child is still there, the top process looks at it (ps; pending signals as ps shows them, on the systems
+whose ps shows them), sends SIGCONT, and looks again for half a second.
+
+default-SIGHUP, default-SIGTERM   the child has SIGHUP, SIGTERM and SIGCONT at their default actions.
+handler-SIGHUP, handler-SIGTERM   the child counts that signal and SIGCONT.
+
+No terminal is involved. A child that is alive at the end is sent SIGKILL and reaped.
 """
 import os
-import select
 import signal
-import subprocess
 import sys
-import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kit  # noqa: E402
+
+CASES = [f"{mode}-{s}" for mode in ("default", "handler") for s in ("SIGHUP", "SIGTERM")]
 
 
-def ps_stat(pid):
-    r = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)],
-                       capture_output=True, text=True)
-    return r.stdout.strip() or "-"
+def gone(pid, timeout):
+    r = kit.wait_end(pid, timeout)
+    return None if r is None else f"died in {r[0]:.3f} s, {kit.status(r[1])}"
 
 
-def child(mode, sig, w):
-    os.setpgid(0, 0)
-    if mode == "handler":
-        signal.signal(sig, lambda s, f: os.write(w, b"H"))
-        signal.signal(signal.SIGCONT, lambda s, f: os.write(w, b"C"))
-    os.write(w, b"R")
-    while True:
-        time.sleep(0.005)
-
-
-def drain(r, timeout):
-    out = b""
-    end = time.monotonic() + timeout
-    while True:
-        left = end - time.monotonic()
-        if left <= 0:
-            break
-        ready, _, _ = select.select([r], [], [], left)
-        if not ready:
-            break
-        chunk = os.read(r, 100)
-        if not chunk:
-            break
-        out += chunk
-    return out.decode()
-
-
-def poll_dead(pid, timeout):
-    """Return (seconds, status) if the child ends within timeout, else None."""
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        got, status = os.waitpid(pid, os.WNOHANG)
-        if got == pid:
-            return time.monotonic() - t0, status
-        time.sleep(0.002)
-    return None
-
-
-def describe(status):
-    if os.WIFSIGNALED(status):
-        return "killed by %s" % signal.Signals(os.WTERMSIG(status)).name
-    if os.WIFEXITED(status):
-        return "exit %d" % os.WEXITSTATUS(status)
-    return "status 0x%x" % status
-
-
-def run(mode, sig):
-    r, w = os.pipe()
+def run(case):
+    mode, name = case.split("-")
+    sig = getattr(signal, name)
+    count = kit.Signals()
+    ready, done = kit.Gate(), kit.Gate()
     pid = os.fork()
     if pid == 0:
-        os.close(r)
         try:
-            child(mode, sig, w)
+            os.setpgid(0, 0)
+            if mode == "handler":
+                count.watch(sig, signal.SIGCONT)
+            else:
+                kit.unwatched(signal.SIGHUP, signal.SIGTERM, signal.SIGCONT)
+            ready.open()
+            done.wait(120)
         finally:
             os._exit(0)
-    os.close(w)
     try:
         os.setpgid(pid, pid)
     except OSError:
         pass
-    assert os.read(r, 1) == b"R"
+    if not ready.wait(20):
+        kit.end_all([pid])
+        kit.reap(pid, 2.0)
+        return ["the child did not get ready"]
     os.kill(pid, signal.SIGSTOP)
-    got, status = os.waitpid(pid, os.WUNTRACED)
-    assert os.WIFSTOPPED(status)
-    res = []
-    res.append("stopped(ps %s)" % ps_stat(pid))
+    _, st = os.waitpid(pid, os.WUNTRACED)
+    items = [f"the child after SIGSTOP: {kit.status(st)}, ps {kit.ps_state(pid)}"]
     os.kill(pid, sig)
-    dead = poll_dead(pid, 1.0)
-    if dead:
-        res.append("after %s: died in %.3fs, %s" % (sig.name, dead[0], describe(dead[1])))
-        os.close(r)
-        return "; ".join(res)
-    before = drain(r, 0.05)
-    res.append("after %s: alive 1.0s, ps %s, handler output before CONT %r"
-               % (sig.name, ps_stat(pid), before))
-    os.kill(pid, signal.SIGCONT)
-    dead = poll_dead(pid, 0.5)
-    after = drain(r, 0.3)
-    if dead:
-        res.append("after CONT: died in %.3fs, %s, output %r" % (dead[0], describe(dead[1]), after))
-    else:
-        res.append("after CONT: alive, ps %s, output %r" % (ps_stat(pid), after))
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-    os.close(r)
-    return "; ".join(res)
+    end = gone(pid, 1.0)
+    items.append(f"after {name}, sent while it is stopped: " + (end or "alive one second later"))
+    if end is None:
+        items.append(f"ps for it then: {kit.ps_state(pid)}")
+        items.append(f"its pending signals then: {kit.ps_pending(pid)}")
+        if mode == "handler":
+            items.append(f"handlers that ran in it by then: {count.take()}")
+        os.kill(pid, signal.SIGCONT)
+        end = gone(pid, 0.5)
+        items.append("after SIGCONT: " + (end or "alive half a second later"))
+        if end is None:
+            if mode == "handler":
+                items.append(f"handlers that ran in it from SIGCONT to then: {count.take()}")
+            items.append(f"ps for it then: {kit.ps_state(pid)}")
+            done.open()
+            items.append(f"told to exit: {kit.reap(pid, 3.0)}")
+    count.close()
+    return items
 
 
-def kernel():
-    u = os.uname()
-    tags = [p[5:].split("/")[0] for p in u.version.replace(";", " ").split() if p.startswith("root:xnu")]
-    return " ".join([u.sysname, u.release, u.machine] + tags)
-
-
-def main():
-    runs = int(sys.argv[1]) if len(sys.argv) > 1 else 3
-    print("== stopped_signal", kernel())
-    for mode in ("default", "handler"):
-        for sig in (signal.SIGHUP, signal.SIGTERM):
-            for i in range(runs):
-                print("%-7s %-7s run %d: %s" % (mode, sig.name, i + 1, run(mode, sig)), flush=True)
-
-
-main()
+if __name__ == "__main__":
+    kit.main("stopped_signal", [(c, lambda c=c: run(c)) for c in CASES])

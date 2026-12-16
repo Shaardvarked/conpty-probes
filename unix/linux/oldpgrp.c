@@ -1,28 +1,30 @@
-/* The tty_old_pgrp case: a session leader L with a stopped job J in its own
- * (foreground) group.
- * usage: oldpgrp MODE
- *   a   : L exits while the master is open (O holds it); J holds slave fds.
- *   a2  : as a, but J closed its slave fds, so L holds the last slave fds.
- *   b   : O closes the master first; L ignores SIGHUP (SIG_IGN), then exits.
- *   b2  : as b, but J has recording SIGHUP/SIGCONT handlers (so it survives
- *         and reports what it got).
- * O is a subreaper, so J is reparented to O when L exits and O can see how J
- * ends. J's default SIGHUP disposition is kept except in b2. */
+/* A session leader with a stopped job in its own group: what the job gets from the leader's exit and from the
+ * master's close (Linux).
+ * usage: oldpgrp CASE RUN      CASE: a, a2, b, b2
+ *
+ * O (the owner) holds the master and adopts orphans of the probe, so that it can reap J. L leads a session with
+ * the slave as its controlling terminal, on its descriptors 0, 1 and 2 too. J is L's child and stays in L's own
+ * group, which is the terminal's foreground group; J stops itself (SIGSTOP). L exits by _exit(0) when O says so.
+ *   a    L exits with the master open; J holds the slave and has SIGHUP and SIGCONT at their default actions.
+ *        O then closes the master.
+ *   a2   as a, but J closed its slave descriptors first, so L's are the slave's only opens.
+ *   b    O closes the master first; L ignores SIGHUP; then L exits. J as in a.
+ *   b2   as b, but J counts SIGHUP and SIGCONT.
+ * L counts SIGCONT, and SIGHUP too in a and a2. */
 #include "common.h"
 
 int main(int argc, char **argv)
 {
-	const char *mode = argc > 1 ? argv[1] : "a";
-	int close_first = (mode[0] == 'b');
-	int j_handlers = !strcmp(mode, "b2");
-	int j_closes = !strcmp(mode, "a2");
+	const char *cs = argc > 1 ? argv[1] : "a", *run = argc > 2 ? argv[2] : "1";
+	int close_first = (cs[0] == 'b');
+	int j_handlers = !strcmp(cs, "b2");
+	int j_closes = !strcmp(cs, "a2");
 	char name[128];
 	pid_t L, J = 0;
 
 	owner_init();
-	printf("== oldpgrp probe mode %s, owner pid %d\n", mode, getpid());
 	int m = posix_openpt(O_RDWR | O_NOCTTY);
-	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { perror("pty"); return 2; }
+	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { item("no pty: %s", en(errno)); finish(cs, run); return 2; }
 
 	L = fork();
 	if (L == 0) {
@@ -34,8 +36,7 @@ int main(int argc, char **argv)
 		if (close_first) signal(SIGHUP, SIG_IGN); else set_handler(SIGHUP, h_hup);
 		setsid();
 		int s = open(name, O_RDWR);
-		if (s < 0) { rec("open slave failed"); _exit(1); }
-		ioctl(s, TIOCSCTTY, 0);
+		if (s < 0 || ioctl(s, TIOCSCTTY, 0) < 0) { rec("failed"); _exit(1); }
 		dup2(s, 0); dup2(s, 1); dup2(s, 2);
 		pid_t j = fork();
 		if (j == 0) {
@@ -43,54 +44,61 @@ int main(int argc, char **argv)
 			signal(SIGHUP, SIG_DFL);
 			signal(SIGCONT, SIG_DFL);
 			if (j_handlers) { set_handler(SIGHUP, h_hup); set_handler(SIGCONT, h_cont); }
+			recf("where %s", getpgid(0) == getppid() && getsid(0) == getppid() ? "in L's group and session" : "elsewhere");
 			if (j_closes) { close(0); close(1); close(2); close(s); }
-			recf("job in L's group: pgid=%d sid=%d tcgetpgrp=%d", getpgid(0), getsid(0), j_closes ? -1 : tcgetpgrp(s));
 			raise(SIGSTOP);
-			rec("running again after the stop");
-			for (;;) pause();
+			idle();
 		}
-		recf("ready J=%d; L pgid=%d sid=%d fg pgrp=%d", j, getpgid(0), getsid(0), tcgetpgrp(s));
-		while (!got_usr1) pause();
-		rec("leader exiting (_exit 0)");
+		recf("fg %s", tcgetpgrp(s) == getpid() ? "L's group" : "another group");
+		recf("ready %d", j);
+		wait_flag(SIGUSR1, &got_usr1);
 		_exit(0);
 	}
-
 	track(L);
-	if (!wait_for("ready J=", 3000)) { pid_t a[] = { L }; cleanup(a, 1); return 1; }
-	sscanf(strstr(lastline, "ready J="), "ready J=%d", &J);
+	const char *rdy = said("L", "ready ", 0, 4000);
+	if (!rdy) { item("L did not get ready"); pid_t a[] = { L }; cleanup(a, 1); finish(cs, run); return 1; }
+	sscanf(rdy, "%d", &J);
 	track(J);
-	drain(300);
-	proc_state("J", J);
+	item("J at its start: %s", or_none(said("J", "where ", 0, 1000)));
+	item("the terminal's foreground group: %s", or_none(said("L", "fg ", 0, 0)));
+	for (int i = 0; i < 200 && strncmp(proc_text(J), "stopped", 7); i++) msleep(5);
+	item("J once it has stopped itself, as /proc shows it: %s", proc_text(J));
+	pump(100);
 
+	long t1 = now_us();
 	if (close_first) {
-		rec("closing the master");
 		close(m);
-		rec("closed the master");
-		drain(400);
-		printf("   -- after the master's close, before L exits:\n");
-		proc_state("L", L); proc_state("J", J);
+		pump(400);
+		long t = now_us();
+		item("handlers that ran from the master's close to 0.4 s after it, in L: %s", sigs("L", t1, t));
+		if (j_handlers) item("in J in that time: %s", sigs("J", t1, t));
+		item("L and J then, as /proc shows them: %s / %s", proc_text(L), proc_text(J));
+		t1 = now_us();
 	}
 	kill(L, SIGUSR1);
-	{ int st; waitpid(L, &st, 0); describe_status("L", L, st); }
-	drain(500);
-	printf("   -- after L's exit:\n");
-	proc_state("J", J);
+	item("L's wait status: %s", reap_text(L, 3000));
+	untrack(L);
+	pump(500);
+	long t2 = now_us();
+	if (j_handlers) item("handlers that ran in J from L's exit to 0.5 s after it: %s", sigs("J", t1, t2));
 	{
 		int st;
 		pid_t w = waitpid(J, &st, WNOHANG);
-		if (w == J) describe_status("J", J, st);
-		else printf("   J not ended (waitpid=%d)\n", w);
-		if (w == J) J = 0;
+		if (w == J) { untrack(J); item("J 0.5 s after L's exit: ended, %s", status_text(st)); J = 0; }
+		else item("J 0.5 s after L's exit, as /proc shows it: %s", proc_text(J));
 	}
 	if (!close_first) {
-		rec("closing the master now");
 		close(m);
-		drain(300);
-		if (J) proc_state("J", J);
+		pump(300);
+		if (J) {
+			int st;
+			pid_t w = waitpid(J, &st, WNOHANG);
+			if (w == J) { untrack(J); item("J 0.3 s after the master's close: ended, %s", status_text(st)); J = 0; }
+			else item("J 0.3 s after the master's close, as /proc shows it: %s", proc_text(J));
+		}
 	}
 	pid_t all[] = { J };
 	cleanup(all, 1);
-	drain(50);
-	printf("== done\n");
+	finish(cs, run);
 	return 0;
 }

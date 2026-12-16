@@ -1,7 +1,10 @@
-/* The session leader L closes its only (last) slave descriptor with
- * close(2) while O holds the master. Is the session's controlling tty kept
- * (tty_nr in /proc/self/stat, open("/dev/tty"))? Is any signal sent? Then O
- * closes the master: does the hangup still reach L? */
+/* A session leader closes its only slave descriptor while the master stays open (Linux).
+ * usage: lastslave CASE RUN      CASE: devtty, bare
+ *
+ * O (the owner) holds the master. L leads a session with the slave as its controlling terminal, counts SIGHUP and
+ * SIGCONT, and closes its slave descriptor, the slave's only open. L reads the terminal number of its own
+ * /proc/self/stat before and after. "devtty": L then opens /dev/tty and closes it again. "bare": it does not.
+ * Then O closes the master and looks at L 0.4 s later. */
 #include "common.h"
 
 static long tty_nr(void)
@@ -15,19 +18,19 @@ static long tty_nr(void)
 	b[n] = 0;
 	char *p = strrchr(b, ')');
 	if (!p) return -1;
-	/* fields after ')': state ppid pgrp session tty_nr */
-	char st; int ppid, pgrp, sid, nr;
+	char st; int ppid, pgrp, sid, nr;      /* after ')': state ppid pgrp session tty_nr */
 	if (sscanf(p + 2, "%c %d %d %d %d", &st, &ppid, &pgrp, &sid, &nr) != 5) return -1;
 	return nr;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+	const char *cs = argc > 1 ? argv[1] : "devtty", *run = argc > 2 ? argv[2] : "1";
+	int devtty = !strcmp(cs, "devtty");
 	char name[128];
 	owner_init();
-	printf("== lastslave probe, owner pid %d\n", getpid());
 	int m = posix_openpt(O_RDWR | O_NOCTTY);
-	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { perror("pty"); return 2; }
+	if (m < 0 || grantpt(m) || unlockpt(m) || ptsname_r(m, name, sizeof name)) { item("no pty: %s", en(errno)); finish(cs, run); return 2; }
 	pid_t L = fork();
 	if (L == 0) {
 		role = "L";
@@ -37,25 +40,39 @@ int main(void)
 		set_handler(SIGCONT, h_cont);
 		setsid();
 		int s = open(name, O_RDWR);
-		ioctl(s, TIOCSCTTY, 0);
-		recf("holds slave fd %d only; tty_nr=%ld", s, tty_nr());
+		if (s < 0 || ioctl(s, TIOCSCTTY, 0) < 0) { rec("failed"); _exit(1); }
+		long before = tty_nr();
+		recf("a %s", before > 0 ? "yes" : "no");
 		int c = close(s);
-		recf("close(last slave fd)=%d; tty_nr now=%ld", c, tty_nr());
-		int t = open("/dev/tty", O_RDWR);
-		recf("open(/dev/tty)=%d errno=%s", t, t < 0 ? strerrorname_np(errno) : "-");
-		if (t >= 0) close(t);
-		recf("after closing /dev/tty fd: tty_nr=%ld", tty_nr());
+		recf("b %s", res(c));
+		recf("c %s", tty_nr() == before ? "yes" : "no");
+		if (devtty) {
+			int t = open("/dev/tty", O_RDWR);
+			recf("d %s", t < 0 ? en(errno) : "opens");
+			if (t >= 0) close(t);
+			recf("e %s", tty_nr() == before ? "yes" : "no");
+		}
 		rec("ready");
-		for (;;) pause();
+		idle();
 	}
 	track(L);
-	if (!wait_for(" ready", 3000)) { pid_t a[] = { L }; cleanup(a, 1); return 1; }
-	drain(300);
-	rec("closing the master");
+	if (!said("L", "ready", 0, 4000)) { item("L did not get ready"); pid_t a[] = { L }; cleanup(a, 1); finish(cs, run); return 1; }
+	item("L's terminal number in /proc/self/stat, the slave open, is not 0: %s", or_none(said("L", "a ", 0, 0)));
+	item("L's close of its slave descriptor, the slave's only open: %s", or_none(said("L", "b ", 0, 0)));
+	item("its terminal number after that is the same: %s", or_none(said("L", "c ", 0, 0)));
+	if (devtty) {
+		item("open(\"/dev/tty\") by L then: %s", or_none(said("L", "d ", 0, 0)));
+		item("its terminal number after closing that descriptor is the same: %s", or_none(said("L", "e ", 0, 0)));
+	}
+	pump(300);
+	long t1 = now_us();
+	item("signals in L before the master's close: %s", sigs("L", 0, t1));
 	close(m);
-	drain(400);
+	pump(400);
+	item("signals in L from the master's close to 0.4 s after it: %s", sigs("L", t1, now_us()));
+	item("L then, as /proc shows it: %s", proc_text(L));
 	pid_t all[] = { L };
 	cleanup(all, 1);
-	printf("== done\n");
+	finish(cs, run);
 	return 0;
 }
