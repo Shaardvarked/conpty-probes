@@ -61,6 +61,14 @@ def build(out, src, name, notes, first=()):
     return None
 
 
+def has_sudo():
+    """Whether sudo runs a command here without asking for a password. A BSD guest has no sudo at all."""
+    try:
+        return subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 def descendants(pid):
     """The processes that have pid for an ancestor, as ps lists them now."""
     kids = {}
@@ -123,7 +131,7 @@ def second(runs, out, notes, py):
         exe = build(out, HERE / "darwin" / "spawn.c", "spawn", notes)
         if exe:
             run(out, "spawn", f"spawn {runs}", [str(exe), str(runs)], 300)
-    sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    sudo = has_sudo()
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
     uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
@@ -163,7 +171,7 @@ def third(runs, out, notes):
         else:
             run(out, "fork_cost", f"fork_cost {runs} runtime-jit", [str(signed), str(runs), "runtime-jit"], 600)
     notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
-    sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    sudo = has_sudo()
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
 
 
@@ -222,7 +230,7 @@ def work(runs, out, only="all"):
                         run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
     exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only in ("all", "pidreuse") else None
     if exe:
-        sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+        sudo = sysname == "Linux" and has_sudo()
         run(out, "pidreuse", "pidreuse 1", (["sudo", "-n"] if sudo else []) + [str(exe), "1"], 3300)
     notes = list(dict.fromkeys(notes))                   # a note that two batches wrote alike is kept once
     (out / "notes.txt").write_text("\n".join(notes) + ("\n" if notes else ""))

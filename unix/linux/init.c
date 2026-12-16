@@ -10,7 +10,8 @@
  *     @SECONDS words -- command arguments
  * which is printed as "##### words" and may run for SECONDS: after that every
  * process but this one and PID 1 is killed and "##### timeout after SECONDS s"
- * is printed where the exit status would be. */
+ * is printed where the exit status would be. One more child of PID 1 leads a
+ * session of its own and only waits, until a time limit's kill ends it. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -62,6 +63,13 @@ int main(void)
 	uname(&u);
 	printf("== system: %s %s %s %s\n", u.sysname, u.release, u.version, u.machine);
 	fflush(stdout);
+
+	pid_t idle = fork();                     /* a process of root's that leads a group and a session of its own and does
+	                                          * nothing: killpg.py's refusing case looks for such a group */
+	if (idle == 0) {
+		setsid();
+		for (;;) pause();
+	}
 
 	pid_t sh = fork();
 	if (sh == 0) {
