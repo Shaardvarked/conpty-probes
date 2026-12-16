@@ -1,0 +1,99 @@
+name: unix-probes
+
+# Dispatch only. native: unix/run_native.py on each runner named. qemu: unix/qemu.sh for each mainline kernel
+# build named, on ubuntu-24.04. See unix/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "runs of each case"
+        type: string
+        default: "3"
+      native:
+        description: "comma-separated runners for the native runs (empty: none)"
+        type: string
+        default: "macos-15,macos-15-intel,macos-26,macos-26-intel,ubuntu-22.04,ubuntu-24.04,ubuntu-26.04,ubuntu-22.04-arm,ubuntu-24.04-arm,ubuntu-26.04-arm"
+      kernels:
+        description: "comma-separated mainline kernel builds for QEMU (empty: none)"
+        type: string
+        default: "v5.4,v5.10,v5.15,v6.1,v6.6,v6.8,v6.9,v6.12,v6.18,v6.19,v7.0,v7.1,v7.2,v7.3,v7.4-rc7"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.p.outputs.native }}
+      kernels: ${{ steps.p.outputs.kernels }}
+      runs: ${{ steps.p.outputs.runs }}
+    steps:
+      - id: p
+        env:
+          NATIVE: ${{ inputs.native }}
+          KERNELS: ${{ inputs.kernels }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          for key in ("NATIVE", "KERNELS"):
+              items = [x.strip() for x in os.environ[key].split(",") if x.strip()]
+              assert all(re.fullmatch(r"[A-Za-z0-9._-]+", x) for x in items), items
+              print(f"{key.lower()}={json.dumps(items)}")
+          runs = int(os.environ["RUNS"])
+          assert 1 <= runs <= 20, runs
+          print(f"runs={runs}")
+          PY
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.native != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.native) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the probes
+        env:
+          RUNS: ${{ needs.plan.outputs.runs }}
+        run: python3 -I unix/run_native.py "$RUNS" out
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-native-${{ matrix.runner }}
+          path: out
+          retention-days: 1
+
+  qemu:
+    needs: plan
+    if: needs.plan.outputs.kernels != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ${{ fromJSON(needs.plan.outputs.kernels) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 cpio
+          sudo chmod 666 /dev/kvm || true
+      - name: Boot the kernel and run the probes
+        env:
+          KERNEL: ${{ matrix.kernel }}
+          RUNS: ${{ needs.plan.outputs.runs }}
+        run: sh unix/qemu.sh "$KERNEL" "$RUNS" out
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-qemu-${{ matrix.kernel }}
+          path: out
+          retention-days: 1
