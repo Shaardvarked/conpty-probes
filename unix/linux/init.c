@@ -3,10 +3,18 @@
  * serial port, runs each line of /run.list as a command, one after the other
  * (all of them in one session, led by a child of PID 1 that has no
  * controlling terminal), reaps the orphans they leave, and resets the
- * machine, which ends QEMU when it was started with -no-reboot. */
+ * machine, which ends QEMU when it was started with -no-reboot.
+ *
+ * A line is a command and its arguments, printed as "##### name arguments"
+ * with the command's last path component for its name. Or it is
+ *     @SECONDS words -- command arguments
+ * which is printed as "##### words" and may run for SECONDS: after that every
+ * process but this one and PID 1 is killed and "##### timeout after SECONDS s"
+ * is printed where the exit status would be. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +24,15 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
+
+static double now(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
 
 int main(void)
 {
@@ -54,13 +70,26 @@ int main(void)
 		FILE *f = fopen("/run.list", "re");
 		if (!f) printf("no /run.list: %s\n", strerror(errno));
 		while (f && fgets(line, sizeof line, f)) {
-			char *argv[16];
-			int n = 0;
-			for (char *t = strtok(line, " \n"); t && n < 15; t = strtok(NULL, " \n")) argv[n++] = t;
-			argv[n] = NULL;
-			if (!n || argv[0][0] == '#') continue;
+			char *words[32], **argv = words;
+			int n = 0, limit = 0, late = 0;
+			for (char *t = strtok(line, " \n"); t && n < 31; t = strtok(NULL, " \n")) words[n++] = t;
+			words[n] = NULL;
+			if (!n || words[0][0] == '#') continue;
 			printf("#####");
-			for (int i = 0; i < n; i++) printf(" %s", i ? argv[i] : (strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0]));
+			if (words[0][0] == '@') {
+				int sep = 1;
+				limit = atoi(words[0] + 1);
+				while (sep < n && strcmp(words[sep], "--")) sep++;
+				for (int i = 1; i < sep; i++) printf(" %s", words[i]);
+				if (limit <= 0 || sep + 1 >= n) {
+					printf("\n##### not run: the line is not \"@SECONDS words -- command\"\n");
+					fflush(stdout);
+					continue;
+				}
+				argv = words + sep + 1;
+			} else {
+				for (int i = 0; i < n; i++) printf(" %s", i ? argv[i] : (strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0]));
+			}
 			printf("\n");
 			fflush(stdout);
 			pid_t p = fork();
@@ -69,8 +98,20 @@ int main(void)
 				printf("exec %s: %s\n", argv[0], strerror(errno));
 				_exit(127);
 			}
-			while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
-			printf("##### exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+			double t0 = now();
+			for (;;) {
+				pid_t w = waitpid(p, &st, limit ? WNOHANG : 0);
+				if (w == p || (w < 0 && errno != EINTR)) break;
+				if (limit && now() - t0 > limit) {     /* kill(-1) spares PID 1 and the caller */
+					kill(-1, SIGKILL);
+					while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
+					late = 1;
+					break;
+				}
+				if (limit) usleep(20000);
+			}
+			if (late) printf("##### timeout after %d s\n", limit);
+			else printf("##### exit %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
 			fflush(stdout);
 		}
 		printf("== end of list\n");

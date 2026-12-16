@@ -16,6 +16,7 @@ killed; one that SIGKILL does not end either is left, and the next probe starts.
 added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second batch's first runs are run."""
 import os
 import platform
+import pwd
 import subprocess
 import sys
 from pathlib import Path
@@ -124,7 +125,8 @@ def second(runs, out, notes, py):
             run(out, "spawn", f"spawn {runs}", [str(exe), str(runs)], 300)
     sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
-    run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(os.getuid())), 300)
+    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
+    run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
     run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
 
 
@@ -200,6 +202,9 @@ def work(runs, out, only="all"):
             run(out, "spawn_fail", f"spawn_fail {runs} threads", [str(exe), str(runs), "threads"], 1800)
     elif only == "sessid":
         sessid(runs, out, notes)
+    elif only == "python":
+        for name in FIRST:
+            run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
     elif only == "sidreuse":
         exe = build(out, HERE / "c" / "sidreuse.c", "sidreuse", notes)
         if exe:
@@ -229,8 +234,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "sessid", "sidreuse", "second", "followup", "third", "both"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, second, followup, third or both")
+    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

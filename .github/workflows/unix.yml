@@ -23,7 +23,7 @@ on:
         type: string
         default: "none"
       probes:
-        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), second for the second batch alone, followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs)"
+        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), python for the first batch's Python probes alone, second for the second batch alone (python and second also in the qemu jobs), followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs)"
         type: string
         default: "all"
 
@@ -64,7 +64,7 @@ jobs:
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "second", "followup", "third", "both"), probes
+          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "second", "followup", "third", "both"), probes
           print(f"probes={probes}")
           PY
 
@@ -100,7 +100,7 @@ jobs:
       matrix:
         kernel: ${{ fromJSON(needs.plan.outputs.kernels) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
       - name: Install QEMU
