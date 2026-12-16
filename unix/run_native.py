@@ -8,7 +8,7 @@ on Linux the C probes of linux/. pidreuse runs through sudo where sudo asks for 
 it can set the next process number. All probes run one after the other in one session, led by this program's
 child, which has no controlling terminal; their standard input is /dev/null. Nothing is installed, and nothing is
 written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only c/pidreuse.c is built and run,
-with "sessid" only c/sessid.c. With "second" the second batch is run and nothing else: py/kq_signal.py,
+with "sessid" only c/sessid.c, with "sidreuse" only c/sidreuse.c. With "second" the second batch is run and nothing else: py/kq_signal.py,
 kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, and on Darwin darwin/spawn.c.
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
 refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
@@ -200,6 +200,10 @@ def work(runs, out, only="all"):
             run(out, "spawn_fail", f"spawn_fail {runs} threads", [str(exe), str(runs), "threads"], 1800)
     elif only == "sessid":
         sessid(runs, out, notes)
+    elif only == "sidreuse":
+        exe = build(out, HERE / "c" / "sidreuse.c", "sidreuse", notes)
+        if exe:
+            run(out, "sidreuse", f"sidreuse {runs}", [str(exe), str(runs)], 3600)
     elif only != "pidreuse":
         sessid(runs, out, notes)
         for name in FIRST:
@@ -225,7 +229,7 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "sessid", "second", "followup", "third", "both"):
+    if only not in ("all", "pidreuse", "sessid", "sidreuse", "second", "followup", "third", "both"):
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
