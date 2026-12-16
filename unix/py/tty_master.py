@@ -13,6 +13,12 @@ leader-killed       L is killed by SIGKILL
 clocal-set          the terminal has CLOCAL set; the top process closes the master; L, F, B and D live. D, a fourth
                     process of the session in a group of its own, opens /dev/tty before and after; then L exits.
 clocal-clear        the same with CLOCAL clear
+clocal-set-first-open, clocal-clear-first-open
+                    the same two, but D's open after the master's close is the first open of /dev/tty that any
+                    process of the session makes
+open-ctty           a process that has just called setsid opens the slave by its path, without O_NOCTTY, and then
+                    opens /dev/tty; no process has the terminal for its controlling terminal before
+open-ctty-noctty    the same, the first open with O_NOCTTY
 master-pgrp         tcgetpgrp on the master, stage by stage
 outq                TIOCOUTQ and FIONREAD with 10 bytes of output unread
 slave-close-*       L, alone, closes its slave descriptor, the only one there is: unread (after writing 10 bytes that
@@ -35,6 +41,7 @@ master-pgrp and outq, and blocking in the others.
 import ctypes
 import fcntl
 import os
+import select
 import signal
 import struct
 import sys
@@ -277,8 +284,8 @@ def leader_killed(s):
     return out
 
 
-def clocal(s):
-    out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"]
+def clocal(s, prior=True):
+    out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"] if prior else []
     t = time.monotonic()
     s.close_master()
     out.append(f"at the master's close: {s.got(t)}")
@@ -299,6 +306,34 @@ def clocal(s):
         r = kit._wait(s.leader, 2.0)
         out.append(f"D is killed, L after that: {r}, {time.monotonic() - t:.3f} s later" if r else "D is killed, L after that: cannot be reaped 2 s later")
     return out
+
+
+def open_ctty(noctty):
+    def f():
+        master, slave = os.openpty()
+        name = os.ttyname(slave)
+        os.close(slave)
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(master)
+            os.setsid()
+            fd, err = raw_open(name, os.O_RDWR | (os.O_NOCTTY if noctty else 0))
+            tty, tty_err = raw_open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+            fg = kit.attempt(os.tcgetpgrp, fd) if fd >= 0 else "not asked"
+            text = (f"its open of the slave: {err or 'ok'}; its open of /dev/tty then: {tty_err or 'ok'}; "
+                    f"tcgetpgrp on the slave: {'its own group' if fg == str(os.getpid()) else ('the number ' + fg if fg.isdigit() else fg)}")
+            os.write(w, text.encode())
+            os._exit(0)
+        os.close(w)
+        try:
+            ready = select.select([r], [], [], 3)[0]
+            return os.read(r, 1024).decode().split("; ") if ready else ["the process's report: not returned 3 s later"]
+        finally:
+            kit.end_all([pid])
+            kit._wait(pid, 2.0)
+            os.close(r), os.close(master)
+    return f
 
 
 def master_pgrp(s):
@@ -407,7 +442,9 @@ def exit_wait(what):
 
 
 CASES = [("signals", case(signals)), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
-         ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F"))]
+         ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F")),
+         ("clocal-set-first-open", case(lambda s: clocal(s, False), "FBD", clocal=True)), ("clocal-clear-first-open", case(lambda s: clocal(s, False), "FBD", clocal=False)),
+         ("open-ctty", open_ctty(False)), ("open-ctty-noctty", open_ctty(True))]
 CASES += [(f"slave-close-{w}", case(slave_close(w), "", nonblocking=(w == "unread-nonblocking"))) for w in ("unread", "unread-nonblocking", "read", "empty")]
 CASES += [(f"exit-alone-{w}", case(exit_alone, "", nonblocking=(w == "nonblocking"))) for w in ("blocking", "nonblocking")]
 CASES += [(f"exit-wait-{w}", case(exit_wait(w), "B", nonblocking=(w == "nonblocking"))) for w in ("none", "kill", "read", "close", "flush-in", "flush-out", "revoke", "nonblocking")]

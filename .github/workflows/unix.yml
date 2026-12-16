@@ -23,7 +23,7 @@ on:
         type: string
         default: "none"
       probes:
-        description: "all, pidreuse for that probe alone, or second for the second batch alone (native and bsd jobs)"
+        description: "all, pidreuse for that probe alone, second for the second batch alone, or followup for its added cases (native and bsd jobs)"
         type: string
         default: "all"
 
@@ -64,7 +64,7 @@ jobs:
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "second"), probes
+          assert probes in ("all", "pidreuse", "second", "followup"), probes
           print(f"probes={probes}")
           PY
 
