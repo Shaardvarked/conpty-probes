@@ -115,6 +115,10 @@ FOLLOWUP = {"tty_master": ("queues-other-ways",)}     # the cases added after th
 def second(runs, out, notes, py):
     """The second batch."""
     darwin = os.uname().sysname == "Darwin"
+    if os.uname().sysname == "Linux":                 # no kqueue; proc_state, traced and refuse are written for Darwin and the BSDs
+        run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
+        run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        return
     for name in ("kq_signal", "kq_proc", "kq_tty", "proc_state"):
         run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 900)
     env = dict(os.environ)
@@ -136,6 +140,7 @@ def second(runs, out, notes, py):
     uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
     run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
+    run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
 
 
 def third(runs, out, notes):

@@ -81,7 +81,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
 SYS = os.uname().sysname
-TIOCSIG = {"Darwin": 0x2000745F, "FreeBSD": 0x2004745F, "Linux": 0x40045436}.get(SYS)
+# each system's own value (sys/ttycom.h; Linux: asm-generic/ioctls.h); OpenBSD's takes a pointer to the signal's number, the others the number
+TIOCSIG = {"Darwin": 0x2000745F, "FreeBSD": 0x2004745F, "NetBSD": 0x2000745F, "DragonFly": 0x2000745F, "OpenBSD": 0x8004745F, "Linux": 0x40045436}.get(SYS)
 CAUGHT = (signal.SIGHUP, signal.SIGCONT, signal.SIGINT, signal.SIGWINCH, signal.SIGTERM, signal.SIGQUIT, signal.SIGTSTP)
 
 
@@ -110,6 +111,10 @@ def ok(f, *a):
         return kit.en(e.errno)
 
 
+def tiocsig(fd, sig):
+    return ok(fcntl.ioctl, fd, TIOCSIG, struct.pack("i", int(sig)) if SYS == "OpenBSD" else int(sig))
+
+
 def size(fd, rows, cols):
     return ok(fcntl.ioctl, fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -125,6 +130,8 @@ def raw_open(path, flags):
 
 
 def revoke(path):
+    if not hasattr(LIBC, "revoke"):
+        return "this system's C library has no revoke"
     ctypes.set_errno(0)
     return "ok" if LIBC.revoke(path.encode()) == 0 else kit.en(ctypes.get_errno())
 
@@ -318,7 +325,7 @@ def signals(s):
         out.append(f"TIOCOUTQ on the master: {count(s.master, termios.TIOCOUTQ)}")
         for sig in (signal.SIGINT, signal.SIGHUP):
             t = time.monotonic()
-            out.append(f"TIOCSIG {kit.NAMES[sig]} on the master: {ok(fcntl.ioctl, s.master, TIOCSIG, int(sig))}")
+            out.append(f"TIOCSIG {kit.NAMES[sig]} on the master: {tiocsig(s.master, sig)}")
             out.append(f"recorded {kit.NAMES[sig]}: {s.got(t, 0.3)}")
             if sig == signal.SIGINT:
                 out += [f"TIOCOUTQ on the master after TIOCSIG SIGINT: {count(s.master, termios.TIOCOUTQ)}", f"the master reads after TIOCSIG SIGINT: {rd(s.master)}"]
@@ -340,7 +347,7 @@ def tiocsig_queues(s):
         out += [f"{mode}, F writes 10 bytes: {s.ask('F', 'w')}", f"{mode}, the master's write of a 4-byte line: {kit.attempt(os.write, s.master, b'abc' + bytes([10]))}",
                 f"{mode}, TIOCOUTQ on the master before: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave before, asked by F: {s.ask('F', 'i')}"]
         t = time.monotonic()
-        out += [f"{mode}, TIOCSIG {name} on the master: {ok(fcntl.ioctl, s.master, TIOCSIG, int(sig))}", f"{mode}, recorded {name}: {s.got(t, 0.3)}",
+        out += [f"{mode}, TIOCSIG {name} on the master: {tiocsig(s.master, sig)}", f"{mode}, recorded {name}: {s.got(t, 0.3)}",
                 f"{mode}, TIOCOUTQ on the master after: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave after: {s.ask('F', 'i')}",
                 f"{mode}, the master reads: {rd(s.master)}", f"{mode}, F's read of the slave: {s.ask('F', 'r')}"]
     return out

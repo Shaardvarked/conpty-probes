@@ -4,7 +4,7 @@
 #   sh unix/qemu.sh VERSION RUNS OUTDIR [WHAT]    VERSION as in https://kernel.ubuntu.com/mainline/ (v6.1, v7.4-rc7)
 #
 # WHAT: "sessid": only c/sessid.c runs in the guest. "python": only the Python probes of the first batch.
-# "second": only the Python probes of the second batch. "pidfdstate": only linux/pidfdstate.c. Any other word,
+# "second": only the second batch's probes of the master's side (py/tty_master.py, py/master_end.py). "pidfdstate": only linux/pidfdstate.c. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
 # Needs gcc with a static libc, cpio, dpkg-deb, curl, ldd, python3, ps and qemu-system-x86_64. The kernel image is
@@ -37,12 +37,11 @@ done
 gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
 gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
-SECOND="kq_signal kq_proc kq_tty proc_state traced refuse tty_master"
+SECOND="tty_master master_end"
 python_lines() {      # one line of run.list for each probe named, each with the time run_native.py allows it
     limit=$1; shift
     for p in "$@"; do
-        case $p in refuse) echo "@$limit $p $RUNS -- /usr/bin/python3 -I /probes/py/$p.py $RUNS 65534" ;;
-                   *) echo "@$limit $p $RUNS -- /usr/bin/python3 -I /probes/py/$p.py $RUNS" ;; esac
+        echo "@$limit $p $RUNS -- /usr/bin/python3 -I /probes/py/$p.py $RUNS"
     done
 }
 if [ "$ONLY" != sessid ]; then      # this machine's python3 and ps, with what they load
