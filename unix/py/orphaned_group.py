@@ -54,7 +54,11 @@ def serve(gate, log, who, kids):
 
 def where(names):
     """"in T's group, in L's session, its parent is T" for the calling process."""
-    return f"in {names.get(os.getpgrp(), 'another')} group, in {names.get(os.getsid(0), 'another')} session, its parent is {names.get(os.getppid(), 'another process').replace(chr(39) + 's', '')}"
+    try:
+        sess = f"in {names.get(os.getsid(0), 'another')} session"
+    except OSError as e:
+        sess = f"getsid(0) gives {kit.en(e.errno)}"
+    return f"in {names.get(os.getpgrp(), 'another')} group, {sess}, its parent is {names.get(os.getppid(), 'another process').replace(chr(39) + 's', '')}"
 
 
 def member(case, log, sig, names, done):

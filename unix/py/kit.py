@@ -236,7 +236,8 @@ class Signals:
     watch(): from then on the interpreter's own C handler writes each signal's number to a pipe at the moment it
     runs. The top process calls take() to get, as words, what ran since its last take(): "SIGHUP once, SIGCONT
     once", or "no signal". Two signals of one kind that are pending together reach a process as one, so "once" is
-    one run of the handler. The order in which handlers ran is not given."""
+    one run of the handler. The order in which handlers ran is not given. SIGALRM is left out: a probe uses it as
+    its own timer."""
 
     def __init__(self):
         self.r, self.w = os.pipe()
@@ -257,7 +258,7 @@ class Signals:
                 break
             if not chunk:
                 break
-            seen += list(chunk)
+            seen += [n for n in chunk if n != signal.SIGALRM]      # SIGALRM is a probe's own timer
         if not seen:
             return "no signal"
         return ", ".join(f"{NAMES.get(n, n)} {TIMES.get(seen.count(n), f'{seen.count(n)} times')}" for n in sorted(set(seen)))
