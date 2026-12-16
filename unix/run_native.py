@@ -183,7 +183,20 @@ def sessid(runs, out, notes):
 
 FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
 LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2"]), ("lastslave", ["devtty", "bare"]),
-           ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"])]
+           ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"]),
+           ("pidfdstate", ["life", "exec", "other"])]
+
+
+def linux_c(runs, out, notes, names=None):
+    """The C probes of unix/linux, all of them or those named; on Linux alone."""
+    if os.uname().sysname != "Linux":
+        return
+    for name, cases in LINUX_C:
+        exe = build(out, HERE / "linux" / f"{name}.c", name, notes) if names is None or name in names else None
+        for case in cases if exe else []:
+            for n in range(1, runs + 1):
+                args = ([case] if case else []) + [str(n)]
+                run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
 
 
 def work(runs, out, only="all"):
@@ -213,6 +226,8 @@ def work(runs, out, only="all"):
     elif only == "python":
         for name in FIRST:
             run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
+    elif only == "pidfdstate":
+        linux_c(runs, out, notes, ("pidfdstate",))
     elif only == "sidreuse":
         exe = build(out, HERE / "c" / "sidreuse.c", "sidreuse", notes)
         if exe:
@@ -221,13 +236,7 @@ def work(runs, out, only="all"):
         sessid(runs, out, notes)
         for name in FIRST:
             run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
-        if sysname == "Linux":
-            for name, cases in LINUX_C:
-                exe = build(out, HERE / "linux" / f"{name}.c", name, notes)
-                for case in cases if exe else []:
-                    for n in range(1, runs + 1):
-                        args = ([case] if case else []) + [str(n)]
-                        run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
+        linux_c(runs, out, notes)
     exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only in ("all", "pidreuse") else None
     if exe:
         sudo = sysname == "Linux" and has_sudo()
@@ -242,8 +251,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "second", "followup", "third", "both"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, second, followup, third or both")
+    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
