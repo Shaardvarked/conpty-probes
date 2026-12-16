@@ -13,7 +13,7 @@
  * handed out have passed it twice and the forks number 1.9 times the largest
  * process number (a system that hands numbers out at random "passes" a target
  * every few forks). The sweep is made only when the largest process number is
- * below 200000.
+ * at most 1000000, and it stops after 2.6 times that many forks.
  * Linux, as root: also "next": /proc/sys/kernel/ns_last_pid is set to the
  * target's number less one and one child is forked; and clone3 with set_tid
  * naming the target's number.
@@ -68,6 +68,8 @@ static long pid_max(void)
 	return v;
 #elif defined(__NetBSD__)
 	return 30000;
+#elif defined(__DragonFly__)
+	return 999999;
 #else
 	return 99999;
 #endif
@@ -145,7 +147,7 @@ static void next_and_clone3(struct target *t, int n)
 
 static void all(struct target *t, int n, long max_forks, long pmax)
 {
-	if (pmax > 0 && pmax < 200000) {
+	if (pmax > 0 && pmax <= 1000000) {
 		long forks = sweep(t, n, max_forks, pmax);
 		report_sweep(t, n, forks);
 	} else printf("   sweep: not made (largest process number %ld)\n", pmax);
@@ -156,8 +158,8 @@ static void all(struct target *t, int n, long max_forks, long pmax)
 
 int main(int argc, char **argv)
 {
-	long max_forks = argc > 1 ? atol(argv[1]) : 260000;
 	long pmax = pid_max();
+	long max_forks = argc > 1 ? atol(argv[1]) : pmax * 26 / 10;
 	int pg[2], ps[2], hold[2];
 	pid_t P = 0, Q = 0;
 	char c;
