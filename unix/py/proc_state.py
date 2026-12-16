@@ -15,6 +15,8 @@ set.
 running          C runs
 stopped          C was stopped by SIGSTOP. waitid is asked with each set of options: WEXITED, WSTOPPED, WCONTINUED,
                  and none of the three, each with WNOHANG and WNOWAIT.
+stopped-taken    C was stopped by SIGSTOP. waitid for an exit is asked with WNOHANG and without WNOWAIT, twice; then
+                 with WNOWAIT; then C is continued and stopped again, and waitid is asked with WNOWAIT.
 zombie           C has exited 3 and is not reaped; then it is reaped and nine of the questions are asked again
 killed           C was killed by SIGKILL and is not reaped
 in-exit          C leads a session whose terminal holds 10 bytes that nobody reads. H, a child of C in a group of its
@@ -197,6 +199,26 @@ def stopped():
         finish(pid)
 
 
+def stopped_taken():
+    pid, _ = child()
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        kit.pause(0.2)
+        out = [f"waitid for an exit, WNOHANG, without WNOWAIT: {waitid(pid, WEXITED | WNOHANG)}", f"that waitid a second time: {waitid(pid, WEXITED | WNOHANG)}",
+               f"waitid for an exit, WNOHANG and WNOWAIT, after those: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
+               f"waitid for a stop, WNOHANG and WNOWAIT, after those: {waitid(pid, WSTOPPED | WNOHANG | WNOWAIT)}",
+               f"the full record then: {record(pid, 'full', False)}"]
+        os.kill(pid, signal.SIGCONT)
+        kit.pause(0.2)
+        out.append(f"C is continued, waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}")
+        os.kill(pid, signal.SIGSTOP)
+        kit.pause(0.2)
+        out.append(f"C is stopped again, waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}")
+        return out
+    finally:
+        finish(pid)
+
+
 def ended(sig):
     def f():
         pid, go = child(3)
@@ -287,5 +309,5 @@ if os.uname().sysname != "Darwin":
     kit.header("proc_state")
     print("not asked on this system")
     sys.exit(0)
-kit.main("proc_state", [("running", running), ("stopped", stopped), ("zombie", ended(None)), ("killed", ended(signal.SIGKILL)), ("in-exit", in_exit), ("pid1", pid1),
+kit.main("proc_state", [("running", running), ("stopped", stopped), ("stopped-taken", stopped_taken), ("zombie", ended(None)), ("killed", ended(signal.SIGKILL)), ("in-exit", in_exit), ("pid1", pid1),
                         ("sigchld-ignored", sigchld_ignored)])

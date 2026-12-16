@@ -94,7 +94,7 @@ def run(out, outfile, label, cmd, timeout, env=None):
                 f.write(f"##### timeout after {timeout} s, and SIGKILL did not end it\n")
 
 
-FOLLOWUP = ("clocal-set-first-open", "clocal-clear-first-open", "open-ctty", "open-ctty-noctty", "revoke-live", "input-full-cooked", "input-full-raw", "pair")
+FOLLOWUP = {"proc_state": ("stopped-taken",), "tty_master": ("clocal-clear-first-open-b-before",)}     # the cases added after the last whole run
 
 
 def second(runs, out, notes, py):
@@ -176,8 +176,8 @@ def work(runs, out, only="all"):
         second(runs, out, notes, py)
         third(runs, out, notes)
     elif only == "followup":
-        run(out, "kq_signal", f"kq_signal {runs} followup", py("kq_signal.py", str(runs), "exec"), 300)
-        run(out, "tty_master", f"tty_master {runs} followup", py("tty_master.py", str(runs), *FOLLOWUP), 600)
+        for name, cases in FOLLOWUP.items():
+            run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
     elif only != "pidreuse":
         for variant in ("close-first", "exit-first"):
             for _ in range(runs):

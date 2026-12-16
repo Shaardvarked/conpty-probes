@@ -22,6 +22,9 @@ clocal-set-first-open, clocal-clear-first-open
                     process of the session makes
 clocal-set-first-open-nonblocking, clocal-clear-first-open-nonblocking
                     the same two, D's open made with O_NONBLOCK
+clocal-clear-first-open-b-before
+                    as clocal-clear-first-open, but B has opened and closed /dev/tty before the master's close; D's
+                    open after it is D's first
 open-ctty           a process that has just called setsid opens the slave by its path, without O_NOCTTY, and then
                     opens /dev/tty; no process has the terminal for its controlling terminal before
 open-ctty-noctty    the same, the first open with O_NOCTTY
@@ -347,8 +350,10 @@ def leader_killed(s):
     return out
 
 
-def clocal(s, prior=True, nonblock=False):
+def clocal(s, prior=True, nonblock=False, other=False):
     out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"] if prior else []
+    if other:
+        out.append(f"B's open of /dev/tty, the master open: {s.ask('B', 't')}")
     t = time.monotonic()
     s.close_master()
     out.append(f"at the master's close: {s.got(t)}")
@@ -597,6 +602,7 @@ CASES = [("signals", case(signals)), ("tiocsig-queues", case(tiocsig_queues, "F"
          ("clocal-set-first-open", case(lambda s: clocal(s, False), "FBD", clocal=True)), ("clocal-clear-first-open", case(lambda s: clocal(s, False), "FBD", clocal=False)),
          ("clocal-set-first-open-nonblocking", case(lambda s: clocal(s, False, True), "FBD", clocal=True)),
          ("clocal-clear-first-open-nonblocking", case(lambda s: clocal(s, False, True), "FBD", clocal=False)),
+         ("clocal-clear-first-open-b-before", case(lambda s: clocal(s, False, False, True), "FBD", clocal=False)),
          ("open-ctty", open_ctty(False)), ("open-ctty-noctty", open_ctty(True)), ("revoke-live", case(revoke_live, "FBD")),
          ("input-full-cooked", case(input_full(False), "F")), ("input-full-cooked-noecho", case(input_full(False, echo=False), "F")),
          ("input-full-cooked-drained", case(input_full(False, drain=True), "F")), ("input-full-raw", case(input_full(True), "F")), ("pair", pair)]
