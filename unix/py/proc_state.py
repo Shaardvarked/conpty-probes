@@ -4,14 +4,23 @@ WNOWAIT, and an exit watch. Darwin only.
 
   python3 -I proc_state.py RUNS [case ...]
 
-The top process asks about its own child C, which is in a group of its own.
+The top process asks about its own child C, which is in a group of its own. The runner starts this probe in a
+session that has no controlling terminal; started from a terminal, C's records also carry CTTY and CONTROLT.
+
+The two records are libproc's proc_pidinfo with PROC_PIDT_SHORTBSDINFO (the short record) and PROC_PIDTBSDINFO (the
+full record), each asked without and with the argument that asks for zombies too. Of a record's flags the probe
+names seven: TRACED, INEXIT, SLEADER, CTTY, CONTROLT, PSUGID, EXEC. "none of them" means that none of the seven is
+set.
 
 running          C runs
-stopped          C was stopped by SIGSTOP
-zombie           C has exited 3 and is not reaped; then it is reaped and the questions are asked again
+stopped          C was stopped by SIGSTOP. waitid is asked with each set of options: WEXITED, WSTOPPED, WCONTINUED,
+                 and none of the three, each with WNOHANG and WNOWAIT.
+zombie           C has exited 3 and is not reaped; then it is reaped and nine of the questions are asked again
 killed           C was killed by SIGKILL and is not reaped
-in-exit          C leads a session whose terminal holds 10 bytes that nobody reads, another process holds the slave,
-                 and C has called _exit 0.4 s ago
+in-exit          C leads a session whose terminal holds 10 bytes that nobody reads. H, a child of C in a group of its
+                 own that is not the terminal's foreground group, holds the slave too and lives on. C has called
+                 _exit 0.4 s ago. 1.5 s after the questions the top process looks at C and H again, and then reads
+                 the master.
 pid1             process 1, which another user owns
 sigchld-ignored  the top process ignores SIGCHLD; C exits
 """
@@ -52,7 +61,7 @@ FLAGS = [(2, "TRACED"), (4, "INEXIT"), (0x20, "SLEADER"), (0x40, "CTTY"), (0x80,
 CODES = {1: "CLD_EXITED", 2: "CLD_KILLED", 3: "CLD_DUMPED", 4: "CLD_TRAPPED", 5: "CLD_STOPPED", 6: "CLD_CONTINUED"}
 PROC_PIDTBSDINFO, PROC_PIDT_SHORTBSDINFO = 3, 13
 PROC_ALL_PIDS, PROC_PGRP_ONLY, PROC_PPID_ONLY = 1, 2, 6
-P_PID, WNOHANG, WEXITED, WSTOPPED, WNOWAIT = 1, 1, 4, 8, 0x20
+P_PID, WNOHANG, WEXITED, WSTOPPED, WCONTINUED, WNOWAIT = 1, 1, 4, 8, 0x10, 0x20
 NOTE_EXITSTATUS = 0x04000000
 
 
@@ -77,9 +86,9 @@ def listed(kind, info, pid):
     buf = (ctypes.c_int * 8192)()
     ctypes.set_errno(0)
     n = LIBC.proc_listpids(kind, info, buf, ctypes.sizeof(buf))
-    if n <= 0:
+    if n < 0 or (n == 0 and ctypes.get_errno()):
         return kit.en(ctypes.get_errno())
-    return "lists it" if pid in buf[:n // 4] else "does not list it"
+    return "lists it" if pid in buf[:n // 4] else ("does not list it" if n else "gives an empty list")
 
 
 def waitid(pid, options):
@@ -133,9 +142,21 @@ def asked(pid, mine=True, sid=None):
         out += [f"the null signal to its group: {call(os.kill, -pid, 0)}", f"getpgid: {number(os.getpgid, pid, names)}", f"getsid: {number(os.getsid, pid, names)}",
                 f"the list of the top process's children: {listed(PROC_PPID_ONLY, me, pid)}", f"the list of its group: {listed(PROC_PGRP_ONLY, pid, pid)}",
                 f"the list of all processes: {listed(PROC_ALL_PIDS, 0, pid)}", f"an exit watch on it: {watch(pid)}",
-                f"waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}", f"the same again: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
-                f"waitid for a stop, WNOHANG and WNOWAIT: {waitid(pid, WSTOPPED | WNOHANG | WNOWAIT)}"]
+                f"waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
+                f"waitid for an exit, WNOHANG and WNOWAIT, asked again: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
+                f"waitid for a stop, WNOHANG and WNOWAIT: {waitid(pid, WSTOPPED | WNOHANG | WNOWAIT)}",
+                f"waitid for a continue (WCONTINUED), WNOHANG and WNOWAIT: {waitid(pid, WCONTINUED | WNOHANG | WNOWAIT)}",
+                f"waitid with WNOHANG and WNOWAIT and none of WEXITED, WSTOPPED, WCONTINUED: {waitid(pid, WNOHANG | WNOWAIT)}"]
     return out
+
+
+def after_reap(pid):
+    """The questions that are asked again once C was reaped."""
+    return [f"after the reap, the short record, zombies asked for: {record(pid, 'short', True)}", f"after the reap, proc_pidpath: {path(pid)}",
+            f"after the reap, the null signal to it: {call(os.kill, pid, 0)}", f"after the reap, the null signal to its group: {call(os.kill, -pid, 0)}",
+            f"after the reap, getpgid: {number(os.getpgid, pid, {})}", f"after the reap, getsid: {number(os.getsid, pid, {})}",
+            f"after the reap, the list of all processes: {listed(PROC_ALL_PIDS, 0, pid)}", f"after the reap, an exit watch on it: {watch(pid)}",
+            f"after the reap, waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}"]
 
 
 def child(code=None):
@@ -188,7 +209,7 @@ def ended(sig):
         _, st = os.waitpid(pid, 0)
         out.append(f"waitpid then: {kit.status(st)}")
         if not sig:
-            out += ["after the reap: " + x for x in asked(pid)[1::5] + [f"waitid for an exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}"]]
+            out += after_reap(pid)
         return out
     return f
 
@@ -201,10 +222,14 @@ def in_exit():
     if pid == 0:
         os.close(master)
         kit.take_terminal(slave)
+        there = kit.Gate()
         holder = os.fork()
         if holder == 0:
+            os.setpgid(0, 0)                         # not the foreground group: C's exit sends it no SIGHUP
+            there.open()
             time.sleep(30)
             os._exit(0)
+        there.wait()
         os.write(w, b"%d\n" % holder)
         os.write(slave, b"0123456789")
         ready.open()
@@ -219,10 +244,15 @@ def in_exit():
         kit.pause(0.4)
         out = asked(pid, sid=pid)
         out.append(f"tcgetpgrp on the master: {number(os.tcgetpgrp, master, {pid: 'its own number'})}")
+        out.append(f"H's full record then: {record(holder, 'full', False)}")
+        kit.pause(1.5)
+        out += [f"1.5 s later, C's full record, zombies asked for: {record(pid, 'full', True)}", f"1.5 s later, H's full record: {record(holder, 'full', False)}",
+                f"1.5 s later, waitid for C's exit, WNOHANG and WNOWAIT: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}"]
         t = time.monotonic()
         out.append(f"the master then reads: {len(os.read(master, 64))} byte(s)")
         end = kit._wait(pid, 2.0)
         out.append(f"C after the read: {end}, {time.monotonic() - t:.3f} s later" if end else "C after the read: cannot be reaped 2 s later")
+        out.append(f"H's full record after that: {record(holder, 'full', False)}")
         return out
     finally:
         os.close(master)
@@ -242,7 +272,7 @@ def sigchld_ignored():
         before = waitid(pid, WEXITED | WNOHANG | WNOWAIT)
         go.open()
         kit.pause(0.3)
-        out = [f"waitid for an exit, WNOHANG and WNOWAIT, while C runs: {before}", f"0.3 s after C's exit: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
+        out = [f"waitid for an exit, WNOHANG and WNOWAIT, while C runs: {before}", f"the same waitid 0.3 s after C's exit: {waitid(pid, WEXITED | WNOHANG | WNOWAIT)}",
                f"the null signal to it: {call(os.kill, pid, 0)}", f"the short record, zombies asked for: {record(pid, 'short', True)}"]
         try:
             os.waitpid(pid, os.WNOHANG)

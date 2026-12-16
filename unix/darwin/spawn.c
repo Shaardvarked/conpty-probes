@@ -3,7 +3,13 @@
  *   spawn RUNS
  *
  * Each case starts this program again as "spawn child", which reports what it finds on descriptor 3. A child that
- * leads a session and has a terminal on descriptor 0 then calls ioctl(TIOCSCTTY) on it.
+ * leads a session and has a terminal on descriptor 0 then calls ioctl(TIOCSCTTY) on it. The child looks at its
+ * descriptor 0 before it opens /dev/tty. The runner starts this program in a session that has no controlling
+ * terminal, with /dev/null as descriptor 0.
+ *
+ * Where posix_spawn fails, the line says whether the call set the caller's pid variable (it held 0 before), what
+ * waitpid(-1, WNOHANG) says right after the call, and whether the system then lists a child of the caller
+ * (proc_listpids, PROC_PPID_ONLY).
  *
  * setsid-open         POSIX_SPAWN_SETSID, and a file action that opens a pseudo-terminal's slave as descriptor 0
  * setsid-open-noctty  the same, the open with O_NOCTTY
@@ -21,6 +27,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -33,7 +40,8 @@ static char self[4096];
 
 static const char *en(int e)
 {
-    static char other[32];
+    static char other[4][32];
+    static int at;
     switch (e) {
     case 0: return "ok";
     case EPERM: return "EPERM";
@@ -44,9 +52,11 @@ static const char *en(int e)
     case ENOTTY: return "ENOTTY";
     case EACCES: return "EACCES";
     case EIO: return "EIO";
+    case ECHILD: return "ECHILD";
     }
-    snprintf(other, sizeof other, "errno %d", e);
-    return other;
+    at = (at + 1) % 4;
+    snprintf(other[at], sizeof other[at], "errno %d", e);
+    return other[at];
 }
 
 static const char *held(int fd) { return fcntl(fd, F_GETFD) >= 0 ? "open" : "closed"; }
@@ -58,6 +68,7 @@ static int child(void)
     struct sigaction usr2, term;
     pid_t me = getpid(), fg = tcgetpgrp(0);
     int fgerr = errno;
+    const char *zero = isatty(0) ? "a terminal" : held(0);     /* before the open below, which could take descriptor 0 */
     int tty = open("/dev/tty", O_RDWR | O_NOCTTY), ttyerr = errno;
     char take[96] = "not asked";
     sigprocmask(SIG_SETMASK, NULL, &mask);
@@ -68,11 +79,13 @@ static int child(void)
              "SIGUSR1: %s; SIGUSR2: %s; SIGTERM: %s\n",
              getsid(0) == me ? "its own" : (getsid(0) == getsid(getppid()) ? "its parent's" : "another"),
              getpgrp() == me ? "its own" : (getpgrp() == getpgid(getppid()) ? "its parent's" : "another"),
-             isatty(0) ? "a terminal" : held(0), fg == me ? "its own group" : (fg > 0 ? "another group" : en(fgerr)), tty >= 0 ? "ok" : en(ttyerr),
+             zero, fg == me ? "its own group" : (fg > 0 ? "another group" : en(fgerr)), tty >= 0 ? "ok" : en(ttyerr),
              held(1), held(2), held(9), held(10), sigismember(&mask, SIGUSR1) ? "blocked" : "not blocked",
              usr2.sa_handler == SIG_IGN ? "ignored" : (usr2.sa_handler == SIG_DFL ? "default" : "a handler"),
              term.sa_handler == SIG_IGN ? "ignored" : (term.sa_handler == SIG_DFL ? "default" : "a handler"));
-    if (isatty(0) && getsid(0) == me) {             /* a session leader with a terminal: can it take it now? */
+    if (tty >= 0)
+        close(tty);
+    if (strcmp(zero, "a terminal") == 0 && getsid(0) == me) {  /* a session leader with a terminal: can it take it now? */
         int r = ioctl(0, TIOCSCTTY, 0), e = errno;
         pid_t now = tcgetpgrp(0);
         snprintf(take, sizeof take, "%s, and tcgetpgrp on 0 then: %s", r == 0 ? "ok" : en(e), now == me ? "its own group" : (now > 0 ? "another group" : en(errno)));
@@ -136,7 +149,17 @@ static void one(const char *name, int run, int what)
         printf("%s run %d: posix_spawn: ok; %s; the child's end: %s %d\n", name, run, text[0] ? text : "the child reported nothing",
                WIFEXITED(status) ? "exited" : "killed by signal", WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
     } else {
-        printf("%s run %d: posix_spawn: %s; a child was made: %s\n", name, run, en(err), pid > 0 ? "yes" : "no");
+        int st, pids[64], listed = 0, r = waitpid(-1, &st, WNOHANG), e = errno;
+        memset(pids, 0, sizeof pids);
+        if (proc_listpids(PROC_PPID_ONLY, (uint32_t)getpid(), pids, sizeof pids) > 0)
+            for (int i = 0; i < 64; i++)
+                listed += pids[i] != 0;
+        printf("%s run %d: posix_spawn: %s; the call set the caller's pid variable: %s; waitpid for any child right after: %s; "
+               "the system listed a child of the caller then: %s\n",
+               name, run, en(err), pid != 0 ? "yes" : "no", r < 0 ? en(e) : r == 0 ? "there are children, none of them has exited" : "it returned a child",
+               listed ? "yes" : "no");
+        for (int i = 0; i < 2000 && waitpid(-1, &st, WNOHANG) >= 0; i++)      /* until there is none (at most 0.2 s) */
+            usleep(100);
     }
     fflush(stdout);
     close(report[0]);
@@ -156,6 +179,7 @@ int main(int argc, char **argv)
     null = open("/dev/null", O_RDWR);
     dup2(null, 9);
     dup2(null, 10);
+    close(null);
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
     sigprocmask(SIG_BLOCK, &block, NULL);

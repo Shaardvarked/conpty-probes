@@ -55,6 +55,20 @@ def build(out, src, name, notes):
     return exe
 
 
+def descendants(pid):
+    """The processes that have pid for an ancestor, as ps lists them now."""
+    kids = {}
+    for line in subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout.splitlines():
+        a, b = line.split()
+        kids.setdefault(int(b), []).append(int(a))
+    out, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+
+
 def run(out, outfile, label, cmd, timeout, env=None):
     with open(out / f"{outfile}.txt", "a") as f:
         f.write(f"##### {label}\n")
@@ -67,6 +81,11 @@ def run(out, outfile, label, cmd, timeout, env=None):
         try:
             f.write(f"##### exit {p.wait(timeout=timeout)}\n")
         except subprocess.TimeoutExpired:
+            for pid in descendants(p.pid):              # a probe's own children too; it is not there to end them
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
             p.kill()
             try:
                 p.wait(timeout=10)
@@ -100,7 +119,7 @@ def second(runs, out, notes, py):
     sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(os.getuid())), 300)
-    run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1500)
+    run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
 
 
 def third(runs, out, notes):
@@ -110,7 +129,7 @@ def third(runs, out, notes):
         return
     exe = build(out, HERE / "darwin" / "spawn_fail.c", "spawn_fail", notes)
     if exe:
-        run(out, "spawn_fail", f"spawn_fail {runs}", [str(exe), str(runs)], 900)
+        run(out, "spawn_fail", f"spawn_fail {runs}", [str(exe), str(runs)], 1800)
     exe = build(out, HERE / "darwin" / "ceilings.c", "ceilings", notes)
     if exe:
         # the pty table is one for the whole system: that case runs on a runner's machine alone
@@ -127,6 +146,14 @@ def third(runs, out, notes):
             notes.append(f"codesign of fork_cost with the runtime option failed: {r.stderr.strip()[:300]}")
         else:
             run(out, "fork_cost", f"fork_cost {runs} runtime", [str(signed), str(runs), "runtime"], 600)
+        signed = out / "bin" / "fork_cost_jit"
+        signed.write_bytes(exe.read_bytes())
+        signed.chmod(0o755)
+        r = subprocess.run(["codesign", "-s", "-", "-o", "runtime", "--entitlements", str(HERE / "darwin" / "jit.plist"), "-f", str(signed)], capture_output=True, text=True)
+        if r.returncode != 0:
+            notes.append(f"codesign of fork_cost with the runtime option and the allow-jit entitlement failed: {r.stderr.strip()[:300]}")
+        else:
+            run(out, "fork_cost", f"fork_cost {runs} runtime-jit", [str(signed), str(runs), "runtime-jit"], 600)
     notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
     sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
@@ -144,6 +171,9 @@ def work(runs, out, only="all"):
     if only == "second":
         second(runs, out, notes, py)
     elif only == "third":
+        third(runs, out, notes)
+    elif only == "both":
+        second(runs, out, notes, py)
         third(runs, out, notes)
     elif only == "followup":
         run(out, "kq_signal", f"kq_signal {runs} followup", py("kq_signal.py", str(runs), "exec"), 300)
@@ -171,10 +201,11 @@ def work(runs, out, only="all"):
                     exes[name] = build(out, HERE / "linux" / f"{name}.c", name, notes)
                 for _ in range(runs if exes[name] else 0):
                     run(out, name, " ".join([name, *args]), [str(exes[name]), *args], 120)
-    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only not in ("second", "followup", "third") else None
+    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only not in ("second", "followup", "third", "both") else None
     if exe:
         sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
         run(out, "pidreuse", "pidreuse", (["sudo", "-n"] if sudo else []) + [str(exe)], 3300)
+    notes = list(dict.fromkeys(notes))                   # a note that two batches wrote alike is kept once
     (out / "notes.txt").write_text("\n".join(notes) + ("\n" if notes else ""))
     for f in (out / "bin").iterdir():
         f.unlink()
@@ -184,8 +215,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "second", "followup", "third"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, second, followup or third")
+    if only not in ("all", "pidreuse", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

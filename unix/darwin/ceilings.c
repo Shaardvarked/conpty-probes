@@ -5,9 +5,14 @@
  * pty-table    the system's table of pseudo-terminals (sysctl kern.tty.ptmx_max). Masters are opened with
  *              posix_openpt until it fails. The table is one for the whole system, so this case runs only when the
  *              word "pty" is given; the masters are held for as short a time as the steps take.
- * descriptors  a child process whose soft RLIMIT_NOFILE is 64 opens /dev/null until open fails, and then tries
- *              posix_openpt, pipe, openpty and posix_spawn with the table full, with one descriptor free, and with
- *              two free; then closes them all and tries again.
+ * descriptors  a child process whose soft RLIMIT_NOFILE is 64 opens /dev/null, without O_CLOEXEC, until open fails,
+ *              and then tries posix_openpt, pipe, openpty and posix_spawn with the table full, with one descriptor
+ *              free, and with two free; then closes them all and tries again. A program started by posix_spawn
+ *              then has the same limit of 64 and every one of those descriptors, unless
+ *              POSIX_SPAWN_CLOEXEC_DEFAULT is given.
+ * descriptors-cloexec
+ *              the same, the descriptors that fill the table opened with O_CLOEXEC: a program started by
+ *              posix_spawn has the limit of 64 and none of them.
  * processes    a child process (not root) sets its soft RLIMIT_NPROC to 1 and tries fork and posix_spawn, then
  *              puts the limit back and tries again.
  */
@@ -133,9 +138,10 @@ static void pty_table(int run)
         max = -1;
     add("kern.tty.ptmx_max", "%d", max);
     getrlimit(RLIMIT_NOFILE, &lim);
+    add("the soft RLIMIT_NOFILE the case began with", "%llu", (unsigned long long)lim.rlim_cur);
     if (lim.rlim_cur < 4200) {
         lim.rlim_cur = lim.rlim_max < 4200 ? lim.rlim_max : 4200;
-        setrlimit(RLIMIT_NOFILE, &lim);
+        add("raised to 4200 for the case", "%s", setrlimit(RLIMIT_NOFILE, &lim) < 0 ? en(errno) : "ok");
     }
     before = ttys();
     for (;;) {
@@ -149,6 +155,8 @@ static void pty_table(int run)
     e = errno;
     if (n == 4096) {
         add("posix_openpt", "4096 masters were opened and none failed");
+    } else if (n == 0) {
+        add("posix_openpt failed at the first call", "%s", en(e));
     } else {
         at = ttys();
         add("posix_openpt failed", "%s", en(e));
@@ -182,7 +190,7 @@ static void pty_table(int run)
         if (fd2 >= 0)
             close(fd2);
     }
-    while (n)
+    while (n > 0)
         close(fds[--n]);
     fd = posix_openpt(O_RDWR | O_NOCTTY);
     add("all masters closed, posix_openpt", "%s", fd < 0 ? en(errno) : "ok");
@@ -193,7 +201,9 @@ static void pty_table(int run)
     end();
 }
 
-static int nullfd(void) { return open("/dev/null", O_RDONLY); }
+static int fill_flag;          /* O_CLOEXEC or 0: how the descriptors that fill the table are opened */
+
+static int nullfd(void) { return open("/dev/null", O_RDONLY | fill_flag); }
 
 /* How many more descriptors can be opened now (they are closed again). */
 static const char *room(void)
@@ -217,13 +227,18 @@ static void descriptors(int run)
     int n = 0, fd, m, s, p[2], r;
     char *name;
 
-    begin("descriptors", run);
+    begin(fill_flag ? "descriptors-cloexec" : "descriptors", run);
     getrlimit(RLIMIT_NOFILE, &lim);
     lim.rlim_cur = 64;
-    setrlimit(RLIMIT_NOFILE, &lim);
+    add("soft RLIMIT_NOFILE set to 64", "%s", setrlimit(RLIMIT_NOFILE, &lim) < 0 ? en(errno) : "ok");
     while (n < 256 && (fd = nullfd()) >= 0)
         fill[n++] = fd;
-    add("open, the table full", "%s", en(errno));
+    add(fill_flag ? "open of /dev/null with O_CLOEXEC, the table full" : "open of /dev/null without O_CLOEXEC, the table full", "%s", n == 256 ? "256 were opened and none failed" : en(errno));
+    add("descriptors the case opened to fill it", "%d", n);
+    if (n < 2) {
+        end();
+        return;
+    }
     fd = posix_openpt(O_RDWR | O_NOCTTY);
     add("posix_openpt, the table full", "%s", fd < 0 ? en(errno) : "ok");
     add("pipe, the table full", "%s", pipe(p) < 0 ? en(errno) : "ok");
@@ -231,30 +246,34 @@ static void descriptors(int run)
     add("posix_spawn of /usr/bin/true, the table full", "%s", spawned(NULL, NULL));
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_addopen(&fa, 3, "/dev/null", O_RDONLY, 0);
-    add("the same with a file action that opens /dev/null as descriptor 3", "%s", spawned(&fa, NULL));
+    add("posix_spawn, the table full, with a file action that opens /dev/null as descriptor 3", "%s", spawned(&fa, NULL));
+    add("waitpid for any child right after that", "%s", anychild());
     posix_spawnattr_init(&at);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);
-    add("with that open action and POSIX_SPAWN_CLOEXEC_DEFAULT", "%s", spawned(&fa, &at));
+    add("posix_spawn, the table full, with that open action and POSIX_SPAWN_CLOEXEC_DEFAULT", "%s", spawned(&fa, &at));
+    add("waitpid for any child right after that one", "%s", anychild());
     posix_spawn_file_actions_destroy(&fa);
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, 0, 3);
-    add("with a file action that makes descriptor 3 a copy of descriptor 0", "%s", spawned(&fa, NULL));
-    add("with that copy action and POSIX_SPAWN_CLOEXEC_DEFAULT", "%s", spawned(&fa, &at));
-    add("with POSIX_SPAWN_CLOEXEC_DEFAULT and no file action", "%s", spawned(NULL, &at));
+    add("posix_spawn, the table full, with a file action that makes descriptor 3 a copy of descriptor 0", "%s", spawned(&fa, NULL));
+    add("posix_spawn, the table full, with that copy action and POSIX_SPAWN_CLOEXEC_DEFAULT", "%s", spawned(&fa, &at));
+    add("posix_spawn, the table full, with POSIX_SPAWN_CLOEXEC_DEFAULT and no file action", "%s", spawned(NULL, &at));
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
-    add("waitpid for any child then", "%s", anychild());
+    for (r = 0; r < 2000 && waitpid(-1, &s, WNOHANG) >= 0; r++)      /* until there is no child (at most 0.2 s) */
+        usleep(100);
+    add("waitpid for any child after all six", "%s", anychild());
     add("descriptors free then", "%s", room());
 
     close(fill[--n]);
     m = posix_openpt(O_RDWR | O_NOCTTY);
     add("one descriptor free, posix_openpt", "%s", m < 0 ? en(errno) : "ok");
     if (m >= 0) {
-        add("grantpt", "%s", grantpt(m) < 0 ? en(errno) : "ok");
-        add("unlockpt", "%s", unlockpt(m) < 0 ? en(errno) : "ok");
+        add("grantpt on that master", "%s", grantpt(m) < 0 ? en(errno) : "ok");
+        add("unlockpt on it", "%s", unlockpt(m) < 0 ? en(errno) : "ok");
         name = ptsname(m);
         s = name ? open(name, O_RDWR | O_NOCTTY) : -1;
-        add("open of the slave, none free", "%s", !name ? "no name" : s < 0 ? en(errno) : "ok");
+        add("open of its slave, no descriptor free", "%s", !name ? "no name" : s < 0 ? en(errno) : "ok");
         if (s >= 0)
             close(s);
         close(m);
@@ -288,9 +307,9 @@ static void descriptors(int run)
         close(p[0]);
         close(p[1]);
     }
-    add("descriptors free after those", "%s", room());
+    add("descriptors free after those two", "%s", room());
 
-    while (n)
+    while (n > 0)
         close(fill[--n]);
     fd = posix_openpt(O_RDWR | O_NOCTTY);
     add("all closed, posix_openpt", "%s", fd < 0 ? en(errno) : "ok");
@@ -369,6 +388,9 @@ int main(int argc, char **argv)
     }
     for (int run = 1; run <= runs; run++)
         in_child(descriptors, "descriptors", run);
+    fill_flag = O_CLOEXEC;
+    for (int run = 1; run <= runs; run++)
+        in_child(descriptors, "descriptors-cloexec", run);
     for (int run = 1; run <= runs; run++) {
         if (geteuid() == 0) {
             snprintf(line, sizeof line, "processes run %d: not run here: the caller is root", run);

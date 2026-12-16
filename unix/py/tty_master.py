@@ -8,7 +8,11 @@ terminal. Where a case has them, F and B are L's children, each in a group of it
 foreground group. L, F and B record SIGHUP, SIGCONT, SIGINT, SIGWINCH, SIGTERM, SIGQUIT and SIGTSTP, and do one
 call when the top process asks.
 
-signals             TIOCSIG on the master, and a new window size set on the master and on the slave
+signals             TIOCSIG on the master, and a new window size set on the master and on the slave. The terminal
+                    has NOFLSH clear, as a new terminal has.
+tiocsig-queues      F has cleared ECHO. 10 bytes of output and a 4-byte line of input are unread; TIOCSIG SIGWINCH on
+                    the master; what is left of the two. Then F sets NOFLSH, the two are filled again, and TIOCSIG
+                    SIGINT.
 leader-killed       L is killed by SIGKILL
 clocal-set          the terminal has CLOCAL set; the top process closes the master; L, F, B and D live. D, a fourth
                     process of the session in a group of its own, opens /dev/tty before and after; then L exits.
@@ -16,16 +20,24 @@ clocal-clear        the same with CLOCAL clear
 clocal-set-first-open, clocal-clear-first-open
                     the same two, but D's open after the master's close is the first open of /dev/tty that any
                     process of the session makes
+clocal-set-first-open-nonblocking, clocal-clear-first-open-nonblocking
+                    the same two, D's open made with O_NONBLOCK
 open-ctty           a process that has just called setsid opens the slave by its path, without O_NOCTTY, and then
                     opens /dev/tty; no process has the terminal for its controlling terminal before
 open-ctty-noctty    the same, the first open with O_NOCTTY
 revoke-live         a process of its own, which holds no descriptor of the pair, calls revoke on the slave's path
                     while L, F, B and D live and nothing is unread
 input-full-cooked   F does not read; the top process writes "a" to the master, 256 bytes a write, until a write is
-                    refused or 65,536 bytes are taken; then it reads the master until nothing is left
-input-full-raw      the same after F has put the terminal into raw mode (cfmakeraw)
+                    refused or 65,536 bytes are taken, and reads nothing meanwhile; then it reads the master until
+                    nothing is left. ECHO is set, as on a new terminal.
+input-full-cooked-noecho
+                    the same after F has cleared ECHO
+input-full-cooked-drained
+                    as input-full-cooked, but the top process reads the master empty after every write
+input-full-raw      as input-full-cooked after F has put the terminal into raw mode (cfmakeraw)
 pair                a pair made with posix_openpt, grantpt and unlockpt: the slave's mode and owner, an open of the
-                    slave before unlockpt, posix_openpt with O_CLOEXEC, and the slave's path after the master's close
+                    slave before grantpt and unlockpt, posix_openpt with O_CLOEXEC, and the slave's path after the
+                    master's close
 master-pgrp         tcgetpgrp on the master, stage by stage
 outq                TIOCOUTQ and FIONREAD with 10 bytes of output unread
 slave-close-*       L, alone, closes its slave descriptor, the only one there is: unread (after writing 10 bytes that
@@ -34,16 +46,19 @@ slave-close-*       L, alone, closes its slave descriptor, the only one there is
 exit-alone-*        L, alone, writes 10 bytes that nobody reads and exits; its slave descriptor is the only one:
                     blocking, nonblocking
 exit-wait-*         L writes 10 bytes that nobody reads and exits, while B holds the slave too. 0.4 s later the top
-                    process does one thing: none (nothing), kill (SIGKILL to L), read (reads the master), close (closes
-                    the master), flush-in, flush-out (tcflush on the master, called by a process of its own that
-                    holds a copy of the master) or revoke (revoke on the slave's path, called by a process of its own
-                    that holds no descriptor of the pair); nonblocking is none with the slave descriptor non-blocking
+                    process does one thing and then waits 2 s for L: none (nothing), kill (SIGKILL to L), read (reads
+                    the master), close (closes the master), flush-in, flush-out (tcflush on the master, called by a
+                    process of its own that holds a copy of the master) or revoke (revoke on the slave's path, called
+                    by a process of its own that holds no descriptor of the pair); nonblocking is none with the slave
+                    descriptor non-blocking; long is none with a wait of 10 s
 
 The top process holds the only master in every case but the two flushes, and makes no call on the slave's path
 itself: a call that does not return there would leave nobody to read or close the master.
 
-Where a descriptor's mode is not named, the slave descriptor is non-blocking in signals, leader-killed, clocal-*,
-master-pgrp and outq, and blocking in the others.
+The slave descriptor that L, F, B and D hold is blocking in slave-close-unread, slave-close-read, slave-close-empty,
+exit-alone-blocking and every exit-wait case but exit-wait-nonblocking; in every other case it is non-blocking. An
+open of /dev/tty is a blocking open (no O_NONBLOCK) unless the case says otherwise; its item gives the time the
+call took.
 """
 import ctypes
 import fcntl
@@ -134,6 +149,8 @@ class Session:
     # ---- in the session's processes
 
     def _leader(self, slave, members, pipes, clocal, foreground, nonblocking):
+        for p in pipes.values():                     # the top process alone writes to them: its close is then their end
+            os.close(p[1])
         kit.take_terminal(slave)
         if clocal is not None:
             a = termios.tcgetattr(slave)
@@ -147,6 +164,9 @@ class Session:
             pid = os.fork()
             if pid == 0:
                 os.setpgid(0, 0)
+                for other, p in pipes.items():
+                    if other != who:
+                        os.close(p[0])
                 self._serve(who, {"slave": slave}, pipes[who][0], gate)
             gate.wait(5)
             kids[who] = pid
@@ -187,11 +207,19 @@ class Session:
             r = count(slave, termios.TIOCOUTQ)
         elif c == "g":
             r = kit.attempt(os.tcgetpgrp, slave)
-        elif c == "t":
-            fd, r = raw_open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        elif c in "tT":
+            t0 = time.monotonic()
+            fd, r = raw_open("/dev/tty", os.O_RDWR | os.O_NOCTTY | (os.O_NONBLOCK if c == "T" else 0))
+            took = time.monotonic() - t0
             if fd >= 0:
                 os.close(fd)
-                r = "ok"
+            r = f"{r or 'ok'}, in {took:.3f} s"
+        elif c == "i":
+            r = count(slave, termios.FIONREAD)
+        elif c in "EN":
+            a = termios.tcgetattr(slave)
+            a[3] = (a[3] & ~termios.ECHO) if c == "E" else (a[3] | termios.NOFLSH)
+            r = ok(termios.tcsetattr, slave, termios.TCSANOW, a)
         elif c == "c":
             t0 = time.monotonic()
             r = kit.attempt(os.close, slave)
@@ -284,13 +312,30 @@ def signals(s):
         for sig in (signal.SIGINT, signal.SIGHUP):
             t = time.monotonic()
             out.append(f"TIOCSIG {kit.NAMES[sig]} on the master: {ok(fcntl.ioctl, s.master, TIOCSIG, int(sig))}")
-            out.append(f"recorded it: {s.got(t, 0.3)}")
+            out.append(f"recorded {kit.NAMES[sig]}: {s.got(t, 0.3)}")
             if sig == signal.SIGINT:
-                out += [f"TIOCOUTQ on the master then: {count(s.master, termios.TIOCOUTQ)}", f"the master reads: {rd(s.master)}"]
+                out += [f"TIOCOUTQ on the master after TIOCSIG SIGINT: {count(s.master, termios.TIOCOUTQ)}", f"the master reads after TIOCSIG SIGINT: {rd(s.master)}"]
     for label, f in (("a new size set on the master", lambda: size(s.master, 30, 100)), ("the same size set on the master again", lambda: size(s.master, 30, 100)),
                      ("a new size set on the slave by F", lambda: s.ask("F", "z"))):
         t = time.monotonic()
         out.append(f"{label}: {f()}, recorded SIGWINCH: {s.got(t, 0.3)}")
+    return out
+
+
+def tiocsig_queues(s):
+    if TIOCSIG is None:
+        return ["TIOCSIG: not asked on this system"]
+    out = [f"F clears ECHO: {s.ask('F', 'E')}"]
+    for sig, noflsh in ((signal.SIGWINCH, False), (signal.SIGINT, True)):
+        name, mode = kit.NAMES[sig], "NOFLSH set" if noflsh else "NOFLSH clear"
+        if noflsh:
+            out.append(f"F sets NOFLSH: {s.ask('F', 'N')}")
+        out += [f"{mode}, F writes 10 bytes: {s.ask('F', 'w')}", f"{mode}, the master's write of a 4-byte line: {kit.attempt(os.write, s.master, b'abc' + bytes([10]))}",
+                f"{mode}, TIOCOUTQ on the master before: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave before, asked by F: {s.ask('F', 'i')}"]
+        t = time.monotonic()
+        out += [f"{mode}, TIOCSIG {name} on the master: {ok(fcntl.ioctl, s.master, TIOCSIG, int(sig))}", f"{mode}, recorded {name}: {s.got(t, 0.3)}",
+                f"{mode}, TIOCOUTQ on the master after: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave after: {s.ask('F', 'i')}",
+                f"{mode}, the master reads: {rd(s.master)}", f"{mode}, F's read of the slave: {s.ask('F', 'r')}"]
     return out
 
 
@@ -302,22 +347,24 @@ def leader_killed(s):
     return out
 
 
-def clocal(s, prior=True):
+def clocal(s, prior=True, nonblock=False):
     out = [f"D's open of /dev/tty, the master open: {s.ask('D', 't')}"] if prior else []
     t = time.monotonic()
     s.close_master()
     out.append(f"at the master's close: {s.got(t)}")
-    out += [f"F's read of the slave: {s.ask('F', 'r')}", f"F's write: {s.ask('F', 'w')}", f"L's tcgetpgrp on the slave: {s.group(s.ask('L', 'g'))}"]
-    asked = s.tell("D", "t")
-    first = s.answer("D", "t", asked, 1.0)
-    out.append(f"D's open of /dev/tty, the master closed: {first or 'not returned 1 s later'}")
+    out += [f"F's read of the slave: {s.ask('F', 'r')}", f"F's write: {s.ask('F', 'w')}", f"B's read of the slave: {s.ask('B', 'r')}", f"B's write: {s.ask('B', 'w')}",
+            f"L's tcgetpgrp on the slave: {s.group(s.ask('L', 'g'))}"]
+    c = "T" if nonblock else "t"
+    asked = s.tell("D", c)
+    first = s.answer("D", c, asked, 1.0)
+    out.append(f"D's open of /dev/tty{' with O_NONBLOCK' if nonblock else ''}, the master closed: {first or 'not returned 1 s later'}")
     t = time.monotonic()
     os.write(s.cmd["L"], b"x")
     r = kit._wait(s.leader, 2.0)
     out.append(f"L then exits: {r}, in {time.monotonic() - t:.3f} s" if r else "L then exits: cannot be reaped 2 s later")
     out.append(f"at L's exit: {s.got(t, 0.3)}")
     if first is None:
-        out.append(f"D's open by then: {s.answer('D', 't', asked, 0) or 'not returned'}")
+        out.append(f"D's open by then: {s.answer('D', c, asked, 0) or 'not returned'}")
     if r is None:
         t = time.monotonic()
         os.kill(s.pid["D"], signal.SIGKILL)
@@ -355,22 +402,38 @@ def open_ctty(noctty):
 
 
 def revoke_live(s):
-    aside = kit.Aside(lambda: revoke(s.name), close=[s.master])
     t = time.monotonic()
+    aside = kit.Aside(lambda: revoke(s.name), close=[s.master])
     out = [f"revoke on the slave's path: {aside.result(2.0) or 'not returned 2 s later'}", f"recorded within 0.5 s: {s.got(t)}"]
-    out += [f"F's read of the slave: {s.ask('F', 'r')}", f"F's write: {s.ask('F', 'w')}", f"F's open of /dev/tty: {s.ask('F', 't', 1.0)}",
+    out += [f"F's read of the slave: {s.ask('F', 'r')}", f"F's write: {s.ask('F', 'w')}", f"B's read of the slave: {s.ask('B', 'r')}", f"B's write: {s.ask('B', 'w')}",
+            f"L's read of the slave: {s.ask('L', 'r')}", f"F's open of /dev/tty: {s.ask('F', 't', 1.0)}",
             f"L's tcgetpgrp on the slave: {s.group(s.ask('L', 'g'))}", f"tcgetpgrp on the master: {s.group(kit.attempt(os.tcgetpgrp, s.master))}",
             f"the master reads: {rd(s.master)}", f"the master's write of 4 bytes: {kit.attempt(os.write, s.master, b'abc' + bytes([10]))}",
             f"L opens the slave by its path with O_NOCTTY: {s.ask('L', 'o', 1.0)}", f"L's write of 10 bytes on that: {s.ask('L', 'w', 1.0)}",
             f"the master reads then: {rd(s.master)}"]
-    aside.end()
+    if not aside.end():
+        out.append("the process that called revoke: not ended by SIGKILL within 2 s")
     return out
 
 
-def input_full(raw):
+def input_full(raw, echo=True, drain=False):
     def f(s):
         out = [f"F sets raw mode: {s.ask('F', 'R')}"] if raw else []
-        taken, last = 0, "65,536 bytes were taken"
+        if not echo:
+            out.append(f"F clears ECHO: {s.ask('F', 'E')}")
+        taken, last, got = 0, "65,536 bytes were taken", b""
+
+        def empty():
+            nonlocal got
+            while True:
+                try:
+                    more = os.read(s.master, 65536)
+                except OSError:
+                    return
+                if not more:
+                    return
+                got += more
+
         while taken < 65536:
             try:
                 n = os.write(s.master, b"a" * 256)
@@ -381,17 +444,11 @@ def input_full(raw):
             if n < 256:
                 last = f"a write took {n} of 256 bytes, and the next write: {kit.attempt(os.write, s.master, b'a' * 256)}"
                 break
-        got = b""
-        while True:
-            try:
-                more = os.read(s.master, 65536)
-            except OSError:
-                break
-            if not more:
-                break
-            got += more
-        out += [f"bytes the master's writes took: {taken}", f"the writing ended when: {last}", f"bytes the master then read: {len(got)}",
-                f"of them the byte 7 (bell): {got.count(bytes([7]))}", f"F's read of the slave: {s.ask('F', 'r')}"]
+            if drain:
+                empty()
+        empty()
+        out += [f"bytes the master's writes took: {taken}", f"the writing ended when: {last}", f"bytes the master read{' in all' if drain else ' afterwards'}: {len(got)}",
+                f"of them the byte 7 (bell): {got.count(bytes([7]))}", f"of them the byte a: {got.count(b'a')}", f"F's read of the slave: {s.ask('F', 'r')}"]
         return out
     return f
 
@@ -490,6 +547,7 @@ def exit_alone(s):
 
 def exit_wait(what):
     def f(s):
+        wait = 10.0 if what == "long" else 2.0
         out = [f"L writes 10 bytes: {s.ask('L', 'w')}"]
         os.write(s.cmd["L"], b"x")
         kit.pause(0.4)
@@ -497,7 +555,7 @@ def exit_wait(what):
         out.append("0.4 s after L's exit began: " + ("L can be reaped" if done else "L cannot be reaped"))
         if done:
             return out + [f"the master reads: {rd(s.master)}"]
-        t0, aside = time.monotonic(), None
+        t0, aside, pending = time.monotonic(), None, False
         if what == "kill":
             out.append(f"SIGKILL to L: {ok(os.kill, s.leader, signal.SIGKILL)}")
         elif what == "read":
@@ -513,31 +571,36 @@ def exit_wait(what):
             aside = kit.Aside(lambda: revoke(s.name), close=[s.master])
             pending = aside.result(2.0) is None
             out.append(f"revoke on the slave's path: {aside.result(0) or 'not returned 2 s later'}")
-        r = kit._wait(s.leader, 2.0)
-        out.append(f"L after that: {r}, {time.monotonic() - t0:.3f} s later" if r else "L after that: cannot be reaped 2 s later")
+        r = kit._wait(s.leader, wait)
+        label = f"L in the next {wait:g} s" if what in ("none", "nonblocking", "long") else f"L in the {wait:g} s after that was done"
+        out.append(f"{label}: {r}, {time.monotonic() - t0:.3f} s later" if r else f"{label}: cannot be reaped")
         if s.master is not None:
-            out.append(f"TIOCOUTQ on the master then: {count(s.master, termios.TIOCOUTQ)}")
+            out.append(f"TIOCOUTQ on the master at the end: {count(s.master, termios.TIOCOUTQ)}")
             if what != "read":
                 t1 = time.monotonic()
-                out.append(f"the master reads: {rd(s.master)}")
+                out.append(f"the master reads at the end: {rd(s.master)}")
                 if r is None:
                     r = kit._wait(s.leader, 2.0)
-                    out.append(f"L after the read: {r}, {time.monotonic() - t1:.3f} s later" if r else "L after the read: cannot be reaped 2 s later")
+                    out.append(f"L after that read: {r}, {time.monotonic() - t1:.3f} s later" if r else "L after that read: cannot be reaped 2 s later")
         if aside is not None:
-            if what == "revoke" and pending:
+            if pending:
                 out.append(f"the revoke by then: {aside.result(1.0) or 'not returned'}")
-            aside.end()
+            if not aside.end():
+                out.append("the process of its own: not ended by SIGKILL within 2 s")
         out.append(f"signals recorded by B: {kit.got([x for x in s.log.read(0.05) if x[1] == 'B'])}")
         return out
     return f
 
 
-CASES = [("signals", case(signals)), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
+CASES = [("signals", case(signals)), ("tiocsig-queues", case(tiocsig_queues, "F")), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
          ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F")),
          ("clocal-set-first-open", case(lambda s: clocal(s, False), "FBD", clocal=True)), ("clocal-clear-first-open", case(lambda s: clocal(s, False), "FBD", clocal=False)),
+         ("clocal-set-first-open-nonblocking", case(lambda s: clocal(s, False, True), "FBD", clocal=True)),
+         ("clocal-clear-first-open-nonblocking", case(lambda s: clocal(s, False, True), "FBD", clocal=False)),
          ("open-ctty", open_ctty(False)), ("open-ctty-noctty", open_ctty(True)), ("revoke-live", case(revoke_live, "FBD")),
-         ("input-full-cooked", case(input_full(False), "F")), ("input-full-raw", case(input_full(True), "F")), ("pair", pair)]
+         ("input-full-cooked", case(input_full(False), "F")), ("input-full-cooked-noecho", case(input_full(False, echo=False), "F")),
+         ("input-full-cooked-drained", case(input_full(False, drain=True), "F")), ("input-full-raw", case(input_full(True), "F")), ("pair", pair)]
 CASES += [(f"slave-close-{w}", case(slave_close(w), "", nonblocking=(w == "unread-nonblocking"))) for w in ("unread", "unread-nonblocking", "read", "empty")]
 CASES += [(f"exit-alone-{w}", case(exit_alone, "", nonblocking=(w == "nonblocking"))) for w in ("blocking", "nonblocking")]
-CASES += [(f"exit-wait-{w}", case(exit_wait(w), "B", nonblocking=(w == "nonblocking"))) for w in ("none", "kill", "read", "close", "flush-in", "flush-out", "revoke", "nonblocking")]
+CASES += [(f"exit-wait-{w}", case(exit_wait(w), "B", nonblocking=(w == "nonblocking"))) for w in ("none", "kill", "read", "close", "flush-in", "flush-out", "revoke", "nonblocking", "long")]
 kit.main("tty_master", CASES)

@@ -13,18 +13,27 @@
  * setsid-pgroup   /usr/bin/true, with POSIX_SPAWN_SETSID and POSIX_SPAWN_SETPGROUP
  * nproc           /usr/bin/true, with the soft RLIMIT_NPROC set to 1 for the call (the caller is not root)
  *
- * Each case has three steps, and the caller has a handler for SIGCHLD that counts:
+ * Each case has four steps. The caller has one thread and a handler for SIGCHLD that counts:
  *
- * 1. 50 times, with no child and SIGCHLD blocked: one call; does waitpid(-1, WNOHANG) say at once that there are
- *    children, and does the system list a child of the caller (proc_listpids, PROC_PPID_ONLY); waitpid is asked
- *    again every 100 microseconds until it says ECHILD (at most 2 s); is SIGCHLD pending then. After the 50: how
- *    many descriptors are open compared with before.
- * 2. 100 times: SIGCHLD blocked, a sibling is forked and exits 5 at once; when waitid (WNOWAIT) first shows that
- *    it has exited, is SIGCHLD pending, and is it within 0.1 s; then three calls; when the sibling is the one
- *    child the system lists (at most 0.5 s) and 2 ms more have passed, is SIGCHLD still pending; SIGCHLD is
- *    unblocked, did the handler run; waitpid (WNOHANG) for the sibling.
- * 3. 100 times: SIGCHLD not blocked, a sibling is forked that exits 6 after 300 microseconds, and the caller makes
- *    calls one after another until the handler has run (at most half a second); then waitpid (WNOHANG).
+ * 1. 50 times, with no child and SIGCHLD blocked: one call; what waitpid(-1, WNOHANG) says at once (ECHILD, or
+ *    that there are children, or a child's number), and whether the system lists a child of the caller
+ *    (proc_listpids, PROC_PPID_ONLY). Where waitpid said there are children it is asked again every 100
+ *    microseconds until it says ECHILD (at most 2 s). Then: is SIGCHLD pending (one that is, is taken with sigwait
+ *    before the next call). After the 50: how many descriptors are open compared with before.
+ * 2. 100 times, a SIGCHLD that is already pending: SIGCHLD blocked, a sibling is forked and exits 5 at once; when
+ *    waitid (WNOWAIT) first shows that it has exited, is SIGCHLD pending, and is it within 0.1 s; then three calls;
+ *    when the sibling is the one child the system lists (at most 0.5 s) and 2 ms more have passed, is SIGCHLD still
+ *    pending; SIGCHLD is unblocked, did the handler run; waitpid (WNOHANG) for the sibling.
+ * 3. 100 times, a SIGCHLD that comes during the calls: SIGCHLD not blocked, a sibling is forked that exits 6 after
+ *    2 ms, and the caller makes calls one after another until the handler has run (at most half a second); how
+ *    many calls it made before that; then waitpid (WNOHANG).
+ * 4. 10 times, the steps of the program that libuv's pull request 3257 gives for the loss of SIGCHLD
+ *    (mach-sigchld-bug.c): SIGCHLD not blocked, posix_spawn of /bin/sh -c "exit 12", then 1,000 calls one after
+ *    another; had sh exited when the calls ended (waitid, WNOWAIT), had the handler run by then, did it run within
+ *    2 s more, and waitpid (WNOHANG) for sh. That program makes its 1,000 calls with a path that names no file,
+ *    which is the case "missing" here.
+ *
+ * Not here: a caller with more than one thread, a caller that waits in sigsuspend, posix_spawnp.
  */
 #include <sys/types.h>
 #include <sys/resource.h>
@@ -136,9 +145,9 @@ static void note(struct seen *s, int r)
 
 static const char *said(const struct seen *s)
 {
-    static char text[2][256];
+    static char text[4][256];
     static int at;
-    char *t = text[at = !at];
+    char *t = text[at = (at + 1) % 4];
     t[0] = 0;
     for (int i = 0; i < s->n; i++)
         snprintf(t + strlen(t), 256 - strlen(t), "%s%s", i ? " and " : "", en(s->v[i]));
@@ -171,20 +180,23 @@ static int listed(void)
     return got;
 }
 
+/* waitpid for any child, without waiting. 0: ECHILD; 1: there are children and none has exited; 2: it returned a child; -1: another error. */
 static int any_child(void)
 {
     int st, r = waitpid(-1, &st, WNOHANG);
-    return r < 0 ? (errno == ECHILD ? 0 : -1) : 1;      /* 1: waitpid says there are children */
+    return r < 0 ? (errno == ECHILD ? 0 : -1) : r == 0 ? 1 : 2;
 }
 
 static void one(const char *name, int run, int mode)
 {
-    struct seen first = {0}, third = {0};
+    struct seen first = {0}, third = {0}, fourth = {0};
     sigset_t block, old;
     char fds[64];
-    int st, before, r;
-    int has = 0, lists = 0, gone_fast = 0, gone = 0, pend_gone = 0;
-    int at_exit = 0, was = 0, alone = 0, still = 0, ran = 0, reaped = 0, ran3 = 0, reaped3 = 0, forks_failed = 0;
+    int st, before, r, sig;
+    int has = 0, got = 0, lists = 0, gone_fast = 0, gone = 0, pend_gone = 0;
+    int at_exit = 0, was = 0, alone = 0, still = 0, ran = 0, reaped = 0, forks_failed = 0;
+    int ran3 = 0, reaped3 = 0, one_call = 0, five_calls = 0;
+    int made4 = 0, exited4 = 0, ran_by_end4 = 0, ran4 = 0, reaped4 = 0;
     pid_t pid;
 
     sigemptyset(&block);
@@ -198,17 +210,23 @@ static void one(const char *name, int run, int mode)
         int c;
         note(&first, call(mode));
         c = any_child();
-        has += c == 1;
         lists += listed() > 0;
-        t0 = now();
-        end = t0 + 2;
-        while (c == 1 && now() < end) {
-            usleep(100);
-            c = any_child();
+        got += c == 2;
+        if (c == 1) {
+            has++;
+            t0 = now();
+            end = t0 + 2;
+            while (c == 1 && now() < end) {
+                usleep(100);
+                c = any_child();
+            }
+            gone += c == 0;
+            gone_fast += c == 0 && now() - t0 < 0.01;
         }
-        gone += c == 0;
-        gone_fast += c == 0 && now() - t0 < 0.01;
-        pend_gone += pending();
+        if (pending()) {
+            pend_gone++;
+            sigwait(&block, &sig);
+        }
     }
     r = open_count() - before;
     if (r)
@@ -263,10 +281,11 @@ static void one(const char *name, int run, int mode)
     /* 3 */
     for (int i = 0; i < 100; i++) {
         double end;
+        int calls = 0;
         chld = 0;
         pid = fork();
         if (pid == 0) {
-            usleep(300);
+            usleep(2000);
             _exit(6);
         }
         if (pid < 0) {
@@ -276,11 +295,15 @@ static void one(const char *name, int run, int mode)
         end = now() + 0.5;
         while (!chld && now() < end) {
             r = call(mode);
-            if (r == -2)
+            if (r == -2) {
                 usleep(50);
-            else
+            } else {
                 note(&third, r);
+                calls += !chld;         /* a call that ended before the handler ran */
+            }
         }
+        one_call += calls >= 1;
+        five_calls += calls >= 5;
         ran3 += chld > 0;
         r = waitpid(pid, &st, WNOHANG);
         if (r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 6)
@@ -289,15 +312,53 @@ static void one(const char *name, int run, int mode)
             waitpid(pid, &st, 0);
     }
 
+    /* 4 */
+    for (int i = 0; i < 10; i++) {
+        char *shv[] = {"sh", "-c", "exit 12", NULL};
+        siginfo_t si;
+        double end;
+        chld = 0;
+        if (posix_spawn(&pid, "/bin/sh", NULL, NULL, shv, NULL))
+            continue;
+        made4++;
+        for (int k = 0; k < 1000; k++) {
+            r = call(mode);
+            if (r == -2)
+                usleep(100);
+            else
+                note(&fourth, r);
+        }
+        ran_by_end4 += chld > 0;
+        memset(&si, 0, sizeof si);
+        waitid(P_PID, pid, &si, WEXITED | WNOHANG | WNOWAIT);
+        exited4 += si.si_pid == pid;
+        end = now() + 2;
+        while (!chld && now() < end)
+            usleep(1000);
+        ran4 += chld > 0;
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 12)
+            reaped4++;
+        else if (r == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &st, 0);
+        }
+    }
+
     printf("%s run %d: posix_spawn: %s; with no child, right after a call, waitpid for any child said there are children: %d of 50; "
-           "the system listed a child of the caller then: %d of 50; waitpid said ECHILD within 10 ms: %d of 50; within 2 s: %d of 50; "
-           "SIGCHLD pending once it said ECHILD: %d of 50; descriptors open after the 50 calls: %s; "
+           "waitpid returned a child then: %d of 50; the system listed a child of the caller then: %d of 50; "
+           "where waitpid had said there are children, it said ECHILD within 10 ms: %d of %d; and within 2 s: %d of %d; "
+           "SIGCHLD pending after a call and its child: %d of 50; descriptors open after the 50 calls: %s; "
            "a sibling has exited, SIGCHLD blocked, SIGCHLD pending when waitid first showed the exit: %d of 100; pending within 0.1 s, before the calls: %d of 100; "
            "after three calls, the sibling was the caller's one listed child within 0.5 s: %d of 100; SIGCHLD still pending then: %d of 100; "
            "the handler ran when SIGCHLD was unblocked: %d of 100; the sibling was reaped then: %d of 100; "
-           "posix_spawn while a sibling exits: %s; a sibling exits during the calls, SIGCHLD not blocked, the handler ran: %d of 100; "
-           "that sibling was reaped then: %d of 100; forks of a sibling that failed: %d\n",
-           name, run, said(&first), has, lists, gone_fast, gone, pend_gone, fds, at_exit, was, alone, still, ran, reaped, said(&third), ran3, reaped3, forks_failed);
+           "posix_spawn while a sibling exits: %s; a sibling exits 2 ms after its fork, SIGCHLD not blocked, at least one call ended before the handler ran: %d of 100; "
+           "at least five calls did: %d of 100; the handler ran: %d of 100; that sibling was reaped then: %d of 100; forks of a sibling that failed: %d; "
+           "posix_spawn of /bin/sh -c \"exit 12\" succeeded: %d of 10; the 1,000 calls after it: %s; sh had exited when the calls ended: %d of %d; "
+           "the handler had run when the calls ended: %d of %d; the handler ran within 2 s more: %d of %d; sh was reaped then with exit 12: %d of %d\n",
+           name, run, said(&first), has, got, lists, gone_fast, has, gone, has, pend_gone, fds, at_exit, was, alone, still, ran, reaped,
+           said(&third), one_call, five_calls, ran3, reaped3, forks_failed,
+           made4, said(&fourth), exited4, made4, ran_by_end4, made4, ran4, made4, reaped4, made4);
     fflush(stdout);
 }
 

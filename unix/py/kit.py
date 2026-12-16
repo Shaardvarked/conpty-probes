@@ -50,7 +50,7 @@ class Log:
         fcntl.fcntl(self.r, fcntl.F_SETFL, os.O_NONBLOCK)
 
     def put(self, who, what):
-        os.write(self.w, f"{time.monotonic():.6f}\t{who}\t{what}\n".encode())
+        os.write(self.w, f"{time.monotonic()!r}\t{who}\t{what}\n".encode())      # the whole number: callers compare it with their own clock readings
 
     def catch(self, who, *sigs):
         """Handlers that record each of the signals as "got SIGX"."""
@@ -95,9 +95,25 @@ def got(records, since=None, until=None):
 
 class Gate:
     """A pipe one process waits on and another opens: wait() returns when open() was called (or the opener is gone)."""
+    made = []
 
     def __init__(self):
         self.r, self.w = os.pipe()
+        Gate.made.append(self)
+
+    def close(self):
+        """Closes both ends in the calling process; a second call does nothing."""
+        for fd in (self.r, self.w):
+            if fd is not None:
+                os.close(fd)
+        self.r = self.w = None
+
+    @classmethod
+    def close_all(cls):
+        """The top process calls this when a case is over: every gate the case made is closed here."""
+        for g in cls.made:
+            g.close()
+        cls.made.clear()
 
     def wait(self, timeout=10.0):
         ready, _, _ = select.select([self.r], [], [], timeout)
@@ -184,12 +200,14 @@ class Aside:
         return self.text
 
     def end(self):
+        """Ends the helper. False when SIGKILL did not end it within 2 s."""
         try:
             os.kill(self.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        _wait(self.pid, 2.0)
+        ended = _wait(self.pid, 2.0) is not None
         os.close(self.r)
+        return ended
 
 
 def end_all(pids):
@@ -218,4 +236,5 @@ def main(name, cases):
                 items = f()
             except Exception as e:                      # a case that cannot run here says so and the others go on
                 items = [f"not run here: {e.__class__.__name__} {e}"]
+            Gate.close_all()
             print(f"{case} run {n}: " + "; ".join(items), flush=True)

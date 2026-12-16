@@ -39,41 +39,52 @@ def send(sig, n=1):
 
 def blocked():
     hits = []
+    kq = None
     signal.signal(signal.SIGUSR1, lambda s, f: hits.append(1))
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
-    kq = new(signal.SIGUSR1)
-    send(signal.SIGUSR1)
-    out = [f"blocked, sent once: {read(kq)}"]
-    send(signal.SIGUSR1, 3)
-    out.append(f"blocked, sent three times more: {read(kq)}")
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
-    time.sleep(0.05)
-    out += [f"unblocked, the handler then ran: {len(hits)} time(s)", f"the watch after that: {read(kq, 0.1)}"]
-    kq.close()
-    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
-    return out
+    try:
+        kq = new(signal.SIGUSR1)
+        send(signal.SIGUSR1)
+        out = [f"blocked, sent once: {read(kq)}"]
+        send(signal.SIGUSR1, 3)
+        out.append(f"blocked, sent three times more: {read(kq)}")
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
+        time.sleep(0.05)
+        out += [f"unblocked, the handler then ran: {len(hits)} time(s)", f"the watch after that: {read(kq, 0.1)}"]
+        return out
+    finally:
+        if kq is not None:
+            kq.close()
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
+        signal.signal(signal.SIGUSR1, signal.SIG_DFL)
 
 
 def ignored():
+    kq = None
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
-    kq = new(signal.SIGUSR1)
-    send(signal.SIGUSR1, 2)
-    out = [f"ignored, sent twice: {read(kq)}"]
-    kq.close()
-    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
-    return out
+    try:
+        kq = new(signal.SIGUSR1)
+        send(signal.SIGUSR1, 2)
+        return [f"ignored, sent twice: {read(kq)}"]
+    finally:
+        if kq is not None:
+            kq.close()
+        signal.signal(signal.SIGUSR1, signal.SIG_DFL)
 
 
 def handled():
     hits = []
+    kq = None
     signal.signal(signal.SIGUSR1, lambda s, f: hits.append(1))
-    kq = new(signal.SIGUSR1)
-    send(signal.SIGUSR1)
-    time.sleep(0.05)
-    out = [f"handler ran: {len(hits)} time(s)", f"the watch: {read(kq)}"]
-    kq.close()
-    signal.signal(signal.SIGUSR1, signal.SIG_DFL)
-    return out
+    try:
+        kq = new(signal.SIGUSR1)
+        send(signal.SIGUSR1)
+        time.sleep(0.05)
+        return [f"handler ran: {len(hits)} time(s)", f"the watch: {read(kq)}"]
+    finally:
+        if kq is not None:
+            kq.close()
+        signal.signal(signal.SIGUSR1, signal.SIG_DFL)
 
 
 def sigchld():
@@ -128,7 +139,10 @@ def exec_case():
         os.execv(sys.executable, [sys.executable, "-I", "-c", AFTER, str(fd), str(w), flag])
     os.close(w)
     try:
-        return os.read(r, 1024).decode().split("; ") if select.select([r], [], [], 10)[0] else ["the new program's report: not returned 10 s later"]
+        if not select.select([r], [], [], 10)[0]:
+            return ["the new program's report: not returned 10 s later"]
+        text = os.read(r, 1024).decode()
+        return text.split("; ") if text else ["the new program's report: it ended without one"]
     finally:
         kit.end_all([pid])
         kit._wait(pid, 2.0)

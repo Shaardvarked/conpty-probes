@@ -4,16 +4,18 @@
   python3 -I kq_proc.py RUNS [case ...]
 
 exit-order   a parent watches its child for NOTE_EXIT; when the note comes, can the child be reaped at once?
-             2,000 children a run
+             2,000 children a run. "watch and note" is what the first of them gave.
 at-note      O holds a pipe's only write end and has a child of its own; the top process, O's parent, watches O.
-             When O's note comes: is the pipe at its end, who is the parent of O's child, can O be reaped? 200 a run
+             When O's note comes: is the pipe at its end, can O be reaped (asked at once), and then who is the
+             parent of O's child (asked over a pipe)? 200 a run
 status       what the note's data holds for a child that exits 3 and one killed by SIGKILL
 not-parent   a watch on a grandchild (the watcher is not its parent)
 pid1         a watch on process 1
 zombie       a watch registered on a child that has exited and is not reaped
 after-reap   the child is reaped before the kqueue is read: is the note still delivered?
-exec         the watched child execs /bin/sleep, which then exits 0: which notes come
-fork         is a kqueue descriptor there in a forked child; is it close-on-exec
+exec         the watched child execs /usr/bin/grep, which waits for its input; when the exec's note has come the
+             top process closes that input and grep exits 1: which notes come
+fork         is a kqueue descriptor there in a forked child; what F_GETFD gives for it
 gone         a watch on a process number that no process has
 user         Darwin: EVFILT_USER with NOTE_TRIGGER
 """
@@ -55,7 +57,10 @@ def event(kq, timeout):
     if not ev:
         return None, "no event"
     e = ev[0]
-    data = "0" if e.data == 0 else kit.status(e.data)
+    if NOTE_EXITSTATUS and e.fflags & NOTE_EXITSTATUS:
+        data = "a wait status, " + kit.status(e.data)
+    else:
+        data = "0" if e.data == 0 else kit.status(e.data)
     return e, f"{notes(e.fflags)}, data {data}"
 
 
@@ -89,7 +94,7 @@ def exit_order():
             later += 1
             os.waitpid(pid, 0)
             worst = max(worst, time.monotonic() - t0)
-        os.close(g.r), os.close(g.w)
+        g.close()
     kq.close()
     out = [f"watch and note: {first}", f"the child could be reaped at the note: {at_once} of {ITER}"]
     if later:
@@ -122,19 +127,20 @@ def at_note():
         go.open()
         kq.control(None, 1, 5.0)
         closed += bool(select.select([held_r], [], [], 0)[0])
+        p, _ = os.waitpid(o, os.WNOHANG)
+        reaped += bool(p)
         os.write(ask_w, b"?")
         parent = int(os.read(ans_r, 32))
         launchd += parent == 1
         still += parent == o
-        p, _ = os.waitpid(o, os.WNOHANG)
-        reaped += bool(p)
         if not p:
             os.waitpid(o, 0)
-        for fd in (held_r, ask_w, ans_r, ready.r, ready.w, go.r, go.w):
+        for fd in (held_r, ask_w, ans_r):
             os.close(fd)
+        ready.close(), go.close()
     kq.close()
-    return [f"O's pipe was at its end: {closed} of {n}", f"O's child had process 1 for its parent: {launchd} of {n}", f"O's child still had O for its parent: {still} of {n}",
-            f"O could be reaped: {reaped} of {n}"]
+    return [f"O's pipe was at its end at the note: {closed} of {n}", f"O could be reaped at the note: {reaped} of {n}",
+            f"O's child, asked after that, had process 1 for its parent: {launchd} of {n}", f"O's child still had O for its parent: {still} of {n}"]
 
 
 def status_case():
@@ -174,8 +180,8 @@ def not_parent():
         out.append(f"a grandchild watched for {name}: {reg}, at its exit {text}")
         os.waitpid(c, 0)
         kq.close()
-        for fd in (r, w, g.r, g.w):
-            os.close(fd)
+        os.close(r), os.close(w)
+        g.close()
     return out
 
 
@@ -200,7 +206,7 @@ def zombie():
     kq = select.kqueue()
     reg = watch(kq, pid, EXIT | NOTE_EXITSTATUS)
     text = event(kq, 0.5)[1] if reg == "ok" else "-"
-    out = [f"watch on the unreaped child: {reg}", f"then: {text}", f"the child is then reaped: {kit.reap(pid)}"]
+    out = [f"watch on the unreaped child: {reg}", f"the kqueue then gives: {text}", f"the child is then reaped: {kit.reap(pid)}"]
     kq.close()
     os.close(r)
     return out
@@ -220,28 +226,35 @@ def after_reap():
 def exec_case():
     kq = select.kqueue()
     g = kit.Gate()
+    r, w = os.pipe()
     pid = os.fork()
     if pid == 0:
+        os.close(w)
+        os.dup2(r, 0)
         g.wait()
-        os.execv("/bin/sleep", ["sleep", "0.3"])      # one exec (a Python or a shell can be a stub that execs again)
+        os.execv("/usr/bin/grep", ["grep", "x"])     # one exec (a Python or a shell can be a stub that execs again)
+    os.close(r)
     reg = watch(kq, pid, EXIT | EXEC | NOTE_EXITSTATUS, select.KQ_EV_ADD | select.KQ_EV_CLEAR)
     g.open()
     seen, end = [], time.monotonic() + 5
-    while time.monotonic() < end:
-        e, text = event(kq, 0.5)
-        if e is None:
-            if seen and "NOTE_EXIT" in seen[-1]:
-                break
-            continue
+    e, text = event(kq, 3.0)
+    if e is not None:
         seen.append(text)
-    os.waitpid(pid, 0)
+    os.close(w)                                      # grep reads the end of its input and exits 1
+    while time.monotonic() < end and not (seen and "NOTE_EXIT" in seen[-1]):
+        e, text = event(kq, 0.5)
+        if e is not None:
+            seen.append(text)
+    last = kit.reap(pid)
     kq.close()
-    return [f"watch for NOTE_EXEC and NOTE_EXIT: {reg}", "notes in order: " + (" | ".join(seen) or "none")]
+    return [f"watch for NOTE_EXEC and NOTE_EXIT: {reg}", "notes in order: " + (" | ".join(seen) or "none"), f"the child's end: {last}"]
 
 
 def fork_case():
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.kqueue()                               # the system's own descriptor, not Python's (which Python marks)
+    if fd < 0:
+        return [f"kqueue: {kit.en(ctypes.get_errno())}"]
     flags = fcntl.fcntl(fd, fcntl.F_GETFD)
     r, w = os.pipe()
     pid = os.fork()
@@ -252,7 +265,7 @@ def fork_case():
     in_child = os.read(r, 64).decode()
     for x in (fd, r, w):
         os.close(x)
-    return [f"FD_CLOEXEC on a new kqueue: {'set' if flags & fcntl.FD_CLOEXEC else 'clear'}",
+    return [f"F_GETFD on a new kqueue gives the number: {flags}", f"FD_CLOEXEC on a new kqueue: {'set' if flags & fcntl.FD_CLOEXEC else 'clear'}",
             f"fcntl(F_GETFD) on it in a forked child: {'the descriptor is there' if in_child.isdigit() else in_child}"]
 
 

@@ -1,7 +1,8 @@
 /* A tracer for py/traced.py's "attach" cases: attach PID poll|block. It calls ptrace(PT_ATTACH) on the process
  * and waits for its stop: with "poll" by asking every 5 ms for 3 s (WNOHANG), with "block" in one wait that
  * blocks. At the first line on its standard input it calls PT_CONTINUE; at the second it waits for the process
- * once more, blocking. Each step prints one line. Built with the debugger entitlement of darwin/debugger.plist. */
+ * once more, blocking; at the third it ends. Each step prints one line. Built with the debugger entitlement of
+ * darwin/debugger.plist. */
 #include <sys/types.h>
 #include <sys/ptrace.h>
 #include <sys/wait.h>
@@ -60,5 +61,6 @@ int main(int argc, char **argv)
     fflush(stdout);
     if (!fgets(line, sizeof line, stdin)) return 0;
     waited("lastwait", t, 0);
+    if (!fgets(line, sizeof line, stdin)) return 0;     /* stays until it is told to end: its wait and its end are two events */
     return 0;
 }

@@ -18,9 +18,10 @@ stop-detach-signal  P collects the stop (its wait asks for no stops) and calls P
 stop-detach-zero    the same, passing no signal
 stop-kill           P sends SIGKILL to the stopped T, looks 0.3 s later, and then calls PT_DETACH passing SIGUSR1
 
-attach         T does not trace itself. D, another child of P, calls PT_ATTACH on T and later PT_CONTINUE; T then
-               exits 7; D waits for it 0.5 s later. P has an exit watch on T from the start. D is darwin/attach.c,
-               whose path the environment gives in PROBE_ATTACH; the case is not run without it.
+attach         T does not trace itself. P has an exit watch on T from before D starts. D, another child of P, calls
+               PT_ATTACH on T and later PT_CONTINUE; T then exits 7; D waits for it 0.5 s later and stays; P looks
+               at its watch and waits for T; then D is told to end, and P looks again. D is darwin/attach.c, whose
+               path the environment gives in PROBE_ATTACH; the case is not run without it.
 """
 import ctypes
 import os
@@ -213,6 +214,8 @@ def attach():
     if t == 0:
         t_go.wait(30)
         os._exit(7)
+    kq = select.kqueue()
+    kq.control([select.kevent(t, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT | NOTE_EXITSTATUS)], 0, 0)
     d = subprocess.Popen([helper, str(t), "block"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     held = [b""]
 
@@ -231,9 +234,15 @@ def attach():
         text = text[len(word):].strip() if text.startswith(word) else text
         return re.sub(r"signal (\d+)", lambda m: kit.NAMES.get(int(m.group(1)), m.group(0)), text)
 
-    kq = select.kqueue()
+    def settled():
+        """P's wait for T, asked for up to a second while there is nothing to report."""
+        end, seen = time.monotonic() + 1, wait_now(t)
+        while seen == "nothing to report" and time.monotonic() < end:
+            time.sleep(0.005)
+            seen = wait_now(t)
+        return seen
+
     try:
-        kq.control([select.kevent(t, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT | NOTE_EXITSTATUS)], 0, 0)
         out = [f"D's PT_ATTACH: {line('attach')}", f"D's wait after it: {line('wait')}", f"P's wait for T while D holds it: {wait_now(t)}",
                f"the null signal from P: {kit.attempt(os.kill, t, 0)}", f"the list of P's children: {listed(t)}"]
         d.stdin.write(b"go on\n")
@@ -244,12 +253,13 @@ def attach():
         d.stdin.write(b"wait\n")
         out.append(f"D's wait: {line('lastwait')}")
         note = note or kq.control(None, 1, 1.0)
-        out.append(f"P's exit watch after D's wait: {'the note' if note else 'no note within 1 s'}")
-        end, seen = time.monotonic() + 1, wait_now(t)
-        while seen == "nothing to report" and time.monotonic() < end:
-            time.sleep(0.005)
-            seen = wait_now(t)
-        out += [f"P's wait then: {seen}", f"P's wait again: {wait_now(t)}"]
+        out.append(f"P's exit watch after D's wait, D still there: {'the note' if note else 'no note within 1 s'}")
+        out.append(f"P's wait for T after D's wait, D still there: {settled()}")
+        d.stdin.write(b"end\n")
+        out.append(f"D is told to end: {kit._wait(d.pid, 3.0) or 'not ended 3 s later'}")
+        late = None if note else kq.control(None, 1, 1.0)
+        out.append("P's exit watch after D's end: " + ("it had given the note before" if note else "the note" if late else "no note within 1 s"))
+        out += [f"P's wait for T after D's end: {settled()}", f"P's wait for T once more: {wait_now(t)}"]
         return out
     finally:
         kq.close()
@@ -257,14 +267,6 @@ def attach():
         kit._wait(d.pid, 2.0)
         kit._wait(t, 1.0)
         d.stdin.close(), d.stdout.close()
-
-
-def wait_for(pid):
-    try:
-        _, st = os.waitpid(pid, 0)
-        return kit.status(st)
-    except ChildProcessError:
-        return "ECHILD"
 
 
 def listed(pid):

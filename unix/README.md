@@ -17,7 +17,10 @@ of process numbers. They print what happened; they judge nothing.
 - `run_native.py RUNS OUTDIR third` runs the third batch alone (Darwin): what a failing `posix_spawn` does to the
   caller's SIGCHLD and children (`darwin/spawn_fail.c`), what the system answers at the pty, descriptor and process
   ceilings (`darwin/ceilings.c`; the pty case on a runner's machine alone), and how long `fork` and `posix_spawn`
-  take with and without the hardened runtime (`darwin/fork_cost.c`).
+  take with and without the hardened runtime, with memory that is written between forks, and with memory mapped with
+  MAP_JIT (`darwin/fork_cost.c`, three copies: as built, signed with the runtime option, and signed with it and the
+  entitlement of `darwin/jit.plist`).
+- `run_native.py RUNS OUTDIR both` runs the second and the third batch, one after the other.
 - `qemu.sh VERSION RUNS OUTDIR` boots a mainline kernel build in QEMU and runs the Linux probes in it.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.

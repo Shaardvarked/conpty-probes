@@ -99,10 +99,10 @@ def master_last_close():
     os.close(slave)
     kit.nonblocking(master)
     kq = select.kqueue()
-    out = [f"read watch on the master: {add(kq, master, select.KQ_FILTER_READ)}", f"before the exit: {events(kq, 0.3)}"]
+    out = [f"read watch on the master: {add(kq, master, select.KQ_FILTER_READ)}", f"the watch before the exit: {events(kq, 0.3)}"]
     go.open()
     how, took = kit.timed_reap(pid)
-    out += [f"the child: {how}", f"its exit took: {took}", f"after the exit: {events(kq, 0.5)}", f"poll on the master: {poll(master)}",
+    out += [f"the child: {how}", f"its exit took: {took}", f"the watch after the exit: {events(kq, 0.5)}", f"poll on the master: {poll(master)}",
             f"reads of the master: {reads(master)}"]
     kq.close()
     os.close(master)
@@ -116,13 +116,13 @@ def slave_case(close_master):
     kit.nonblocking(slave)
     kq = select.kqueue()
     out = [f"read watch on the slave: {add(kq, slave, select.KQ_FILTER_READ)}",
-           f"vnode watch on the slave: {add(kq, slave, select.KQ_FILTER_VNODE, sum(bit for bit, _ in VNODE))}", f"before: {events(kq, 0.3)}"]
+           f"vnode watch on the slave: {add(kq, slave, select.KQ_FILTER_VNODE, sum(bit for bit, _ in VNODE))}", f"the watches before anything is done: {events(kq, 0.3)}"]
     if close_master:
         os.close(master)
-        out.append(f"after the master's close: {events(kq, 0.6)}")
+        out.append(f"the watches after the master's close: {events(kq, 0.6)}")
     else:
         go.open()
-        out += [f"the leader: {kit.reap(pid)}", f"after the leader's exit: {events(kq, 0.6)}"]
+        out += [f"the leader: {kit.reap(pid)}", f"the watches after the leader's exit: {events(kq, 0.6)}"]
     out += [f"poll on the slave: {poll(slave)}", f"reads of the slave: {reads(slave, 2)}"]
     if close_master:
         go.open()

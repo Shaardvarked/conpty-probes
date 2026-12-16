@@ -77,6 +77,8 @@ def case(a_root, own_session):
     def f():
         if a_root and not ROOT:
             return ["not run here: the top process is not root"]
+        if ROOT and UID == 0:
+            return ["not run here: the top process is root and was given no other user id for B"]
         ready = kit.Gate()
         a = os.fork()
         if a == 0:
@@ -106,30 +108,36 @@ def case(a_root, own_session):
             return os.read(ans_r, 64).decode().strip() if select.select([ans_r], [], [], 3)[0] else "not returned 3 s later"
 
         def stop():
+            """Stops A; the words say whether A was then seen stopped (asked for up to a second)."""
             os.kill(a, signal.SIGSTOP)
-            kit.pause(0.2)
+            end = time.monotonic() + 1
+            while stopped(a) != "A is still stopped" and time.monotonic() < end:
+                time.sleep(0.02)
+            return "A is stopped" if stopped(a) == "A is still stopped" else "A was not seen stopped within 1 s"
 
         try:
             out = [f"the top process is root: {'yes' if ROOT else 'no'}", f"the null signal to A: {ask('n')}", f"the null signal to A's group: {ask('N')}"]
-            stop()
+            out.append(f"the top process sends SIGSTOP to A: {stop()}")
             out.append(f"SIGCONT to A: {ask('c')}")
             kit.pause(0.2)
-            out.append(f"0.2 s later: {stopped(a)}")
-            stop()
+            out.append(f"0.2 s after that SIGCONT: {stopped(a)}")
+            out.append(f"the top process sends SIGSTOP to A again: {stop()}")
             out.append(f"SIGCONT to A's group: {ask('C')}")
             kit.pause(0.2)
-            out += [f"0.2 s later: {stopped(a)}", f"SIGHUP to A: {ask('h')}", f"an exit watch on A: {ask('w')}"]
+            out.append(f"0.2 s after the SIGCONT to the group: {stopped(a)}")
+            os.kill(a, signal.SIGCONT)                # from the top process: A runs for the questions that follow, in every case
+            out += [f"SIGHUP to A: {ask('h')}", f"an exit watch on A: {ask('w')}"]
             if DARWIN:
                 out += [f"an exit watch on A with NOTE_EXITSTATUS: {ask('W')}", f"libproc's short record of A: {ask('s')}", f"libproc's full record of A: {ask('f')}"]
             return out
         finally:
             kit.end_all([a, b])
             kit._wait(a, 2.0), kit._wait(b, 2.0)
-            for fd in (ask_w, ans_r, ready.r, ready.w):
-                os.close(fd)
+            os.close(ask_w), os.close(ans_r)
+            ready.close()
     return f
 
 
 runs = sys.argv[1] if len(sys.argv) > 1 else "1"
-sys.argv = [sys.argv[0], runs]
+sys.argv = [sys.argv[0], runs] + sys.argv[3:]         # the second argument is the user id; case names may follow it
 kit.main("refuse", [("root-same-session", case(True, False)), ("root-other-session", case(True, True)), ("same-user", case(False, False))])
