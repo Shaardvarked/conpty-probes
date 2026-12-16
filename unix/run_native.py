@@ -94,7 +94,7 @@ def run(out, outfile, label, cmd, timeout, env=None):
                 f.write(f"##### timeout after {timeout} s, and SIGKILL did not end it\n")
 
 
-FOLLOWUP = {"proc_state": ("stopped-taken",), "tty_master": ("clocal-clear-first-open-b-before",)}     # the cases added after the last whole run
+FOLLOWUP = {"tty_master": ("queues-other-ways",)}     # the cases added after the last whole run; and spawn_fail with the word threads
 
 
 def second(runs, out, notes, py):
@@ -178,6 +178,9 @@ def work(runs, out, only="all"):
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
+        exe = build(out, HERE / "darwin" / "spawn_fail.c", "spawn_fail", notes) if sysname == "Darwin" else None
+        if exe:
+            run(out, "spawn_fail", f"spawn_fail {runs} threads", [str(exe), str(runs), "threads"], 1800)
     elif only != "pidreuse":
         for variant in ("close-first", "exit-first"):
             for _ in range(runs):

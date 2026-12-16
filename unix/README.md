@@ -21,6 +21,8 @@ of process numbers. They print what happened; they judge nothing.
   MAP_JIT (`darwin/fork_cost.c`, three copies: as built, signed with the runtime option, and signed with it and the
   entitlement of `darwin/jit.plist`).
 - `run_native.py RUNS OUTDIR both` runs the second and the third batch, one after the other.
+- `run_native.py RUNS OUTDIR followup` runs the cases added after the last whole run: the `tty_master` cases named in
+  `FOLLOWUP`, and on Darwin `spawn_fail RUNS threads` (a failing `posix_spawn` on a second thread).
 - `qemu.sh VERSION RUNS OUTDIR` boots a mainline kernel build in QEMU and runs the Linux probes in it.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.

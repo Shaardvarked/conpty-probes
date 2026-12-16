@@ -13,6 +13,10 @@ signals             TIOCSIG on the master, and a new window size set on the mast
 tiocsig-queues      F has cleared ECHO. 10 bytes of output and a 4-byte line of input are unread; TIOCSIG SIGWINCH on
                     the master; what is left of the two. Then F sets NOFLSH, the two are filled again, and TIOCSIG
                     SIGINT.
+queues-other-ways   as tiocsig-queues, for three other ways of reaching the foreground group, NOFLSH clear: a new
+                    window size set on the master, SIGINT sent to F's group with kill by the top process, and the
+                    INTR character (byte 3) written to the master. Then F sets NOFLSH and the INTR character is
+                    written again.
 leader-killed       L is killed by SIGKILL
 clocal-set          the terminal has CLOCAL set; the top process closes the master; L, F, B and D live. D, a fourth
                     process of the session in a group of its own, opens /dev/tty before and after; then L exits.
@@ -342,6 +346,24 @@ def tiocsig_queues(s):
     return out
 
 
+def queues_other_ways(s):
+    out = [f"F clears ECHO: {s.ask('F', 'E')}"]
+    ways = [("window size", "a new window size set on the master", lambda: size(s.master, 31, 101), "SIGWINCH"),
+            ("kill", "SIGINT sent to F's group with kill", lambda: ok(os.killpg, s.pid["F"], signal.SIGINT), "SIGINT"),
+            ("INTR", "the master's write of the INTR character", lambda: kit.attempt(os.write, s.master, bytes([3])), "SIGINT"),
+            ("INTR with NOFLSH set", "the master's write of the INTR character", lambda: kit.attempt(os.write, s.master, bytes([3])), "SIGINT")]
+    for mode, what, act, name in ways:
+        if mode == "INTR with NOFLSH set":
+            out.append(f"F sets NOFLSH: {s.ask('F', 'N')}")
+        out += [f"{mode}, F writes 10 bytes: {s.ask('F', 'w')}", f"{mode}, the master's write of a 4-byte line: {kit.attempt(os.write, s.master, b'abc' + bytes([10]))}",
+                f"{mode}, TIOCOUTQ on the master before: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave before, asked by F: {s.ask('F', 'i')}"]
+        t = time.monotonic()
+        out += [f"{mode}, {what}: {act()}", f"{mode}, recorded {name}: {s.got(t, 0.3)}",
+                f"{mode}, TIOCOUTQ on the master after: {count(s.master, termios.TIOCOUTQ)}", f"{mode}, FIONREAD on the slave after: {s.ask('F', 'i')}",
+                f"{mode}, the master reads: {rd(s.master)}", f"{mode}, F's read of the slave: {s.ask('F', 'r')}"]
+    return out
+
+
 def leader_killed(s):
     t = time.monotonic()
     os.kill(s.leader, signal.SIGKILL)
@@ -597,7 +619,7 @@ def exit_wait(what):
     return f
 
 
-CASES = [("signals", case(signals)), ("tiocsig-queues", case(tiocsig_queues, "F")), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
+CASES = [("signals", case(signals)), ("tiocsig-queues", case(tiocsig_queues, "F")), ("queues-other-ways", case(queues_other_ways, "F")), ("leader-killed", case(leader_killed)), ("clocal-set", case(clocal, "FBD", clocal=True)), ("clocal-clear", case(clocal, "FBD", clocal=False)),
          ("master-pgrp", master_pgrp_case), ("outq", case(outq, "F")),
          ("clocal-set-first-open", case(lambda s: clocal(s, False), "FBD", clocal=True)), ("clocal-clear-first-open", case(lambda s: clocal(s, False), "FBD", clocal=False)),
          ("clocal-set-first-open-nonblocking", case(lambda s: clocal(s, False, True), "FBD", clocal=True)),

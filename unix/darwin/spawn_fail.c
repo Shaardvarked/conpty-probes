@@ -1,6 +1,6 @@
 /* What a posix_spawn that fails does to the caller's SIGCHLD and to its children, on Darwin.
  *
- *   spawn_fail RUNS
+ *   spawn_fail RUNS [threads]
  *
  * One case for each way of failing, and one that makes no call at all:
  *
@@ -33,15 +33,28 @@
  *    2 s more, and waitpid (WNOHANG) for sh. That program makes its 1,000 calls with a path that names no file,
  *    which is the case "missing" here.
  *
- * Not here: a caller with more than one thread, a caller that waits in sigsuspend, posix_spawnp.
+ * With the word threads the cases are named none-threads, missing-threads and so on, and each has one step of its
+ * own instead of the four. The caller has two threads. SIGCHLD is blocked in both of them; the handler can run on
+ * the first thread alone, and only while that thread is in sigsuspend, where it waits at most 4 s. Each time,
+ * posix_spawn of /bin/sh -c "exit 12" is made on the first thread, and then the second thread is started and makes
+ * 1,000 calls one after another.
+ *
+ * a. 10 times, the first thread waits in sigsuspend while the second makes its calls: did the handler run, had
+ *    the calls ended when it ran, and waitpid (WNOHANG) for sh.
+ * b. 10 times, the first thread waits for the second to end before anything else: had sh exited by then (waitid,
+ *    WNOWAIT), was SIGCHLD pending; then it waits in sigsuspend: did the handler run, and waitpid (WNOHANG) for sh.
+ *
+ * Not here: posix_spawnp.
  */
 #include <sys/types.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -56,7 +69,10 @@ static char dir[256], plain[300], junk[300];
 static char *big;
 static struct rlimit nproc_low, nproc_high;
 
+static volatile sig_atomic_t alrm;
+
 static void on_chld(int n) { (void)n; chld++; }
+static void on_alrm(int n) { (void)n; alrm++; }
 
 static const char *en(int e)
 {
@@ -362,16 +378,114 @@ static void one(const char *name, int run, int mode)
     fflush(stdout);
 }
 
+struct work { int mode; struct seen seen; volatile int done; };
+
+static void *worker(void *p)
+{
+    struct work *w = p;
+    for (int k = 0; k < 1000; k++) {
+        int r = call(w->mode);
+        if (r == -2)
+            usleep(100);
+        else
+            note(&w->seen, r);
+    }
+    w->done = 1;
+    return NULL;
+}
+
+/* The first thread waits in sigsuspend, at most 4 s, until the handler for SIGCHLD has run. */
+static void suspend_for_chld(const sigset_t *old)
+{
+    struct itimerval on = {{0, 0}, {4, 0}}, off = {{0, 0}, {0, 0}};
+    sigset_t open = *old;
+    sigdelset(&open, SIGCHLD);
+    sigdelset(&open, SIGALRM);
+    alrm = 0;
+    setitimer(ITIMER_REAL, &on, NULL);
+    while (!chld && !alrm)
+        sigsuspend(&open);
+    setitimer(ITIMER_REAL, &off, NULL);
+}
+
+static void threads(const char *name, int run, int mode)
+{
+    char *shv[] = {"sh", "-c", "exit 12", NULL};
+    struct seen all = {0, {0}};
+    sigset_t block, old;
+    int made[2] = {0, 0}, ran[2] = {0, 0}, reaped[2] = {0, 0}, during = 0, exited = 0, pend = 0, no_thread = 0, st, r;
+    pid_t pid;
+
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigaddset(&block, SIGALRM);
+    for (int way = 0; way < 2; way++)
+        for (int i = 0; i < 10; i++) {
+            struct work w;
+            pthread_t th;
+            siginfo_t si;
+            memset(&w, 0, sizeof w);
+            w.mode = mode;
+            pthread_sigmask(SIG_BLOCK, &block, &old);       /* the second thread begins with this mask */
+            chld = 0;
+            if (posix_spawn(&pid, "/bin/sh", NULL, NULL, shv, NULL)) {
+                pthread_sigmask(SIG_SETMASK, &old, NULL);
+                continue;
+            }
+            if (pthread_create(&th, NULL, worker, &w)) {
+                no_thread++;
+                pthread_sigmask(SIG_SETMASK, &old, NULL);
+                kill(pid, SIGKILL);
+                waitpid(pid, &st, 0);
+                continue;
+            }
+            made[way]++;
+            if (way == 0) {
+                suspend_for_chld(&old);
+                during += chld > 0 && !w.done;
+                pthread_join(th, NULL);
+            } else {
+                pthread_join(th, NULL);
+                memset(&si, 0, sizeof si);
+                waitid(P_PID, pid, &si, WEXITED | WNOHANG | WNOWAIT);
+                exited += si.si_pid == pid;
+                pend += pending();
+                suspend_for_chld(&old);
+            }
+            ran[way] += chld > 0;
+            pthread_sigmask(SIG_SETMASK, &old, NULL);
+            for (int k = 0; k < w.seen.n; k++)
+                note(&all, w.seen.v[k]);
+            r = waitpid(pid, &st, WNOHANG);
+            if (r == pid && WIFEXITED(st) && WEXITSTATUS(st) == 12)
+                reaped[way]++;
+            else if (r == 0) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &st, 0);
+            }
+        }
+    printf("%s-threads run %d: posix_spawn on the second thread: %s; threads that could not be started: %d; "
+           "the first thread in sigsuspend during the calls, the handler ran within 4 s: %d of %d; it ran before the calls had ended: %d of %d; "
+           "sh was reaped then with exit 12: %d of %d; "
+           "SIGCHLD blocked until the calls had ended, sh had exited by then: %d of %d; SIGCHLD was pending then: %d of %d; "
+           "the first thread then in sigsuspend, the handler ran within 4 s: %d of %d; sh was reaped after that with exit 12: %d of %d\n",
+           name, run, said(&all), no_thread, ran[0], made[0], during, made[0], reaped[0], made[0],
+           exited, made[1], pend, made[1], ran[1], made[1], reaped[1], made[1]);
+    fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
     static const char *names[] = {"none", "missing", "not-executable", "not-a-program", "too-big", "bad-action", "setsid-pgroup", "nproc"};
     struct sigaction sa;
-    int runs = argc > 1 ? atoi(argv[1]) : 1, fd;
+    int runs = argc > 1 ? atoi(argv[1]) : 1, with_threads = argc > 2 && !strcmp(argv[2], "threads"), fd;
 
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_chld;
     sa.sa_flags = SA_RESTART;
     sigaction(SIGCHLD, &sa, NULL);
+    sa.sa_handler = on_alrm;
+    sigaction(SIGALRM, &sa, NULL);
     snprintf(dir, sizeof dir, "/tmp/spawn_fail.XXXXXX");
     if (!mkdtemp(dir))
         return 2;
@@ -399,10 +513,13 @@ int main(int argc, char **argv)
     for (int mode = 0; mode < 8; mode++)
         for (int run = 1; run <= runs; run++) {
             if (mode == 7 && geteuid() == 0) {
-                printf("%s run %d: not run here: the caller is root\n", names[mode], run);
+                printf("%s%s run %d: not run here: the caller is root\n", names[mode], with_threads ? "-threads" : "", run);
                 continue;
             }
-            one(names[mode], run, mode);
+            if (with_threads)
+                threads(names[mode], run, mode);
+            else
+                one(names[mode], run, mode);
         }
     unlink(plain);
     unlink(junk);
