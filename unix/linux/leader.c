@@ -18,11 +18,11 @@ int main(int argc, char **argv)
 	if (L == 0) {
 		role = "L";
 		close(rep_r);
-		recf("a %s", res(setsid()));
+		{ pid_t r = setsid(); recf("a %s", r == getpid() ? "returns L's own number" : r < 0 ? en(errno) : "returns another number"); }
 		pid_t k = fork();
 		if (k == 0) { role = "K"; setpgid(0, 0); idle(); }
 		setpgid(k, k);
-		recf("b %s", res(setsid()));
+		{ pid_t r = setsid(); recf("b %s", r == getpid() ? "returns L's own number" : r < 0 ? en(errno) : "returns another number"); }
 		recf("c %s", res(setpgid(0, 0)));
 		recf("d %s", res(setpgid(0, k)));
 		recf("e %s", getsid(0) == getpid() && getpgid(0) == getpid() ? "yes" : "no");
