@@ -11,17 +11,17 @@ on:
         type: string
         default: "3"
       native:
-        description: "comma-separated runners for the native runs (empty: none)"
+        description: "comma-separated runners for the native runs (none: none)"
         type: string
         default: "macos-15,macos-15-intel,macos-26,macos-26-intel,ubuntu-22.04,ubuntu-24.04,ubuntu-26.04,ubuntu-22.04-arm,ubuntu-24.04-arm,ubuntu-26.04-arm"
       kernels:
-        description: "comma-separated mainline kernel builds for QEMU (empty: none)"
+        description: "comma-separated mainline kernel builds for QEMU (none: none)"
         type: string
         default: "v5.4,v5.10,v5.15,v6.1,v6.6,v6.8,v6.9,v6.12,v6.18,v6.19,v7.0,v7.1,v7.2,v7.3,v7.4-rc7"
       bsd:
-        description: "comma-separated BSD guests as os-release: freebsd-15.2, openbsd-8.0, netbsd-11.1, dragonflybsd-6.4.2 (empty: none)"
+        description: "comma-separated BSD guests as os-release: freebsd-15.2, openbsd-8.0, netbsd-11.1, dragonflybsd-6.4.2 (none: none)"
         type: string
-        default: ""
+        default: "none"
 
 permissions:
   contents: read
@@ -45,11 +45,11 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, re
           for key in ("NATIVE", "KERNELS"):
-              items = [x.strip() for x in os.environ[key].split(",") if x.strip()]
+              items = [x.strip() for x in os.environ[key].split(",") if x.strip() and x.strip() != "none"]
               assert all(re.fullmatch(r"[A-Za-z0-9._-]+", x) for x in items), items
               print(f"{key.lower()}={json.dumps(items)}")
           guests = []
-          for x in (x.strip() for x in os.environ["BSD"].split(",") if x.strip()):
+          for x in (x.strip() for x in os.environ["BSD"].split(",") if x.strip() and x.strip() != "none"):
               m = re.fullmatch(r"(freebsd|openbsd|netbsd|dragonflybsd)-([0-9][0-9.]*)", x)
               assert m, x
               guests.append({"os": m.group(1), "release": m.group(2)})
