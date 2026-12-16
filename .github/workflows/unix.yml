@@ -23,7 +23,7 @@ on:
         type: string
         default: "none"
       probes:
-        description: "all, pidreuse for that probe alone, second for the second batch alone, followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs)"
+        description: "all, pidreuse or sessid for that probe alone (sessid also in the qemu jobs), second for the second batch alone, followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs)"
         type: string
         default: "all"
 
@@ -64,7 +64,7 @@ jobs:
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "second", "followup", "third", "both"), probes
+          assert probes in ("all", "pidreuse", "sessid", "second", "followup", "third", "both"), probes
           print(f"probes={probes}")
           PY
 
@@ -112,7 +112,8 @@ jobs:
         env:
           KERNEL: ${{ matrix.kernel }}
           RUNS: ${{ needs.plan.outputs.runs }}
-        run: sh unix/qemu.sh "$KERNEL" "$RUNS" out
+          PROBES: ${{ needs.plan.outputs.probes }}
+        run: sh unix/qemu.sh "$KERNEL" "$RUNS" out "$PROBES"
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v7
@@ -166,7 +167,7 @@ jobs:
             for v in 313 312 311 310; do /usr/sbin/pkg_add python$v && break; done; true
           run: |
             PY=$(command -v python3 || ls /usr/pkg/bin/python3.[0-9]* 2>/dev/null | grep -v config | head -1)
-            if [ -n "$PY" ]; then "$PY" -I unix/run_native.py "$RUNS" out "$PROBES"; else sh unix/run_pidreuse.sh out; fi
+            if [ -n "$PY" ]; then "$PY" -I unix/run_native.py "$RUNS" out "$PROBES"; else sh unix/run_pidreuse.sh out "$PROBES" "$RUNS"; fi
       - name: DragonFly
         if: matrix.guest.os == 'dragonflybsd'
         uses: vmactions/dragonflybsd-vm@v1

@@ -9,6 +9,8 @@ of process numbers. They print what happened; they judge nothing.
 - `darwin/`: C, for Darwin.
 - `c/`: C, for both.
 - `run_native.py RUNS OUTDIR` builds and runs them on the machine it is started on.
+- `run_native.py RUNS OUTDIR sessid` runs `c/sessid.c` alone: what `getsid` and `getpgid` answer about a process of a
+  session whose leader is alive, has exited, and has been reaped, asked from inside and from outside that session.
 - `run_native.py RUNS OUTDIR second` runs the second batch alone: kqueue watches on processes, signals and terminal
   descriptors (`py/kq_proc.py`, `kq_signal.py`, `kq_tty.py`), what the system answers about a process in each of its
   states (`py/proc_state.py`), a traced child and a debugger's attach (`py/traced.py`, `darwin/attach.c`), a process

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Builds and runs the probes on this machine and writes one text file per probe.
 
-  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|second|followup]
+  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|sessid|second|followup|third|both]
 
 Darwin: the Python probes, darwin/holder_ioctl.c and c/pidreuse.c. Linux: the Python probes, the C probes of
 linux/ and c/pidreuse.c (through sudo when sudo asks for no password, so that it can set the next process
 number). Each probe runs in a session led by this program's child, with no controlling terminal. Nothing is
 installed, and nothing is written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only
-c/pidreuse.c is built and run. With "second" the second batch is run and nothing else: py/kq_signal.py,
+c/pidreuse.c is built and run, with "sessid" only c/sessid.c (which "all" runs too). With "second" the second batch is run and nothing else: py/kq_signal.py,
 kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, and on Darwin darwin/spawn.c.
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
 refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
@@ -159,6 +159,12 @@ def third(runs, out, notes):
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
 
 
+def sessid(runs, out, notes):
+    exe = build(out, HERE / "c" / "sessid.c", "sessid", notes)
+    if exe:
+        run(out, "sessid", f"sessid {runs}", [str(exe), str(runs)], 300)
+
+
 def work(runs, out, only="all"):
     (out / "bin").mkdir(parents=True, exist_ok=True)
     system(out)
@@ -181,7 +187,10 @@ def work(runs, out, only="all"):
         exe = build(out, HERE / "darwin" / "spawn_fail.c", "spawn_fail", notes) if sysname == "Darwin" else None
         if exe:
             run(out, "spawn_fail", f"spawn_fail {runs} threads", [str(exe), str(runs), "threads"], 1800)
+    elif only == "sessid":
+        sessid(runs, out, notes)
     elif only != "pidreuse":
+        sessid(runs, out, notes)
         for variant in ("close-first", "exit-first"):
             for _ in range(runs):
                 run(out, "leader_exit_hup", f"leader_exit_hup {variant}", py("leader_exit_hup.py", variant), 120)
@@ -204,7 +213,7 @@ def work(runs, out, only="all"):
                     exes[name] = build(out, HERE / "linux" / f"{name}.c", name, notes)
                 for _ in range(runs if exes[name] else 0):
                     run(out, name, " ".join([name, *args]), [str(exes[name]), *args], 120)
-    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only not in ("second", "followup", "third", "both") else None
+    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only in ("all", "pidreuse") else None
     if exe:
         sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
         run(out, "pidreuse", "pidreuse", (["sudo", "-n"] if sudo else []) + [str(exe)], 3300)
@@ -218,8 +227,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "second", "followup", "third", "both"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, second, followup, third or both")
+    if only not in ("all", "pidreuse", "sessid", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
