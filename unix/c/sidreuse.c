@@ -12,9 +12,9 @@
  *
  * The probe prints one line for each run: "leader-number run N: item; item; ...". A returned number is printed as
  * whose it is: "S's number" (which is N's own number too), "Q's number", "O's session's number", "O's group's
- * number" (one number where O's group is led by its session's leader), 0 as "0", any other as "another number"; a
- * failed call as its errno's name. After each run a line that
- * begins with "#" gives the number of forks made.
+ * number" ("the number of O's session and of O's group" where the two are one number), 0 as "0", any other as
+ * "another number"; a failed call as its errno's name. After each run a line that begins with "#" gives the number
+ * of forks made.
  * The forks stop when a child was given S's number, or after 8 times the bound the probe takes for process
  * numbers, or after 1500 seconds; the bound is /proc/sys/kernel/pid_max on Linux, kern.pid_max on FreeBSD, 30000 on
  * NetBSD, 999999 on DragonFly and 99999 elsewhere. No sweep is made where the bound is above 1000000.
@@ -97,7 +97,7 @@ static long bound(void)
 /* Q's part: for each byte O sends, one line with what getsid(0) and getpgid(0) answer. */
 static void q_part(int cmd, int rep)
 {
-	char c, line[200], a[40], b[40];
+	char c, line[200], a[64], b[64];
 	alarm(2400);
 	while (read(cmd, &c, 1) == 1) {
 		int n;
@@ -112,7 +112,7 @@ static void q_part(int cmd, int rep)
 /* N's part: the calls before, setsid, the calls after; then it waits for O's pipe to close. */
 static void n_part(int cmd, int rep)
 {
-	char c, line[400], a[40], b[40], d[60], e[40], f[40];
+	char c, line[400], a[64], b[64], d[64], e[64], f[64];
 	pid_t r;
 	int n;
 	alarm(2400);
@@ -241,7 +241,7 @@ static void one(int run, long max_forks, long limit, long pmax)
 		printf("; a child of O was given S's number while Q lives: no (the forks ended because %s)", why);
 		ask_q(cq[1], rq[0], "after the forks");
 	} else {
-		char line[400], *f[5], a[40], b[40];
+		char line[400], *f[5], a[64], b[64];
 		printf("; a child of O was given S's number while Q lives: yes, it is N");
 		if (!get_line(rn[0], line, sizeof line) || fields(line, f, 5) != 5) printf("; N's calls: no answer in 5 s");
 		else printf("; N getsid(0) before its setsid: %s; N getpgid(0) before its setsid: %s; N's setsid(): %s; N getsid(0) after its setsid: %s; "
