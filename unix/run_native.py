@@ -9,7 +9,8 @@ it can set the next process number. All probes run one after the other in one se
 child, which has no controlling terminal; their standard input is /dev/null. Nothing is installed, and nothing is
 written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only c/pidreuse.c is built and run,
 with "sessid" only c/sessid.c, with "sidreuse" only c/sidreuse.c. With "second" the second batch is run and nothing else: py/kq_signal.py,
-kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, and on Darwin darwin/spawn.c.
+kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py, tty_master.py and master_end.py, and on Darwin
+darwin/spawn.c; on Linux, which has no kqueue, refuse.py, tty_master.py, master_end.py and linux/pidfdtrace.c.
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
 refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
 killed; one that SIGKILL does not end either is left, and the next probe starts. With "followup" only the cases
@@ -115,29 +116,33 @@ FOLLOWUP = {"tty_master": ("queues-other-ways",)}     # the cases added after th
 def second(runs, out, notes, py):
     """The second batch."""
     darwin = os.uname().sysname == "Darwin"
-    if os.uname().sysname == "Linux":                 # no kqueue; proc_state, traced and refuse are written for Darwin and the BSDs
+    sudo = has_sudo()
+    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
+    if os.uname().sysname == "Linux":                 # no kqueue: the kq probes, proc_state and traced are not for Linux; linux/pidfdtrace.c is
+        notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
+        run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
         run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
         run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        linux_c(runs, out, notes, ("pidfdtrace",))
         return
     for name in ("kq_signal", "kq_proc", "kq_tty", "proc_state"):
         run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 900)
     env = dict(os.environ)
+    exe = build(out, HERE / "darwin" / "attach.c", "attach", notes)      # traced.py's tracer; on Darwin it is signed too
+    if exe and darwin:
+        r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
+        if r.returncode != 0:
+            notes.append(f"codesign of attach failed: {r.stderr.strip()[:300]}")
+    if exe:
+        env["PROBE_ATTACH"] = str(exe)
     if darwin:
-        exe = build(out, HERE / "darwin" / "attach.c", "attach", notes)
-        if exe:
-            r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
-            if r.returncode != 0:
-                notes.append(f"codesign of attach failed: {r.stderr.strip()[:300]}")
-            env["PROBE_ATTACH"] = str(exe)
         notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
     run(out, "traced", f"traced {runs}", py("traced.py", str(runs)), 900, env)
     if darwin:
         exe = build(out, HERE / "darwin" / "spawn.c", "spawn", notes)
         if exe:
             run(out, "spawn", f"spawn {runs}", [str(exe), str(runs)], 300)
-    sudo = has_sudo()
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
-    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + py("refuse.py", str(runs), str(uid)), 300)
     run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1800)
     run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
@@ -189,7 +194,7 @@ def sessid(runs, out, notes):
 FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
 LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2"]), ("lastslave", ["devtty", "bare"]),
            ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"]),
-           ("pidfdstate", ["life", "exec", "other"])]
+           ("pidfdstate", ["life", "exec", "other"]), ("pidfdtrace", ["traceme", "attached", "tracer-ends"])]
 
 
 def linux_c(runs, out, notes, names=None):

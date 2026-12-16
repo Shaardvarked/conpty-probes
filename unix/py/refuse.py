@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""What a process may do to a process that has other user ids. Darwin and the BSDs.
+"""What a process may do to a process that has other user ids. Darwin, the BSDs and Linux.
 
   sudo -n python3 -I refuse.py RUNS UID
 
 The top process is root. A, its child, in a group of its own, is stopped by the top process's SIGSTOP before each
 SIGCONT. B, another child, takes the user ids of UID (real, effective and saved) and then, one call at a time:
-the null signal to A and to A's group, SIGCONT to A, SIGCONT to A's group, SIGHUP to A, an exit watch on A without
-and with NOTE_EXITSTATUS, and (Darwin) libproc's short and full record of A. After each SIGCONT the top process
-looks whether A still is stopped.
+the null signal to A and to A's group, SIGCONT to A, SIGCONT to A's group, SIGHUP to A, an exit watch on A (a kqueue's
+EVFILT_PROC with NOTE_EXIT) without and with NOTE_EXITSTATUS, and (Darwin) libproc's short and full record of A.
+After each SIGCONT the top process looks whether A still is stopped. Linux has no kqueue: there B opens a pidfd for
+A (pidfd_open) and sends the null signal through it (pidfd_send_signal).
 
 root-same-session   A keeps root's ids; A and B are in the top process's session
 root-other-session  A keeps root's ids and leads a session of its own
@@ -25,6 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
 DARWIN = os.uname().sysname == "Darwin"
+LINUX = os.uname().sysname == "Linux"
 NOTE_EXITSTATUS = 0x04000000 if DARWIN else 0
 ROOT = os.geteuid() == 0
 UID = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else os.getuid()
@@ -49,6 +51,18 @@ def watch(pid, fflags):
         kq.close()
 
 
+def pidfd(pid, send):
+    """Linux: pidfd_open for the process; with send, the null signal through the pidfd instead."""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError as e:
+        return kit.en(e.errno) if not send else f"not asked, pidfd_open gave {kit.en(e.errno)}"
+    try:
+        return "ok" if not send else call(signal.pidfd_send_signal, fd, 0)
+    finally:
+        os.close(fd)
+
+
 def record(pid, flavor, size):
     libc = ctypes.CDLL(None, use_errno=True)
     buf = ctypes.create_string_buffer(size)
@@ -65,7 +79,8 @@ def serve(a, ask, answer):
     """B: one call for each letter."""
     calls = {"n": lambda: call(os.kill, a, 0), "N": lambda: call(os.kill, -a, 0), "c": lambda: call(os.kill, a, signal.SIGCONT),
              "C": lambda: call(os.kill, -a, signal.SIGCONT), "h": lambda: call(os.kill, a, signal.SIGHUP), "w": lambda: watch(a, select.KQ_NOTE_EXIT),
-             "W": lambda: watch(a, select.KQ_NOTE_EXIT | NOTE_EXITSTATUS), "s": lambda: record(a, 13, 64), "f": lambda: record(a, 3, 136)}
+             "W": lambda: watch(a, select.KQ_NOTE_EXIT | NOTE_EXITSTATUS), "s": lambda: record(a, 13, 64), "f": lambda: record(a, 3, 136),
+             "p": lambda: pidfd(a, False), "P": lambda: pidfd(a, True)}
     while True:
         c = os.read(ask, 1)
         if not c:
@@ -126,7 +141,11 @@ def case(a_root, own_session):
             kit.pause(0.2)
             out.append(f"0.2 s after the SIGCONT to the group: {stopped(a)}")
             os.kill(a, signal.SIGCONT)                # from the top process: A runs for the questions that follow, in every case
-            out += [f"SIGHUP to A: {ask('h')}", f"an exit watch on A: {ask('w')}"]
+            out.append(f"SIGHUP to A: {ask('h')}")
+            if LINUX:
+                out += [f"pidfd_open for A: {ask('p')}", f"the null signal to A through a pidfd: {ask('P')}"]
+            else:
+                out.append(f"an exit watch on A: {ask('w')}")
             if DARWIN:
                 out += [f"an exit watch on A with NOTE_EXITSTATUS: {ask('W')}", f"libproc's short record of A: {ask('s')}", f"libproc's full record of A: {ask('f')}"]
             return out
