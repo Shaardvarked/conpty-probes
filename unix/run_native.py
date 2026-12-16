@@ -8,7 +8,8 @@ on Linux the C probes of linux/. pidreuse runs through sudo where sudo asks for 
 it can set the next process number. All probes run one after the other in one session, led by this program's
 child, which has no controlling terminal; their standard input is /dev/null. Nothing is installed, and nothing is
 written outside OUTDIR. The machine's name is not recorded. With "pidreuse" only c/pidreuse.c is built and run,
-with "sessid" only c/sessid.c, with "sidreuse" only c/sidreuse.c, with "facts" only c/ptyfacts.c. With "second" the second batch is run and nothing else: py/kq_signal.py,
+with "sessid" only c/sessid.c, with "sidreuse" only c/sidreuse.c, with "facts" only c/ptyfacts.c, with "tiocsig"
+only py/tiocsig_more.py. With "second" the second batch is run and nothing else: py/kq_signal.py,
 kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py, tty_master.py and master_end.py, and on Darwin
 darwin/spawn.c; on Linux, which has no kqueue, refuse.py, tty_master.py, master_end.py and linux/pidfdtrace.c.
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
@@ -238,6 +239,8 @@ def work(runs, out, only="all"):
             run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
     elif only == "pidfdstate":
         linux_c(runs, out, notes, ("pidfdstate",))
+    elif only == "tiocsig":
+        run(out, "tiocsig_more", f"tiocsig_more {runs}", py("tiocsig_more.py", str(runs)), 600)
     elif only == "facts":
         exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes)
         if exe:
@@ -265,8 +268,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "second", "followup", "third", "both"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, second, followup, third or both")
+    if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third or both")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
