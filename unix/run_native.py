@@ -12,7 +12,7 @@ kq_proc.py, kq_tty.py, proc_state.py, traced.py, refuse.py and tty_master.py, an
 traced.py's tracer, darwin/attach.c, is signed ad hoc with the debugger entitlement of darwin/debugger.plist;
 refuse.py runs through sudo where sudo asks for no password. A probe that does not end at its time limit is
 killed; one that SIGKILL does not end either is left, and the next probe starts. With "followup" only the cases
-added to py/tty_master.py after the second batch's first runs are run (FOLLOWUP)."""
+added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second batch's first runs are run."""
 import os
 import platform
 import subprocess
@@ -75,7 +75,7 @@ def run(out, outfile, label, cmd, timeout, env=None):
                 f.write(f"##### timeout after {timeout} s, and SIGKILL did not end it\n")
 
 
-FOLLOWUP = ("clocal-set-first-open", "clocal-clear-first-open", "open-ctty", "open-ctty-noctty")
+FOLLOWUP = ("clocal-set-first-open", "clocal-clear-first-open", "open-ctty", "open-ctty-noctty", "revoke-live", "input-full-cooked", "input-full-raw", "pair")
 
 
 def second(runs, out, notes, py):
@@ -115,6 +115,7 @@ def work(runs, out, only="all"):
     if only == "second":
         second(runs, out, notes, py)
     elif only == "followup":
+        run(out, "kq_signal", f"kq_signal {runs} followup", py("kq_signal.py", str(runs), "exec"), 300)
         run(out, "tty_master", f"tty_master {runs} followup", py("tty_master.py", str(runs), *FOLLOWUP), 600)
     elif only != "pidreuse":
         for variant in ("close-first", "exit-first"):
