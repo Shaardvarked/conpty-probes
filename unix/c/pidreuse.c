@@ -9,9 +9,11 @@
  *   free case   : X exits and is reaped; nothing holds its number.
  *
  * Sweep: the owner forks children one at a time (each exits at once and is
- * reaped) until the numbers handed out have passed each target twice, and
- * records whether a child was given a target's number. The sweep is made only
- * when the largest process number is below 200000.
+ * reaped) until each target's number was given to a child, or the numbers
+ * handed out have passed it twice and the forks number 1.9 times the largest
+ * process number (a system that hands numbers out at random "passes" a target
+ * every few forks). The sweep is made only when the largest process number is
+ * below 200000.
  * Linux, as root: also "next": /proc/sys/kernel/ns_last_pid is set to the
  * target's number less one and one child is forked; and clone3 with set_tid
  * naming the target's number.
@@ -64,13 +66,15 @@ static long pid_max(void)
 	FILE *f = fopen("/proc/sys/kernel/pid_max", "r");
 	if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
 	return v;
+#elif defined(__NetBSD__)
+	return 30000;
 #else
 	return 99999;
 #endif
 }
 
-/* forks until every target was given out or passed twice; returns the number of forks */
-static long sweep(struct target *t, int n, long max_forks)
+/* forks until every target was given out or passed twice in at least 1.9 * pmax forks; returns the number of forks */
+static long sweep(struct target *t, int n, long max_forks, long pmax)
 {
 	pid_t prev = 0;
 	long forks = 0;
@@ -83,13 +87,13 @@ static long sweep(struct target *t, int n, long max_forks)
 		forks++;
 		while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ;
 		for (int i = 0; i < n; i++) {
-			if (t[i].got || t[i].passes >= 2) continue;
+			if (t[i].got) continue;
 			if (c == t[i].pid) { t[i].got = 1; continue; }
 			if (prev && ((prev < t[i].pid && c > t[i].pid) || (c < prev && (prev < t[i].pid || c > t[i].pid)))) {
 				t[i].passes++;
 				if (kill(t[i].pid, 0) == 0 || errno == EPERM) t[i].other++;
 			}
-			if (!t[i].got && t[i].passes < 2) open_targets++;
+			if (t[i].passes < 2 || forks * 10 < pmax * 19) open_targets++;
 		}
 		prev = c;
 		if (!open_targets) break;
@@ -142,7 +146,7 @@ static void next_and_clone3(struct target *t, int n)
 static void all(struct target *t, int n, long max_forks, long pmax)
 {
 	if (pmax > 0 && pmax < 200000) {
-		long forks = sweep(t, n, max_forks);
+		long forks = sweep(t, n, max_forks, pmax);
 		report_sweep(t, n, forks);
 	} else printf("   sweep: not made (largest process number %ld)\n", pmax);
 #ifdef __linux__

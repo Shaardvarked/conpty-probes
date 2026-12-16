@@ -1,7 +1,8 @@
 name: unix-probes
 
 # Dispatch only. native: unix/run_native.py on each runner named. qemu: unix/qemu.sh for each mainline kernel
-# build named, on ubuntu-24.04. See unix/README.md.
+# build named, on ubuntu-24.04. bsd: unix/run_native.py as root in a BSD guest (vmactions) on ubuntu-latest.
+# See unix/README.md.
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +18,10 @@ on:
         description: "comma-separated mainline kernel builds for QEMU (empty: none)"
         type: string
         default: "v5.4,v5.10,v5.15,v6.1,v6.6,v6.8,v6.9,v6.12,v6.18,v6.19,v7.0,v7.1,v7.2,v7.3,v7.4-rc7"
+      bsd:
+        description: "comma-separated BSD guests as os-release: freebsd-15.2, openbsd-8.0, netbsd-11.1, dragonflybsd-6.4.2 (empty: none)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -27,12 +32,14 @@ jobs:
     outputs:
       native: ${{ steps.p.outputs.native }}
       kernels: ${{ steps.p.outputs.kernels }}
+      bsd: ${{ steps.p.outputs.bsd }}
       runs: ${{ steps.p.outputs.runs }}
     steps:
       - id: p
         env:
           NATIVE: ${{ inputs.native }}
           KERNELS: ${{ inputs.kernels }}
+          BSD: ${{ inputs.bsd }}
           RUNS: ${{ inputs.runs }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -41,6 +48,12 @@ jobs:
               items = [x.strip() for x in os.environ[key].split(",") if x.strip()]
               assert all(re.fullmatch(r"[A-Za-z0-9._-]+", x) for x in items), items
               print(f"{key.lower()}={json.dumps(items)}")
+          guests = []
+          for x in (x.strip() for x in os.environ["BSD"].split(",") if x.strip()):
+              m = re.fullmatch(r"(freebsd|openbsd|netbsd|dragonflybsd)-([0-9][0-9.]*)", x)
+              assert m, x
+              guests.append({"os": m.group(1), "release": m.group(2)})
+          print(f"bsd={json.dumps(guests)}")
           runs = int(os.environ["RUNS"])
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
@@ -95,5 +108,69 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: unix-qemu-${{ matrix.kernel }}
+          path: out
+          retention-days: 1
+
+  bsd:
+    needs: plan
+    if: needs.plan.outputs.bsd != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: ${{ fromJSON(needs.plan.outputs.bsd) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      RUNS: ${{ needs.plan.outputs.runs }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: FreeBSD
+        if: matrix.guest.os == 'freebsd'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.guest.release }}
+          envs: 'RUNS'
+          prepare: |
+            pkg install -y python3
+          run: |
+            python3 -I unix/run_native.py "$RUNS" out
+      - name: OpenBSD
+        if: matrix.guest.os == 'openbsd'
+        uses: vmactions/openbsd-vm@v1
+        with:
+          release: ${{ matrix.guest.release }}
+          envs: 'RUNS'
+          prepare: |
+            pkg_add -I python%3 || pkg_add -I python3
+          run: |
+            PY=$(command -v python3 || ls /usr/local/bin/python3.[0-9]* | grep -v config | head -1)
+            "$PY" -I unix/run_native.py "$RUNS" out
+      - name: NetBSD
+        if: matrix.guest.os == 'netbsd'
+        uses: vmactions/netbsd-vm@v1
+        with:
+          release: ${{ matrix.guest.release }}
+          envs: 'RUNS'
+          prepare: |
+            for v in 313 312 311 310; do /usr/sbin/pkg_add python$v && break; done
+          run: |
+            PY=$(command -v python3 || ls /usr/pkg/bin/python3.[0-9]* | grep -v config | head -1)
+            "$PY" -I unix/run_native.py "$RUNS" out
+      - name: DragonFly
+        if: matrix.guest.os == 'dragonflybsd'
+        uses: vmactions/dragonflybsd-vm@v1
+        with:
+          release: ${{ matrix.guest.release }}
+          envs: 'RUNS'
+          prepare: |
+            pkg install -y python3
+          run: |
+            PY=$(command -v python3 || ls /usr/local/bin/python3.[0-9]* | grep -v config | head -1)
+            "$PY" -I unix/run_native.py "$RUNS" out
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-bsd-${{ matrix.guest.os }}-${{ matrix.guest.release }}
           path: out
           retention-days: 1

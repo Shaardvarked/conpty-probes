@@ -28,9 +28,10 @@ import sys
 import termios
 import time
 
-LIBC = ctypes.CDLL(None, use_errno=True)
-LIBC.syscall.argtypes = [ctypes.c_int]   # the rest are variadic
-LIBC.syscall.restype = ctypes.c_int
+if sys.platform == "darwin":
+    LIBC = ctypes.CDLL(None, use_errno=True)
+    LIBC.syscall.argtypes = [ctypes.c_int]   # the rest are variadic
+    LIBC.syscall.restype = ctypes.c_int
 SYS_KILL = 37  # Darwin's number; the raw call is made on Darwin only
 
 
