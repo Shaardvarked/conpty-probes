@@ -9,18 +9,22 @@
  *   free case   : X exits and is reaped; nothing holds its number.
  *
  * Sweep: the owner forks children one at a time (each exits at once and is
- * reaped) until each target's number was given to a child, or the numbers
- * handed out have passed it twice and the forks number 1.9 times the largest
- * process number (a system that hands numbers out at random "passes" a target
- * every few forks). The sweep is made only when the largest process number is
- * at most 1000000, and it stops after 2.6 times that many forks.
+ * reaped) and notes each time a child is given a target's number. While the
+ * members live, the free case's number is the control: the sweep goes on until
+ * that number was given twice, the forks number 1.9 times the largest process
+ * number, and each other number was given or passed twice (a pass: one child's
+ * number is on one side of the target's and the next child's on the other;
+ * a system that does not hand numbers out in ascending order passes a target
+ * every few forks). After the members ended it goes on until each number was
+ * given. The sweep is made only when the largest process number is at most
+ * 1000000, and it stops after 4 times that many forks or after 1500 seconds.
  * Linux, as root: also "next": /proc/sys/kernel/ns_last_pid is set to the
  * target's number less one and one child is forked; and clone3 with set_tid
  * naming the target's number.
  * Then P and Q are ended and reaped, and everything is done again.
  * Linux gives out no number below 300 a second time, so on Linux the probe
  * first forks until a child's number is 400 or more.
- * usage: pidreuse [MAX_FORKS] */
+ * usage: pidreuse [MAX_FORKS [SECONDS]] */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -30,13 +34,14 @@
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
 
-struct target { const char *what; pid_t pid; int passes, got, other; };
+struct target { const char *what; pid_t pid; int passes, got, other; long first; };
 
 static const char *ename(int e)
 {
@@ -75,12 +80,16 @@ static long pid_max(void)
 #endif
 }
 
-/* forks until every target was given out or passed twice in at least 1.9 * pmax forks; returns the number of forks */
-static long sweep(struct target *t, int n, long max_forks, long pmax)
+/* forks until the sweep's aim is met, or max_forks forks, or limit seconds; returns the number of forks.
+ * control >= 0: t[control] is the number nothing holds; the aim is that it was given twice, that the forks number
+ * 1.9 * pmax, and that each other target was given or passed twice. control < 0: that each target was given. */
+static long sweep(struct target *t, int n, int control, long max_forks, long pmax, long limit, const char **why)
 {
 	pid_t prev = 0;
 	long forks = 0;
-	for (int i = 0; i < n; i++) t[i].passes = t[i].got = t[i].other = 0;
+	time_t start = time(NULL);
+	for (int i = 0; i < n; i++) { t[i].passes = t[i].got = t[i].other = 0; t[i].first = 0; }
+	*why = "the limit of forks";
 	while (forks < max_forks) {
 		int open_targets = 0;
 		pid_t c = fork();
@@ -89,26 +98,33 @@ static long sweep(struct target *t, int n, long max_forks, long pmax)
 		forks++;
 		while (waitpid(c, NULL, 0) < 0 && errno == EINTR) ;
 		for (int i = 0; i < n; i++) {
-			if (t[i].got) continue;
-			if (c == t[i].pid) { t[i].got = 1; continue; }
-			if (prev && ((prev < t[i].pid && c > t[i].pid) || (c < prev && (prev < t[i].pid || c > t[i].pid)))) {
+			if (c == t[i].pid) {
+				if (!t[i].got++) t[i].first = forks;
+			} else if (!t[i].got && prev && ((prev < t[i].pid && c > t[i].pid) || (c < prev && (prev < t[i].pid || c > t[i].pid)))) {
 				t[i].passes++;
 				if (kill(t[i].pid, 0) == 0 || errno == EPERM) t[i].other++;
 			}
-			if (t[i].passes < 2 || forks * 10 < pmax * 19) open_targets++;
+			if (control < 0) open_targets += !t[i].got;
+			else if (i == control) open_targets += t[i].got < 2;
+			else open_targets += !t[i].got && t[i].passes < 2;
 		}
+		if (control >= 0 && forks * 10 < pmax * 19) open_targets++;
 		prev = c;
-		if (!open_targets) break;
+		if (!open_targets) { *why = control >= 0 ? "the free number was given twice" : "each number was given"; break; }
+		if ((forks & 1023) == 0 && time(NULL) - start >= limit) { *why = "the limit of time"; break; }
 	}
 	return forks;
 }
 
-static void report_sweep(struct target *t, int n, long forks)
+static void report_sweep(struct target *t, int n, long forks, const char *why)
 {
-	printf("   sweep: %ld forks\n", forks);
-	for (int i = 0; i < n; i++)
-		printf("   sweep: %s number: given to a child of the sweep: %s; passed %d time(s) without that; a process had it at a pass: %d\n",
-		       t[i].what, t[i].got ? "yes" : "no", t[i].passes, t[i].other);
+	printf("   sweep: %ld forks (ended: %s)\n", forks, why);
+	for (int i = 0; i < n; i++) {
+		printf("   sweep: %s number: given to a child of the sweep: %s; passed %d time(s) without that; a process had it at a pass: %d; given %d time(s)",
+		       t[i].what, t[i].got ? "yes" : "no", t[i].passes, t[i].other, t[i].got);
+		if (t[i].got) printf(", first at fork %ld", t[i].first);
+		printf("\n");
+	}
 }
 
 #ifdef __linux__
@@ -145,11 +161,12 @@ static void next_and_clone3(struct target *t, int n)
 }
 #endif
 
-static void all(struct target *t, int n, long max_forks, long pmax)
+static void all(struct target *t, int n, int control, long max_forks, long pmax, long limit)
 {
 	if (pmax > 0 && pmax <= 1000000) {
-		long forks = sweep(t, n, max_forks, pmax);
-		report_sweep(t, n, forks);
+		const char *why;
+		long forks = sweep(t, n, control, max_forks, pmax, limit, &why);
+		report_sweep(t, n, forks, why);
 	} else printf("   sweep: not made (largest process number %ld)\n", pmax);
 #ifdef __linux__
 	next_and_clone3(t, n);
@@ -159,7 +176,8 @@ static void all(struct target *t, int n, long max_forks, long pmax)
 int main(int argc, char **argv)
 {
 	long pmax = pid_max();
-	long max_forks = argc > 1 ? atol(argv[1]) : pmax * 26 / 10;
+	long max_forks = argc > 1 ? atol(argv[1]) : pmax * 4;
+	long limit = argc > 2 ? atol(argv[2]) : 1500;
 	int pg[2], ps[2], hold[2];
 	pid_t P = 0, Q = 0;
 	char c;
@@ -214,9 +232,9 @@ int main(int argc, char **argv)
 	       r == 0 ? "0" : ename(e), getsid(Q) == S, getpgid(Q) == Q, kill(-S, 0) == 0 ? "0" : ename(errno));
 	printf("   free case: reaped; kill(its number, 0): %s\n", kill(X, 0) == 0 ? "0" : ename(errno));
 
-	struct target t[3] = { { "group case", G, 0, 0, 0 }, { "session case", S, 0, 0, 0 }, { "free case", X, 0, 0, 0 } };
+	struct target t[3] = { { "group case", G, 0, 0, 0, 0 }, { "session case", S, 0, 0, 0, 0 }, { "free case", X, 0, 0, 0, 0 } };
 	printf("   -- while the members live:\n");
-	all(t, 3, max_forks, pmax);
+	all(t, 3, 2, max_forks, pmax, limit);
 
 	close(hold[1]);                    /* both members read end of file and exit */
 	kill(P, SIGKILL); kill(Q, SIGKILL); /* in case one is not ours to reap */
@@ -227,7 +245,7 @@ int main(int argc, char **argv)
 	}
 	printf("   -- after the members ended: kill(group member, 0): %s; kill(session member, 0): %s\n",
 	       kill(P, 0) == 0 ? "0" : ename(errno), kill(Q, 0) == 0 ? "0" : ename(errno));
-	all(t, 2, max_forks, pmax);
+	all(t, 2, -1, max_forks, pmax, limit);
 	printf("== done\n");
 	return 0;
 }

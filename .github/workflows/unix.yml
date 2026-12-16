@@ -22,6 +22,10 @@ on:
         description: "comma-separated BSD guests as os-release: freebsd-15.2, openbsd-8.0, netbsd-11.1, dragonflybsd-6.4.2 (none: none)"
         type: string
         default: "none"
+      probes:
+        description: "all, or pidreuse for that probe alone (native and bsd jobs)"
+        type: string
+        default: "all"
 
 permissions:
   contents: read
@@ -34,6 +38,7 @@ jobs:
       kernels: ${{ steps.p.outputs.kernels }}
       bsd: ${{ steps.p.outputs.bsd }}
       runs: ${{ steps.p.outputs.runs }}
+      probes: ${{ steps.p.outputs.probes }}
     steps:
       - id: p
         env:
@@ -41,6 +46,7 @@ jobs:
           KERNELS: ${{ inputs.kernels }}
           BSD: ${{ inputs.bsd }}
           RUNS: ${{ inputs.runs }}
+          PROBES: ${{ inputs.probes }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, re
@@ -57,6 +63,9 @@ jobs:
           runs = int(os.environ["RUNS"])
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
+          probes = os.environ["PROBES"].strip() or "all"
+          assert probes in ("all", "pidreuse"), probes
+          print(f"probes={probes}")
           PY
 
   native:
@@ -67,13 +76,14 @@ jobs:
       matrix:
         runner: ${{ fromJSON(needs.plan.outputs.native) }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v7
       - name: Run the probes
         env:
           RUNS: ${{ needs.plan.outputs.runs }}
-        run: python3 -I unix/run_native.py "$RUNS" out
+          PROBES: ${{ needs.plan.outputs.probes }}
+        run: python3 -I unix/run_native.py "$RUNS" out "$PROBES"
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v7
@@ -119,9 +129,10 @@ jobs:
       matrix:
         guest: ${{ fromJSON(needs.plan.outputs.bsd) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 80
     env:
       RUNS: ${{ needs.plan.outputs.runs }}
+      PROBES: ${{ needs.plan.outputs.probes }}
     steps:
       - uses: actions/checkout@v7
       - name: FreeBSD
@@ -129,44 +140,44 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
-          envs: 'RUNS'
+          envs: 'RUNS PROBES'
           prepare: |
             pkg install -y python3
           run: |
-            python3 -I unix/run_native.py "$RUNS" out
+            python3 -I unix/run_native.py "$RUNS" out "$PROBES"
       - name: OpenBSD
         if: matrix.guest.os == 'openbsd'
         uses: vmactions/openbsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
-          envs: 'RUNS'
+          envs: 'RUNS PROBES'
           prepare: |
             pkg_add -I python%3 || pkg_add -I python3
           run: |
             PY=$(command -v python3 || ls /usr/local/bin/python3.[0-9]* | grep -v config | head -1)
-            "$PY" -I unix/run_native.py "$RUNS" out
+            "$PY" -I unix/run_native.py "$RUNS" out "$PROBES"
       - name: NetBSD
         if: matrix.guest.os == 'netbsd'
         uses: vmactions/netbsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
-          envs: 'RUNS'
+          envs: 'RUNS PROBES'
           prepare: |
-            for v in 313 312 311 310; do /usr/sbin/pkg_add python$v && break; done
+            for v in 313 312 311 310; do /usr/sbin/pkg_add python$v && break; done; true
           run: |
-            PY=$(command -v python3 || ls /usr/pkg/bin/python3.[0-9]* | grep -v config | head -1)
-            "$PY" -I unix/run_native.py "$RUNS" out
+            PY=$(command -v python3 || ls /usr/pkg/bin/python3.[0-9]* 2>/dev/null | grep -v config | head -1)
+            if [ -n "$PY" ]; then "$PY" -I unix/run_native.py "$RUNS" out "$PROBES"; else sh unix/run_pidreuse.sh out; fi
       - name: DragonFly
         if: matrix.guest.os == 'dragonflybsd'
         uses: vmactions/dragonflybsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
-          envs: 'RUNS'
+          envs: 'RUNS PROBES'
           prepare: |
             pkg install -y python3
           run: |
             PY=$(command -v python3 || ls /usr/local/bin/python3.[0-9]* | grep -v config | head -1)
-            "$PY" -I unix/run_native.py "$RUNS" out
+            "$PY" -I unix/run_native.py "$RUNS" out "$PROBES"
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v7

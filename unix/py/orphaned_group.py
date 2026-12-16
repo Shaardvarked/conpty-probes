@@ -14,6 +14,7 @@ rest of its session.  Does the group get SIGHUP and SIGCONT?  No terminal.
 M catches SIGHUP and SIGCONT and logs them.  Every process this probe starts is
 ended by its exact pid at the end if alive.
 """
+import errno
 import os
 import select
 import signal
@@ -85,7 +86,11 @@ def run(scenario):
                     os.write(pid_w, b"M %d\n" % m)
                     time.sleep(0.1)
                     os.setsid()
-                    stamp(log_w, "P", "setsid done: sid %d; M is in pgrp %d" % (os.getsid(0), os.getpgid(m)))
+                    try:                                   # some systems refuse this for a process of another session
+                        where = "M is in pgrp %d" % os.getpgid(m)
+                    except OSError as e:
+                        where = "getpgid(M) fails with %s" % errno.errorcode.get(e.errno, str(e.errno))
+                    stamp(log_w, "P", "setsid done: sid %d; %s" % (os.getsid(0), where))
                     os.write(ready_w, b"p")
                     idle_reaping(cmds["P"][0])
                 os.write(pid_w, b"P %d\n" % p)
