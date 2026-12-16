@@ -103,6 +103,35 @@ def second(runs, out, notes, py):
     run(out, "tty_master", f"tty_master {runs}", py("tty_master.py", str(runs)), 1500)
 
 
+def third(runs, out, notes):
+    """The third batch (Darwin): a failing posix_spawn, the ceilings, and the time fork takes."""
+    if os.uname().sysname != "Darwin":
+        notes.append("the third batch is for Darwin alone")
+        return
+    exe = build(out, HERE / "darwin" / "spawn_fail.c", "spawn_fail", notes)
+    if exe:
+        run(out, "spawn_fail", f"spawn_fail {runs}", [str(exe), str(runs)], 900)
+    exe = build(out, HERE / "darwin" / "ceilings.c", "ceilings", notes)
+    if exe:
+        # the pty table is one for the whole system: that case runs on a runner's machine alone
+        pty = ["pty"] if os.environ.get("GITHUB_ACTIONS") == "true" else []
+        run(out, "ceilings", " ".join(["ceilings", str(runs), *pty]), [str(exe), str(runs), *pty], 600)
+    exe = build(out, HERE / "darwin" / "fork_cost.c", "fork_cost", notes)
+    if exe:
+        run(out, "fork_cost", f"fork_cost {runs} plain", [str(exe), str(runs), "plain"], 600)
+        signed = out / "bin" / "fork_cost_runtime"
+        signed.write_bytes(exe.read_bytes())
+        signed.chmod(0o755)
+        r = subprocess.run(["codesign", "-s", "-", "-o", "runtime", "-f", str(signed)], capture_output=True, text=True)
+        if r.returncode != 0:
+            notes.append(f"codesign of fork_cost with the runtime option failed: {r.stderr.strip()[:300]}")
+        else:
+            run(out, "fork_cost", f"fork_cost {runs} runtime", [str(signed), str(runs), "runtime"], 600)
+    notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
+    sudo = subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
+
+
 def work(runs, out, only="all"):
     (out / "bin").mkdir(parents=True, exist_ok=True)
     system(out)
@@ -114,6 +143,8 @@ def work(runs, out, only="all"):
 
     if only == "second":
         second(runs, out, notes, py)
+    elif only == "third":
+        third(runs, out, notes)
     elif only == "followup":
         run(out, "kq_signal", f"kq_signal {runs} followup", py("kq_signal.py", str(runs), "exec"), 300)
         run(out, "tty_master", f"tty_master {runs} followup", py("tty_master.py", str(runs), *FOLLOWUP), 600)
@@ -140,7 +171,7 @@ def work(runs, out, only="all"):
                     exes[name] = build(out, HERE / "linux" / f"{name}.c", name, notes)
                 for _ in range(runs if exes[name] else 0):
                     run(out, name, " ".join([name, *args]), [str(exes[name]), *args], 120)
-    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only not in ("second", "followup") else None
+    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes) if only not in ("second", "followup", "third") else None
     if exe:
         sudo = sysname == "Linux" and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
         run(out, "pidreuse", "pidreuse", (["sudo", "-n"] if sudo else []) + [str(exe)], 3300)
@@ -153,8 +184,8 @@ def work(runs, out, only="all"):
 def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
-    if only not in ("all", "pidreuse", "second", "followup"):
-        sys.exit(f"unknown choice {only!r}: all, pidreuse, second or followup")
+    if only not in ("all", "pidreuse", "second", "followup", "third"):
+        sys.exit(f"unknown choice {only!r}: all, pidreuse, second, followup or third")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

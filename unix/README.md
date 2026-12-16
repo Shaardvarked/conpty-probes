@@ -14,6 +14,10 @@ of process numbers. They print what happened; they judge nothing.
   states (`py/proc_state.py`), a traced child and a debugger's attach (`py/traced.py`, `darwin/attach.c`), a process
   with other user ids (`py/refuse.py`), what the master's side does to a session (`py/tty_master.py`) and
   `posix_spawn`'s attributes (`darwin/spawn.c`). These print one line a case a run; `py/kit.py` holds what they share.
+- `run_native.py RUNS OUTDIR third` runs the third batch alone (Darwin): what a failing `posix_spawn` does to the
+  caller's SIGCHLD and children (`darwin/spawn_fail.c`), what the system answers at the pty, descriptor and process
+  ceilings (`darwin/ceilings.c`; the pty case on a runner's machine alone), and how long `fork` and `posix_spawn`
+  take with and without the hardened runtime (`darwin/fork_cost.c`).
 - `qemu.sh VERSION RUNS OUTDIR` boots a mainline kernel build in QEMU and runs the Linux probes in it.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.
