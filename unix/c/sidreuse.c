@@ -12,7 +12,8 @@
  *
  * The probe prints one line for each run: "leader-number run N: item; item; ...". A returned number is printed as
  * whose it is: "S's number" (which is N's own number too), "Q's number", "O's session's number", "O's group's
- * number", 0 as "0", any other as "another number"; a failed call as its errno's name. After each run a line that
+ * number" (one number where O's group is led by its session's leader), 0 as "0", any other as "another number"; a
+ * failed call as its errno's name. After each run a line that
  * begins with "#" gives the number of forks made.
  * The forks stop when a child was given S's number, or after 8 times the bound the probe takes for process
  * numbers, or after 1500 seconds; the bound is /proc/sys/kernel/pid_max on Linux, kern.pid_max on FreeBSD, 30000 on
@@ -59,6 +60,7 @@ static const char *who(long v)
 	if (v == 0) return "0";
 	if (v == S) return "S's number";
 	if (v == Q) return "Q's number";
+	if (v == osid && v == opgid) return "the number of O's session and of O's group";
 	if (v == osid) return "O's session's number";
 	if (v == opgid) return "O's group's number";
 	return "another number";
