@@ -147,24 +147,37 @@ static int wait_for(const char *prefix, char *out, size_t n, long ms)
 	}
 }
 
-/* ps's state for pid, without the marks of a raised or lowered priority. "gone" where ps printed nothing and the
- * process is not there (kill(pid, 0): ESRCH). Where ps printed nothing, or failed, for a process that is there: what it
- * printed and its exit status, and on Linux the state in /proc/PID/stat. */
+/* ps's state for pid, without the marks of a raised or lowered priority. /bin/ps is run directly (no shell: the
+ * initramfs of a kernel booted in QEMU has none). "gone" where ps printed nothing and the process is not there
+ * (kill(pid, 0): ESRCH). Where ps printed nothing, or failed, for a process that is there: what it printed and its exit
+ * status, and on Linux the state in /proc/PID/stat. */
 static const char *ps_state(pid_t pid)
 {
 	static char buf[400];
-	char cmd[96], out[200] = "";
-	snprintf(cmd, sizeof cmd, "/bin/ps -o stat= -p %ld 2>&1", (long)pid);
-	FILE *f = popen(cmd, "r");
-	int st = -1;
-	if (f) {
+	char out[200] = "", num[32];
+	int fds[2], st = -1;
+	snprintf(num, sizeof num, "%ld", (long)pid);
+	if (pipe(fds) == 0) {
+		pid_t c = fork();
+		if (c == 0) {
+			dup2(fds[1], 1);
+			dup2(fds[1], 2);
+			close(fds[0]);
+			close(fds[1]);
+			execl("/bin/ps", "ps", "-o", "stat=", "-p", num, (char *)NULL);
+			_exit(127);
+		}
+		close(fds[1]);
 		size_t n = 0;
-		char line[200];
-		while (fgets(line, sizeof line, f))
-			for (char *r = line; *r && n + 1 < sizeof out; r++) out[n++] = *r == '\n' ? ' ' : *r;
+		ssize_t r;
+		char chunk[200];
+		while ((r = read(fds[0], chunk, sizeof chunk)) > 0)
+			for (ssize_t i = 0; i < r && n + 1 < sizeof out; i++) out[n++] = chunk[i] == '\n' ? ' ' : chunk[i];
 		out[n] = 0;
 		while (n && out[n - 1] == ' ') out[--n] = 0;
-		st = pclose(f);
+		close(fds[0]);
+		if (c > 0)
+			while (waitpid(c, &st, 0) < 0 && errno == EINTR) {}
 	}
 	int ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 	if (ok && out[0] && !strchr(out, ':')) {
