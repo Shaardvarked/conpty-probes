@@ -130,7 +130,7 @@ def run(out, outfile, label, cmd, timeout, env=None, own=False):
     wrap = [] if own else WRAP
     if wrap[:1] == ["sudo"] and env:
         extra = [f"{k}={v}" for k, v in env.items() if os.environ.get(k) != v]
-        wrap = wrap + (["env", *extra] if extra else [])
+        wrap = wrap + (["/usr/bin/env", *extra] if extra else [])       # a full path: asuser.py's execv does not search PATH
     cmd = wrap + list(cmd)
     timeout = int(timeout * SCALE)
     with open(out / f"{outfile}.txt", "a") as f:

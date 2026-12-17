@@ -143,9 +143,14 @@ if [ "$ONLY" = facts-uapi ]; then      # ptyfacts again, built against this buil
     KH=$(ls -d "$H"/usr/src/linux-headers-* | grep -v -- '-generic$' | head -1)
     GH=$(ls -d "$H"/usr/src/linux-headers-*-generic | head -1)
     case $ARCH in x86_64) KA=x86 ;; aarch64) KA=arm64 ;; esac
+    # The source tree's uapi headers are as the kernel keeps them, not as its headers_install leaves them: some include
+    # <linux/compiler_types.h> (a header of the kernel's own) and use its markers. headers_install takes those lines and
+    # markers out; an empty compiler_types.h, after every other directory, that defines the markers as nothing does the same.
+    mkdir -p "$WORK/stub/linux"
+    printf '#define __user\n#define __force\n#define __iomem\n#define __attribute_const__\n' > "$WORK/stub/linux/compiler_types.h"
     gcc -static -O2 -isystem "$KH/include/uapi" -isystem "$KH/arch/$KA/include/uapi" -isystem "$GH/arch/$KA/include/generated/uapi" \
-        -isystem "$GH/include/generated/uapi" -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
-    echo "ptyfacts built against this build's own uapi headers ($(basename "$KH")), ahead of the runner's" >> "$OUT/kernel.txt"
+        -isystem "$GH/include/generated/uapi" -idirafter "$WORK/stub" -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
+    echo "ptyfacts built against this build's own uapi headers ($(basename "$KH")), ahead of the runner's; linux/compiler_types.h, which the source tree's uapi headers include and headers_install leaves out, given as an empty stub" >> "$OUT/kernel.txt"
 fi
 gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/refuse.py's *-winch cases exec a copy of it
 gcc -static -O2 -pthread -o "$WORK/root/probes/threads" "$HERE/c/threads.c"
