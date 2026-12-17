@@ -14,6 +14,12 @@ refusing   kill(group, 0) at a group of root's processes, made by a process that
            and saved user is 0. Where the probe runs as root the call is made by a helper that first becomes the
            user "nobody"; the item says so.
 
+mixed      (root) G, a child of the top process, leads a group and keeps root's ids; H, G's child in that group,
+           takes nobody's ids; both count SIGCONT and SIGUSR1. Then kill at the group with signal 0, SIGCONT and
+           SIGUSR1, made by a helper that becomes nobody in the top process's session (G's session), and then by
+           one that first calls setsid (another session) and becomes nobody; after each, what G and H counted.
+
+In refusing, where the probe runs as root, the probe's own kill(group, 0) at that group is given too.
 Each call is made through the interpreter's os.kill (libc's kill). On Darwin, where libc's kill sets the system
 call's third argument to 1, the system call is also made directly with that argument 0 and 1. Signal 0 delivers
 nothing. The probe never signals group 1, process 1 or -1.
@@ -125,8 +131,74 @@ def refusing():
         return "; ".join([f"its effective user after that is root: {'yes' if os.geteuid() == 0 else 'no'}"] +
                          [f"kill(a group whose members are all root's, 0){how}: {r}" for how, r in both(-pgid, 0)])
     text = kit.in_a_child(as_nobody, 10.0)
-    return ["the caller: a helper of the probe (which runs as root) that became the user nobody"] + (text.split("; ") if text else ["the helper gave no answer"])
+    return (["the caller: a helper of the probe (which runs as root) that became the user nobody"] + (text.split("; ") if text else ["the helper gave no answer"])
+            + [f"kill(that group, 0) by the probe itself, as root{how}: {r}" for how, r in both(-pgid, 0)])
+
+
+def become_nobody():
+    nobody = pwd.getpwnam("nobody")
+    os.setgroups([])
+    os.setgid(nobody.pw_gid)
+    os.setuid(nobody.pw_uid)
+
+
+def mixed():
+    if os.geteuid() != 0:
+        return ["not run here: the probe is not root"]
+    nobody = pwd.getpwnam("nobody")
+    sig = {"G": kit.Signals(), "H": kit.Signals()}
+    ready_r, ready_w = os.pipe()
+    g = os.fork()
+    if g == 0:
+        try:
+            os.setpgid(0, 0)
+            h = os.fork()
+            if h == 0:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+                sig["H"].watch(signal.SIGCONT, signal.SIGUSR1)
+                os.write(ready_w, f"{os.getpid()}\n".encode())
+                while True:
+                    time.sleep(1)
+            sig["G"].watch(signal.SIGCONT, signal.SIGUSR1)
+            while True:
+                time.sleep(1)
+        finally:
+            os._exit(0)
+    os.close(ready_w)
+    line = os.read(ready_r, 32).decode().strip() if select_ready(ready_r) else ""
+    os.close(ready_r)
+    if not line.isdigit():
+        kit.end_all([g])
+        kit.reap(g, 2.0)
+        return ["G and H did not get ready"]
+    h = int(line)
+    kit.pause(0.2)
+    for s in sig.values():
+        s.take()
+    out = []
+    for where, new_session in (("in G's session", False), ("in another session", True)):
+        for sname, s in (("signal 0", 0), ("SIGCONT", signal.SIGCONT), ("SIGUSR1", signal.SIGUSR1)):
+            def call(s=s, new_session=new_session):
+                if new_session:
+                    os.setsid()
+                become_nobody()
+                return kit.kill_text(-g, s)
+            r = kit.in_a_child(call, 10.0)
+            kit.pause(0.3)
+            out.append(f"kill(G's group, {sname}) by nobody {where}: {r}; G counted: {sig['G'].take()}; H counted: {sig['H'].take()}")
+    kit.end_all([h, g])
+    kit.reap(g, 2.0)
+    for s in sig.values():
+        s.close()
+    return out
+
+
+def select_ready(fd, timeout=5.0):
+    import select
+    return bool(select.select([fd], [], [], timeout)[0])
 
 
 if __name__ == "__main__":
-    kit.main("killpg", [("absent", absent), ("zombie", zombie), ("refusing", refusing)])
+    kit.main("killpg", [("absent", absent), ("zombie", zombie), ("refusing", refusing), ("mixed", mixed)])

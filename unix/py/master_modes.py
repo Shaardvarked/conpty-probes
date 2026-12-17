@@ -10,7 +10,8 @@ read of up to 64 bytes, given as its length and, in packet mode, its first byte 
 other systems give them, and the answer (ENOTTY, EINVAL) is what is printed. Numbers not in Python's termios module:
 Darwin and the BSDs: TIOCSTOP _IO('t', 111), TIOCSTART _IO('t', 110), TIOCREMOTE _IOW('t', 105, int), TIOCUCNTL
 _IOW('t', 102, int), UIOCCMD(n) _IO('u', n); Linux: TIOCGPTPEER _IO('T', 0x41), TIOCGPKT _IOR('T', 0x38, int),
-TIOCGEXCL _IOR('T', 0x40, int), and TIOCPKT_IOCTL 0x40 everywhere.
+TIOCGEXCL _IOR('T', 0x40, int), and TIOCPKT_IOCTL 0x40 everywhere; EXTPROC, where the module lacks it, 0200000 on
+Linux and 0x800 elsewhere.
 
 pkt-data      TIOCPKT on; the slave writes "abc"; poll and read of the master; TIOCGPKT where there is one.
 pkt-flush     TIOCPKT on; the slave writes "abc", unread, then tcflush(TCOFLUSH) on the slave: poll and read of the
@@ -233,9 +234,7 @@ def pkt_ixon(master, slave, held):
 @with_pty
 def pkt_extproc(master, slave, held):
     items = [pkt_on(master)]
-    ext = getattr(termios, "EXTPROC", None)
-    if ext is None:
-        return items + ["EXTPROC: not defined here"]
+    ext = getattr(termios, "EXTPROC", 0o200000 if LINUX else 0x800)   # Linux's bits/termios.h; Darwin's and the BSDs' sys/termios.h
 
     def on(a):
         a[3] |= ext

@@ -36,8 +36,10 @@
  *                     it, the poll of C's pidfd, and O's waitid on C's number with WSTOPPED, WCONTINUED, WEXITED,
  *                     WNOHANG and WNOWAIT, which reaps nothing. Steps: after the seize; D's PTRACE_INTERRUPT and
  *                     D's wait for C (its status, and the ptrace event in it); D's PTRACE_CONT; O's SIGSTOP to C,
- *                     then D's wait for C; D's PTRACE_LISTEN; O's SIGCONT to C, then D's wait; O's SIGKILL to C,
- *                     before D waits; D's wait for C; O's reap of C through the pidfd.
+ *                     then D's wait for C (the signal's delivery stop); D's PTRACE_CONT with SIGSTOP, then D's wait
+ *                     (the group stop); D's PTRACE_LISTEN; O's SIGCONT to C, then D's waits 0.2 s later (two, with
+ *                     WNOHANG); D's PTRACE_CONT; O's SIGKILL to C, before D waits; D's wait for C; O's reap of C
+ *                     through the pidfd. Each of D's waits that is not WNOHANG looks every 10 ms for 2 s at most.
  * vhangup             L leads a session with the slave as its controlling terminal; M, L's child, is in L's group
  *                     and holds the slave too; both count SIGHUP and SIGCONT. L calls vhangup(): its answer, the
  *                     handlers that ran in L and M in the 0.3 s after it, the master's poll (POLLIN, zero timeout)
@@ -403,9 +405,12 @@ static const char *d_wait_text(pid_t c, int flags)
 	static int k;
 	char *o = b[k = (k + 1) & 3];
 	int st;
-	pid_t w = waitpid(c, &st, __WALL | flags);
+	pid_t w = 0;
+	if (flags & WNOHANG) w = waitpid(c, &st, __WALL | WNOHANG);
+	else
+		for (int i = 0; i < 200 && (w = waitpid(c, &st, __WALL | WNOHANG)) == 0; i++) msleep(10);
 	if (w < 0) return en(errno);
-	if (w == 0) return "nothing to report";
+	if (w == 0) return (flags & WNOHANG) ? "nothing to report" : "nothing to report within 2 s";
 	if (WIFSTOPPED(st)) {
 		int ev = (st >> 16) & 0xff;
 		snprintf(o, sizeof b[0], "stopped, signal %d%s", WSTOPSIG(st), ev == P_EVENT_STOP ? ", event PTRACE_EVENT_STOP" : ev ? ", another event" : "");
@@ -440,6 +445,7 @@ static void seize(void)
 			if (k == 's') recf("did %s", res(ptrace(P_SEIZE, c, 0, 0)));
 			else if (k == 'i') { long v = ptrace(P_INTERRUPT, c, 0, 0); recf("did %s, then its wait: %s", res(v), d_wait_text(c, 0)); }
 			else if (k == 'c') recf("did %s", res(ptrace(P_CONT, c, 0, 0)));
+			else if (k == 'S') recf("did %s", res(ptrace(P_CONT, c, 0, (void *)(long)SIGSTOP)));
 			else if (k == 'w') recf("did %s", d_wait_text(c, WNOHANG));
 			else if (k == 'W') recf("did %s", d_wait_text(c, 0));
 			else if (k == 'l') recf("did %s", res(ptrace(P_LISTEN, c, 0, 0)));
@@ -463,12 +469,18 @@ static void seize(void)
 	msleep(100);
 	STEP('W', "D's wait for C then");
 	LOOK("after that wait");
+	STEP('S', "D's PTRACE_CONT with SIGSTOP");
+	STEP('W', "D's wait for C then");
+	LOOK("after that wait");
 	STEP('l', "D's PTRACE_LISTEN");
 	LOOK("after it");
 	item("O's SIGCONT to C: %s", kill(c, SIGCONT) == 0 ? "ok" : en(errno));
-	msleep(100);
-	STEP('W', "D's wait for C then");
-	LOOK("after that wait");
+	msleep(200);
+	STEP('w', "D's wait for C 0.2 s later, WNOHANG");
+	STEP('w', "D's second wait for C, WNOHANG");
+	LOOK("after those waits");
+	STEP('c', "D's PTRACE_CONT");
+	LOOK("after it");
 	item("O's SIGKILL to C: %s", kill(c, SIGKILL) == 0 ? "ok" : en(errno));
 	LOOK("after it, D not having waited");
 	STEP('W', "D's wait for C then");

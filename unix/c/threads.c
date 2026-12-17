@@ -16,8 +16,9 @@
  *                      (blocking). O closes the master; 0.5 s later what each read returned and what L recorded.
  *   stopped-threads    L's child F is in a group of its own, the terminal's foreground group; F's main thread and
  *                      its threads W1 and W2 each add to a counter of their own every millisecond (memory shared
- *                      with O). TIOCSIG SIGTSTP (F leaves it at its default). Whether each counter moved in the
- *                      0.3 s before, while F is stopped, and after O's SIGCONT to F's group; ps for F while it is
+ *                      with O). TIOCSIG SIGTSTP. Whether each counter moved in the
+ *                      0.3 s before, while F is stopped, and after O's SIGCONT to F's group (F sets SIGTSTP and
+ *                      SIGCONT to their default actions first); ps for F while it is
  *                      stopped; what L's waitpid for F with WUNTRACED and WCONTINUED gave.
  *   signal-main-blocks F as in stopped-threads, with a handler for SIGINT that records which thread ran it; F's main
  *                      thread blocks SIGINT, W1 does not. TIOCSIG SIGINT; 0.3 s later the thread that ran it.
@@ -394,6 +395,8 @@ static pid_t start_f(int m, const char *name, int mode, pid_t *fp)
 		pid_t f = fork();
 		if (f == 0) {
 			setpgid(0, 0);
+			signal(SIGTSTP, SIG_DFL);           /* whatever the harness's own disposition was */
+			signal(SIGCONT, SIG_DFL);
 			main_thread = pthread_self();
 			if (mode) {
 				struct sigaction sa;

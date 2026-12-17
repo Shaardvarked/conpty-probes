@@ -18,6 +18,17 @@
  *          letter x and a newline; what the slave then reads, and what the master reads back as the echo, in
  *          hexadecimal. Then the same with IUTF8 turned the other way, where the headers define IUTF8.
  *
+ * utf8     on the same pair, as it is made and then with IUTF8 the other way (where the headers define it), the top
+ *          process writes these to the master, each followed by a newline, and gives what the slave reads and
+ *          what the master reads back, in hexadecimal: a three-byte character (e2 82 ac) then the erase character
+ *          and "x"; a four-byte one (f0 9d 84 9e) the same; "e" with a combining acute accent (65 cc 81) the
+ *          same; a wide character (e4 b8 ad) the same; "ab " and two multibyte characters (c3 a9 e2 82 ac), then
+ *          the word-erase character (VWERASE) and "x"; two multibyte characters and "x", then the line-kill
+ *          character (VKILL) and "y".
+ * open     openpty (from libutil where the system keeps it there): its answer, the names of its two ends with
+ *          digits written as N, and their close-on-exec flags; then an open of /dev/ptmx by path (O_RDWR,
+ *          O_NOCTTY) and, on OpenBSD, of /dev/ptm: the answer, ttyname of what opened, and ptsname of it.
+ *
  * The process is not a session leader and opens the slave with O_NOCTTY. It reads the master empty and closes the
  * master before the slave. */
 #if defined(__linux__)
@@ -41,6 +52,13 @@
 #include <sys/time.h>
 #include <sys/event.h>
 #define HAVE_KQUEUE 1
+#endif
+#if defined(__linux__)
+#include <pty.h>
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+#include <libutil.h>
+#else
+#include <util.h>
 #endif
 
 static char line[16384];
@@ -309,6 +327,76 @@ static void erase_once(int m, int s, const char *when)
 	item("%s, the master reads back: %s", when, take(m, 500));
 }
 
+/* one sequence written to the master and a newline after it; what the slave and the master then read */
+static void send_seq(int m, int s, const char *when, const char *what, const unsigned char *b, size_t n)
+{
+	unsigned char buf[32];
+	memcpy(buf, b, n);
+	buf[n] = '\n';
+	ssize_t w = write(m, buf, n + 1);
+	if (w != (ssize_t)(n + 1)) { item("%s, %s: the write gave %s", when, what, w < 0 ? en(errno) : "a short write"); return; }
+	const char *sr = take(s, 1000);
+	char keep[200];
+	snprintf(keep, sizeof keep, "%s", sr);
+	item("%s, %s: the slave reads %s; the master reads back %s", when, what, keep, take(m, 500));
+}
+
+static void utf8_once(int m, int s, const char *when)
+{
+	struct termios t;
+	if (tcgetattr(s, &t) != 0) { item("%s: tcgetattr %s", when, en(errno)); return; }
+	unsigned char er = t.c_cc[VERASE], kill_ = t.c_cc[VKILL];
+	const unsigned char three[] = { 0xe2, 0x82, 0xac, er, 'x' }, four[] = { 0xf0, 0x9d, 0x84, 0x9e, er, 'x' },
+	                    comb[] = { 'e', 0xcc, 0x81, er, 'x' }, wide[] = { 0xe4, 0xb8, 0xad, er, 'x' },
+	                    kill_seq[] = { 0xc3, 0xa9, 0xe2, 0x82, 0xac, 'x', kill_, 'y' };
+	send_seq(m, s, when, "a three-byte character, erase, x", three, sizeof three);
+	send_seq(m, s, when, "a four-byte character, erase, x", four, sizeof four);
+	send_seq(m, s, when, "e with a combining accent, erase, x", comb, sizeof comb);
+	send_seq(m, s, when, "a wide character, erase, x", wide, sizeof wide);
+#ifdef VWERASE
+	const unsigned char word[] = { 'a', 'b', ' ', 0xc3, 0xa9, 0xe2, 0x82, 0xac, t.c_cc[VWERASE], 'x' };
+	send_seq(m, s, when, "\"ab \" and two multibyte characters, word erase, x", word, sizeof word);
+#else
+	item("%s: VWERASE not defined", when);
+#endif
+	send_seq(m, s, when, "two multibyte characters and x, line kill, y", kill_seq, sizeof kill_seq);
+}
+
+static void opens(int run)
+{
+	int am = -1, as = -1;
+	char an[128] = "";
+	int r = openpty(&am, &as, an, NULL, NULL);
+	item("openpty: %s", r == 0 ? "0" : en(errno));
+	if (r == 0) {
+		item("its slave's name, its digits written as N: %s", shape(an));
+		errno = 0;
+		const char *mn = ttyname(am);
+		item("ttyname of its master: %s", mn ? shape(mn) : errno ? en(errno) : "NULL, errno 0");
+		item("the close-on-exec flags of its master and slave: %s and %s", cloexec(am), cloexec(as));
+		close(as);
+		close(am);
+	}
+	const char *paths[] = { "/dev/ptmx",
+#ifdef __OpenBSD__
+		"/dev/ptm",
+#endif
+	};
+	for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
+		int fd = open(paths[i], O_RDWR | O_NOCTTY);
+		if (fd < 0) { item("an open of %s: %s", paths[i], en(errno)); continue; }
+		errno = 0;
+		const char *tn = ttyname(fd);
+		char keep[128];
+		snprintf(keep, sizeof keep, "%s", tn ? shape(tn) : errno ? en(errno) : "NULL, errno 0");
+		errno = 0;
+		const char *pn = ptsname(fd);
+		item("an open of %s: opens; ttyname of it: %s; ptsname of it: %s", paths[i], keep, pn ? shape(pn) : errno ? en(errno) : "NULL, errno 0");
+		close(fd);
+	}
+	finish("open", run);
+}
+
 static void pair(int run)
 {
 	char name[128] = "";
@@ -393,6 +481,23 @@ static void pair(int run)
 	item("IUTF8: not defined, so the second time is not run");
 #endif
 	finish("erase", run);
+	{
+		struct termios u = t;
+		item("tcsetattr back to the settings as made: %s", tcsetattr(s, TCSANOW, &u) == 0 ? "0" : en(errno));
+	}
+	utf8_once(m, s, "as the terminal is made");
+#ifdef IUTF8
+	{
+		int was = (t.c_iflag & IUTF8) != 0;
+		struct termios u = t;
+		if (was) u.c_iflag &= ~(tcflag_t)IUTF8; else u.c_iflag |= IUTF8;
+		item("tcsetattr that %s IUTF8: %s", was ? "clears" : "sets", tcsetattr(s, TCSANOW, &u) == 0 ? "0" : en(errno));
+		utf8_once(m, s, was ? "with IUTF8 cleared" : "with IUTF8 set");
+	}
+#else
+	item("IUTF8: not defined, so the second time is not run");
+#endif
+	finish("utf8", run);
 	int fl = fcntl(m, F_GETFL);
 	if (fl >= 0) fcntl(m, F_SETFL, fl | O_NONBLOCK);
 	for (unsigned char b[64]; read(m, b, sizeof b) > 0;) ;
@@ -407,6 +512,7 @@ int main(int argc, char **argv)
 	for (int run = 1; run <= runs; run++) {
 		numbers(run);
 		pair(run);
+		opens(run);
 	}
 	return 0;
 }

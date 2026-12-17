@@ -17,7 +17,8 @@ refuse.py runs through sudo where sudo asks for no password. A probe that does n
 killed; one that SIGKILL does not end either is left, and the next probe starts. With "followup" only the cases
 added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second batch's first runs are run.
 
-"fifth" runs py/master_modes.py, c/threads.c and, on Linux, linux/linuxmore.c, in the two passes "fourth" has.
+"fifth" runs py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux, linux/linuxmore.c, in
+the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
 The first pass runs every probe as a user that is not root: where this program runs as root (a BSD guest), as
 nobody, through py/asuser.py, from a copy of py/ and of the programs it built in a directory of its own that nobody
@@ -322,7 +323,7 @@ def fourth_pass(runs, out, notes, py, refuse):
     second(runs, out, notes, py, refuse)
     run(out, "tiocsig_more", f"tiocsig_more {runs}", py("tiocsig_more.py", str(runs)), 600)
     linux_c(runs, out, notes, ("pidfdstate",))
-    exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes)
+    exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes, first=("-lutil",))
     if exe:
         run(out, "ptyfacts", f"ptyfacts {runs}", [str(exe), str(runs)], 120)
 
@@ -331,8 +332,13 @@ LINUXMORE = ["epoll-pidfd", "epoll-master", "epoll-slave", "connector", "pidfd-t
 
 
 def fifth_pass(runs, out, notes, py):
-    """One pass of the fifth batch: py/master_modes.py, c/threads.c and, on Linux, linux/linuxmore.c."""
+    """One pass of the fifth batch: py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux,
+    linux/linuxmore.c."""
     run(out, "master_modes", f"master_modes {runs}", py("master_modes.py", str(runs)), 600)
+    run(out, "proc_state_any", f"proc_state_any {runs}", py("proc_state_any.py", str(runs)), 600)
+    exe = build(out, HERE / "c" / "spawn.c", "spawn_any", notes)
+    if exe:
+        run(out, "spawn_any", f"spawn_any {runs}", [str(exe), str(runs)], 300)
     exe = build(out, HERE / "c" / "threads.c", "threads", notes, first=("-pthread",))
     if exe:
         run(out, "threads", f"threads {runs}", [str(exe), str(runs)], 300)
@@ -386,7 +392,8 @@ def sessid(runs, out, notes):
         run(out, "sessid", f"sessid {runs}", [str(exe), str(runs)], 300)
 
 
-FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
+FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg",
+         "leader_calls")
 LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2", "a-clocal", "b-clocal"]),
            ("lastslave", ["devtty", "bare", "devtty-clocal", "bare-clocal"]),
            ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"]),
@@ -571,7 +578,7 @@ def work(runs, out, only="all"):
     elif only == "tiocsig":
         run(out, "tiocsig_more", f"tiocsig_more {runs}", py("tiocsig_more.py", str(runs)), 600)
     elif only == "facts":
-        exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes)
+        exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes, first=("-lutil",))
         if exe:
             run(out, "ptyfacts", f"ptyfacts {runs}", [str(exe), str(runs)], 120)
     elif only == "sidreuse":

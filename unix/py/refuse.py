@@ -35,6 +35,20 @@ setid-winch         P, the top process's child, takes UID's ids and opens a new 
                     each; then P closes its end of the pipe T reads, and T exits.
 same-user-winch     the same, but the copy is not set-user-id (the control). The one other case that runs when the
                     top process is not root: P then has the top process's ids.
+other-user          as same-user-no-exec, but A takes OTHER's ids (another user id, 4343, that is neither root nor UID
+                    and need have no account): a caller that is not root asks about another user that is not root.
+setreuid-real       as root-same-session, but A, root, calls setreuid(UID, -1) and does not exec: its real user id
+                    becomes UID's, its effective one stays root's. A's ids are given as A read them.
+setreuid-effective  the same with setreuid(-1, UID): A's effective user id becomes UID's.
+setgid-child        as setid-child, but the copy is set-group-id, group 0 (owner root, mode 2755); T's group ids are
+                    given too.
+setuid-other-child  as setid-child, but the copy is set-user-id to OTHER (owner OTHER, mode 4755).
+setid-winch-slave   as setid-winch, but P keeps a descriptor of the slave and sets the window size on it, not on the
+                    master.
+setid-winch-same    as setid-winch, but P sets the same window size twice, asking T's count after each; then the
+                    kill to T.
+setid-winch-member  as setid-winch, but before its exec T forks U, which stays in T's group and execs a copy of the
+                    same program that is not set-user-id; T's count and U's are asked after each step.
 """
 import ctypes
 import fcntl
@@ -59,6 +73,7 @@ DARWIN = os.uname().sysname == "Darwin"
 LINUX = os.uname().sysname == "Linux"
 NOTE_EXITSTATUS = 0x04000000 if DARWIN else 0
 ROOT = os.geteuid() == 0
+OTHER = 4343                                          # another user id, neither root nor UID
 UID = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else os.getuid()
 try:
     GID = pwd.getpwuid(UID).pw_gid
@@ -137,7 +152,16 @@ def serve(a, ask, answer):
         os.write(answer, (calls[c.decode()]() + "\n").encode())
 
 
-def case(a_root, own_session, exec_after=False):
+def resuid():
+    """This process's real, effective and saved user ids as words; the saved one where the system gives it."""
+    name = {UID: "UID's", 0: "root's", OTHER: "OTHER's"}
+    if hasattr(os, "getresuid"):
+        r, e, s = os.getresuid()
+        return f"real {name.get(r, r)}, effective {name.get(e, e)}, saved {name.get(s, s)}"
+    return f"real {name.get(os.getuid(), os.getuid())}, effective {name.get(os.geteuid(), os.geteuid())}"
+
+
+def case(a_root, own_session, exec_after=False, change=None):
     def f():
         if (a_root or not exec_after) and not ROOT:
             return ["not run here: the top process is not root"]
@@ -153,18 +177,26 @@ def case(a_root, own_session, exec_after=False):
                     os.setsid()
                 else:
                     os.setpgid(0, 0)
-                if not a_root and ROOT:
+                if change == "other":
+                    os.setgroups([])
+                    os.setgid(OTHER)
+                    os.setuid(OTHER)
+                elif change == "real":
+                    os.setreuid(UID, -1)
+                elif change == "effective":
+                    os.setreuid(-1, UID)
+                elif not a_root and ROOT:
                     take_ids()
                 if exec_after:
                     argv = sleeper()
                     os.execv(argv[0], argv)
-                os.write(ready_w, b"g")
+                os.write(ready_w, ("g" + resuid()).encode())
                 while True:
                     time.sleep(1)
             finally:
                 os._exit(127)
         os.close(ready_w)
-        select.select([ready_r], [], [], 10)
+        ids = os.read(ready_r, 200).decode()[1:] if select.select([ready_r], [], [], 10)[0] else ""
         os.close(ready_r)
         kit.pause(0.1)
         if stopped(a) == "A is gone":
@@ -193,7 +225,10 @@ def case(a_root, own_session, exec_after=False):
             return "A is stopped" if stopped(a) == "A is still stopped" else "A was not seen stopped within 1 s"
 
         try:
-            out = [f"the top process is root: {'yes' if ROOT else 'no'}", f"the null signal to A: {ask('n')}", f"the null signal to A's group: {ask('N')}"]
+            out = [f"the top process is root: {'yes' if ROOT else 'no'}"]
+            if change:
+                out.append(f"A's ids, as A read them: {ids or 'not given'}")
+            out += [f"the null signal to A: {ask('n')}", f"the null signal to A's group: {ask('N')}"]
             out.append(f"the top process sends SIGSTOP to A: {stop()}")
             out.append(f"SIGCONT to A: {ask('c')}")
             kit.pause(0.2)
@@ -218,13 +253,18 @@ def case(a_root, own_session, exec_after=False):
     return f
 
 
-def ids_of(pid):
-    """T's real and effective user ids, as ps gives them, in words."""
-    r = subprocess.run(["ps", "-o", "ruid=", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    if len(r) != 2 or not all(x.isdigit() for x in r):
+def ids_of(pid, groups=False):
+    """T's real and effective user ids (and group ids), as ps gives them, in words."""
+    cols = ["ruid=", "uid="] + (["rgid=", "gid="] if groups else [])
+    r = subprocess.run(["ps", *[x for c in cols for x in ("-o", c)], "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(r) != len(cols) or not all(x.isdigit() for x in r):
         return f"ps gave {' '.join(r) or 'nothing'}"
-    name = {UID: "UID's", 0: "root's"}
-    return f"real {name.get(int(r[0]), r[0])}, effective {name.get(int(r[1]), r[1])}"
+    name = {UID: "UID's", 0: "root's", OTHER: "OTHER's"}
+    text = f"real {name.get(int(r[0]), r[0])}, effective {name.get(int(r[1]), r[1])}"
+    if groups:
+        gname = {GID: "UID's group", 0: "group 0", OTHER: "OTHER's group"}
+        text += f"; group ids: real {gname.get(int(r[2]), r[2])}, effective {gname.get(int(r[3]), r[3])}"
+    return text
 
 
 def exit_watch(pid):
@@ -249,7 +289,7 @@ def note(kq, timeout=1.0):
     return f"{'NOTE_EXIT' if e.fflags & select.KQ_NOTE_EXIT else hex(e.fflags)}, data {data}"
 
 
-def watcher(argv):
+def watcher(argv, groups=False):
     """In P, with UID's ids: T, its exec of the set-id copy, and what P may do to T. The lines of the case's items."""
     go_r, go_w = os.pipe()
     ex_r, ex_w = os.pipe()                           # close-on-exec: T's exec ends it
@@ -279,7 +319,7 @@ def watcher(argv):
     state = kit.ps_state(t)
     out.append(f"T's exec: {'not done 3 s later' if not done else 'T ended without it' if os.read(ex_r, 1) or state == 'gone' or state.startswith('Z') else 'done'}")
     os.close(ex_r), os.close(go_w)
-    out.append(f"T's ids after the exec: {ids_of(t)}")
+    out.append(f"T's ids after the exec: {ids_of(t, groups)}")
     if LINUX:
         try:
             fds["after"] = os.pidfd_open(t)
@@ -352,31 +392,49 @@ def line_from(fd, timeout):
     return text.decode(errors="replace").strip()
 
 
-def winch_watch(exe):
-    """In P: T leads a session on a new pty's slave and execs exe; what P's calls do. The lines of the case's items."""
+def winch_watch(exe, mode="master", plain=None):
+    """In P: T leads a session on a new pty's slave and execs exe; what P's calls do. The lines of the case's items.
+    mode: "master" (the size set on the master), "slave" (on P's descriptor of the slave), "same" (the same size set
+    twice), "member" (T's child U, in T's group, execs plain)."""
     master, slave = os.openpty()
     cmd_r, cmd_w = os.pipe()
     ans_r, ans_w = os.pipe()
+    ucmd_r, ucmd_w = os.pipe()
+    uans_r, uans_w = os.pipe()
     t = os.fork()
     if t == 0:
         try:
             os.close(master)
             kit.take_terminal(slave)
+            if mode == "member" and os.fork() == 0:
+                os.dup2(ucmd_r, 0)
+                os.dup2(uans_w, 1)
+                os.dup2(slave, 2)
+                os.execv(plain, [plain])
             os.dup2(cmd_r, 0)
             os.dup2(ans_w, 1)
             os.dup2(slave, 2)
             os.execv(exe, [exe])
         finally:
             os._exit(127)
-    os.close(cmd_r), os.close(ans_w), os.close(slave)
+    os.close(cmd_r), os.close(ans_w), os.close(ucmd_r), os.close(uans_w)
+    if mode != "slave":
+        os.close(slave)
     out = [f"T {t}"]
 
-    def count():
+    def ask(w, r, who):
         try:
-            os.write(cmd_w, b"?")
+            os.write(w, b"?")
         except OSError as e:
-            return f"T did not answer ({kit.en(e.errno)})"
-        return times(line_from(ans_r, 2.0)) or "T did not answer within 2 s"
+            return f"{who} did not answer ({kit.en(e.errno)})"
+        return times(line_from(r, 2.0)) or f"{who} did not answer within 2 s"
+
+    def count():
+        text = ask(cmd_w, ans_r, "T")
+        return text if mode != "member" else f"{text}; U's: {ask(ucmd_w, uans_r, 'U')}"
+    if mode == "member":
+        u_ready = line_from(uans_r, 5.0).split()
+        out.append(f"U's exec: {'done, ids ' + ' '.join(u_ready[1:]) if u_ready[:1] == ['ready'] else 'no word from U within 5 s'}")
     ready = line_from(ans_r, 5.0).split()
     if ready[:1] != ["ready"] or len(ready) != 3:
         out.append(f"T's exec: {'T gave ' + ' '.join(ready) if ready else 'no word from T within 5 s'}")
@@ -389,22 +447,29 @@ def winch_watch(exe):
         except OSError as e:
             out.append(f"tcgetpgrp on the master: {kit.en(e.errno)}")
         size = struct.pack("HHHH", 30, 100, 0, 0)
-        out.append(f"P's TIOCSWINSZ on the master: {call(fcntl.ioctl, master, termios.TIOCSWINSZ, size)}")
+        where = "on P's descriptor of the slave" if mode == "slave" else "on the master"
+        out.append(f"P's TIOCSWINSZ {where}: {call(fcntl.ioctl, slave if mode == 'slave' else master, termios.TIOCSWINSZ, size)}")
         kit.pause(0.3)
         out.append(f"SIGWINCH that T had received 0.3 s later: {count()}")
+        if mode == "same":
+            out.append(f"P's TIOCSWINSZ on the master again, the same size: {call(fcntl.ioctl, master, termios.TIOCSWINSZ, size)}")
+            kit.pause(0.3)
+            out.append(f"SIGWINCH that T had received 0.3 s after that: {count()}")
         out.append(f"P's SIGWINCH to T with kill: {call(os.kill, t, signal.SIGWINCH)}")
         kit.pause(0.3)
         out.append(f"SIGWINCH that T had received 0.3 s after that: {count()}")
         out.append(f"P's SIGWINCH to T's group with kill: {call(os.kill, -t, signal.SIGWINCH)}")
         kit.pause(0.3)
         out.append(f"SIGWINCH that T had received 0.3 s after that: {count()}")
-    os.close(cmd_w)
+    os.close(cmd_w), os.close(ucmd_w)
     out.append(f"P's wait for T, P having closed the pipe T reads: {kit.reap(t, 3.0)}")
-    os.close(ans_r), os.close(master)
+    os.close(ans_r), os.close(uans_r), os.close(master)
+    if mode == "slave":
+        os.close(slave)
     return out
 
 
-def winch_case(setid):
+def winch_case(setid, mode="master"):
     def f():
         if setid and not ROOT:
             return ["not run here: the top process is not root"]
@@ -427,6 +492,11 @@ def winch_case(setid):
                     return [f"not run here: c/winch.c could not be built ({e.__class__.__name__})"]
                 if r.returncode != 0:
                     return [f"not run here: c/winch.c could not be built ({(r.stderr.strip().splitlines() or ['cc failed'])[0][:200]})"]
+            plain = None
+            if mode == "member":
+                plain = os.path.join(place, "winch-plain")
+                shutil.copy2(exe, plain)
+                os.chmod(plain, 0o755)
             if setid:
                 os.chown(exe, 0, 0)
                 os.chmod(exe, 0o4755)
@@ -439,7 +509,7 @@ def winch_case(setid):
                     os.close(rep_r)
                     if ROOT:
                         take_ids()
-                    os.write(rep_w, "\n".join(winch_watch(exe)).encode())
+                    os.write(rep_w, "\n".join(winch_watch(exe, mode, plain)).encode())
                 except Exception as e:
                     os.write(rep_w, f"\nP: {e.__class__.__name__} {e}".encode())
                 finally:
@@ -469,7 +539,7 @@ def winch_case(setid):
     return f
 
 
-def setid_child():
+def setid_child(kind="uid-root"):
     if not ROOT:
         return ["not run here: the top process is not root"]
     if UID == 0:
@@ -490,15 +560,16 @@ def setid_child():
         os.chmod(place, 0o755)
         copy = os.path.join(place, os.path.basename(argv[0]))
         shutil.copy2(argv[0], copy)
-        os.chown(copy, 0, 0)
-        os.chmod(copy, 0o4755)
+        owner, mode = {"uid-root": ((0, 0), 0o4755), "gid-root": ((0, 0), 0o2755), "uid-other": ((OTHER, OTHER), 0o4755)}[kind]
+        os.chown(copy, *owner)
+        os.chmod(copy, mode)
         rep_r, rep_w = os.pipe()
         p = os.fork()
         if p == 0:
             try:
                 os.close(rep_r)
                 take_ids()
-                os.write(rep_w, "\n".join(watcher([copy] + argv[1:])).encode())
+                os.write(rep_w, "\n".join(watcher([copy] + argv[1:], kind == "gid-root")).encode())
             except Exception as e:
                 os.write(rep_w, f"\nP: {e.__class__.__name__} {e}".encode())
             finally:
@@ -523,7 +594,8 @@ def setid_child():
             except OSError:
                 pass
         out = [x for x in lines[1:] if x] or ["P: no report within 20 s"]
-        return [f"the set-id copy: {os.path.basename(argv[0])}, its file system not mounted nosuid"] + out
+        what = {"uid-root": "set-user-id root", "gid-root": "set-group-id, group 0", "uid-other": "set-user-id OTHER"}[kind]
+        return [f"the set-id copy: {os.path.basename(argv[0])}, {what}, its file system not mounted nosuid"] + out
     finally:
         shutil.rmtree(place, ignore_errors=True)
 
@@ -532,4 +604,8 @@ runs = sys.argv[1] if len(sys.argv) > 1 else "1"
 sys.argv = [sys.argv[0], runs] + sys.argv[3:]         # the second argument is the user id; case names may follow it
 kit.main("refuse", [("root-same-session", case(True, False)), ("root-other-session", case(True, True)), ("same-user", case(False, False, True)),
                     ("same-user-no-exec", case(False, False)), ("setid-child", setid_child), ("setid-winch", winch_case(True)),
-                    ("same-user-winch", winch_case(False))])
+                    ("same-user-winch", winch_case(False)), ("other-user", case(False, False, change="other")),
+                    ("setreuid-real", case(True, False, change="real")), ("setreuid-effective", case(True, False, change="effective")),
+                    ("setgid-child", lambda: setid_child("gid-root")), ("setuid-other-child", lambda: setid_child("uid-other")),
+                    ("setid-winch-slave", winch_case(True, "slave")), ("setid-winch-same", winch_case(True, "same")),
+                    ("setid-winch-member", winch_case(True, "member"))])

@@ -15,6 +15,9 @@ xsess-A-exits         A, L's child, leads a group; P is A's child in it and fork
                       setsid, so M's parent is in another session. A exits and L reaps it.
 xsess-P-then-A        the same, but first P exits (A reaps it) and the top process looks at M a second later; then
                       A exits.
+ordinary-ctty         as ordinary, but L's session has a controlling terminal: L takes the slave of a pty whose master
+                      the top process holds (T's group is a background group); after the look, tcgetpgrp on the master.
+ordinary-ctty-fg      the same, but L makes T's group the terminal's foreground group.
 setpgid               K is L's child, in L's group; T, K's child, leads a group; M is T's child in that group. L
                       exits and is reaped, so K's parent is outside the session. Then, with M stopped, K moves
                       itself into T's group with setpgid: no member of the group has a parent in another group of
@@ -23,15 +26,18 @@ setpgid               K is L's child, in L's group; T, K's child, leads a group;
 Each process says at its start which group and session it is in and who its parent is, as whose number each is.
 Every process is told to exit at the end, and any that ps still shows is sent SIGKILL by its number.
 """
+import fcntl
 import os
 import select
 import signal
 import sys
+import termios
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
-CASES = ["ordinary", "ordinary-not-stopped", "ordinary-default", "xsess-A-exits", "xsess-P-then-A", "setpgid"]
+CASES = ["ordinary", "ordinary-not-stopped", "ordinary-default", "xsess-A-exits", "xsess-P-then-A", "setpgid", "ordinary-ctty", "ordinary-ctty-fg"]
+TTY = {}                                              # the pty's two ends, in the ctty cases
 BOTH = (signal.SIGHUP, signal.SIGCONT)
 
 
@@ -75,6 +81,9 @@ def member(case, log, sig, names, done):
 def session(case, log, sig, cmd, done):
     """L and everything below it."""
     os.setsid()
+    if "slave" in TTY:
+        os.close(TTY["master"])
+        fcntl.ioctl(TTY["slave"], termios.TIOCSCTTY, 0)
     kit.unwatched()
     names = {os.getpid(): "L's"}
     log.put("L", f"pid {os.getpid()}")
@@ -133,6 +142,8 @@ def session(case, log, sig, cmd, done):
         serve(cmd["X"], log, xname, {p: "P"})
         os._exit(0)
     os.setpgid(x, x)
+    if case == "ordinary-ctty-fg":
+        os.tcsetpgrp(TTY["slave"], x)
     serve(cmd["L"], log, "L", {x: xname})
     os._exit(0)
 
@@ -147,6 +158,9 @@ def said(log, who, prefix, wait=5.0):
 
 
 def run(case):
+    TTY.clear()
+    if case.startswith("ordinary-ctty"):
+        TTY["master"], TTY["slave"] = os.openpty()
     log = kit.Log()
     sig = {k: kit.Signals() for k in ("M", "K", "T")}
     cmd = {k: kit.Gate() for k in ("L", "X", "P0", "P", "K", "K2", "T")}
@@ -175,6 +189,8 @@ def run(case):
         for s in sig.values():
             s.close()
         log.close()
+        for fd in TTY.values():
+            os.close(fd)
         return items
 
     if start is None or not all(pids.values()):
@@ -223,6 +239,12 @@ def run(case):
         cmd["X"].open()
         items.append(f"L reaped {xname}: {'yes' if said(log, 'L', f'reaped {xname}', 3.0) is not None else 'not within 3 s'}")
         look(f"{xname}'s exit")
+        if "master" in TTY:
+            try:
+                g = os.tcgetpgrp(TTY["master"])
+                items.append(f"tcgetpgrp on the master then: {'T' + chr(39) + 's group' if str(g) == pids.get('T') else 'L' + chr(39) + 's group' if g == l else 'another group'}")
+            except OSError as e:
+                items.append(f"tcgetpgrp on the master then: {kit.en(e.errno)}")
     return finish(items)
 
 

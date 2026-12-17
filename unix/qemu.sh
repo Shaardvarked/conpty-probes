@@ -1,7 +1,9 @@
 #!/bin/sh
 # Boots one mainline kernel build in QEMU with the Linux probes in its initramfs and writes what they print.
 #
-#   sh unix/qemu.sh VERSION RUNS OUTDIR [WHAT]    VERSION as in https://kernel.ubuntu.com/mainline/ (v6.1, v7.4-rc7)
+#   sh unix/qemu.sh VERSION RUNS OUTDIR [WHAT]    VERSION as in https://kernel.ubuntu.com/mainline/ (v6.1, v7.4-rc7),
+#                                                 or debian-11 to debian-14, or fedora-N: that release's newest kernel
+#                                                 package (deb.debian.org's pool; Fedora's updates, else its release)
 #
 # The guest has this machine's architecture: x86_64, or aarch64 on an arm64 runner (QEMU's virt machine; the results
 # then go to a virtio console). QEMU_LIMIT: the seconds a boot may take (3300).
@@ -11,7 +13,8 @@
 # nobody but py/refuse.py, which runs as root as before (output in OUTDIR); then with the same but refuse.py, run as
 # root (output in OUTDIR/as-root, with a kernel.txt of its own). "ending": booted twice too: py/master_end.py as nobody
 # and py/refuse.py as root; then py/master_end.py as root (OUTDIR/as-root).
-# "fifth": booted twice as "fourth" is: py/master_modes.py, c/threads.c and linux/linuxmore.c as nobody, then as root.
+# "fifth": booted twice as "fourth" is: py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and
+# linux/linuxmore.c as nobody, then as root.
 # "rootfirst": as "fourth", but the boot as root comes first. "user2": as fourth's first boot, each probe run as
 # probeuser (uid 4242, in the guest's /etc/passwd) where fourth runs it as nobody; refuse.py is given that user.
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
@@ -39,17 +42,58 @@ case $ARCH in
     *) echo "no guest for $ARCH" > "$OUT/notes.txt"; exit 1 ;;
 esac
 LIMIT=${QEMU_LIMIT:-3300}           # seconds a boot may take
-BASE=https://kernel.ubuntu.com/mainline/$V
-# the image package: linux-image-unsigned-* from 5.x on, linux-image-* for the 4.x builds
-deb=$(curl -fsSL --retry 5 --retry-delay 5 "$BASE/" | grep -oE "\"[^\"]*linux-image-(unsigned-)?[0-9][^\"]*-generic_[^\"]*_${DEB}\.deb\"" | head -1 | tr -d '"')
-[ -n "$deb" ] || { echo "no $DEB generic image listed at $BASE/" > "$OUT/notes.txt"; exit 1; }
-curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$BASE/$deb"
-echo "$BASE/$deb" > "$OUT/kernel.txt"
-sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
+case $V in
+debian-*)               # a Debian release's newest kernel package, signed or unsigned, from deb.debian.org
+    case $V in
+        debian-11) pat="5\.10\.0-[0-9]+-$DEB" ;;
+        debian-12) pat="6\.1\.0-[0-9]+-$DEB" ;;
+        debian-13) pat="6\.12\.[0-9]+\+deb13-$DEB" ;;
+        debian-14) pat="[0-9]+\.[0-9]+\.[0-9]+\+deb14-$DEB" ;;
+        *) echo "no such Debian name: $V" > "$OUT/notes.txt"; exit 1 ;;
+    esac
+    deb=""
+    for pool in linux linux-signed-$DEB; do
+        curl -fsSL --retry 5 --retry-delay 5 "http://deb.debian.org/debian/pool/main/l/$pool/" \
+            | grep -oE "linux-image-${pat}(-unsigned)?_[^\"]*_${DEB}\.deb" | sed "s|^|$pool/|"
+    done | sort -u -t_ -k2,2V > "$WORK/debs.txt"
+    deb=$(tail -1 "$WORK/debs.txt")
+    [ -n "$deb" ] || { echo "no $DEB kernel package for $V in deb.debian.org's pool" > "$OUT/notes.txt"; exit 1; }
+    URL="http://deb.debian.org/debian/pool/main/l/$deb"
+    curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$URL"
+    echo "$URL" > "$OUT/kernel.txt"
+    sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
+    ;;
+fedora-*)               # a Fedora release's newest kernel-core package, from its updates, else its release tree
+    n=${V#fedora-}
+    URL=""
+    for tree in "updates/$n/Everything/$ARCH/Packages/k" "releases/$n/Everything/$ARCH/os/Packages/k"; do
+        rpm=$(curl -fsSL --retry 5 --retry-delay 5 "https://dl.fedoraproject.org/pub/fedora/linux/$tree/" 2>/dev/null \
+            | grep -oE "kernel-core-[0-9][^\"]*\.$ARCH\.rpm" | sort -uV | tail -1)
+        if [ -n "$rpm" ]; then URL="https://dl.fedoraproject.org/pub/fedora/linux/$tree/$rpm"; break; fi
+    done
+    [ -n "$URL" ] || { echo "no $ARCH kernel-core package for $V" > "$OUT/notes.txt"; exit 1; }
+    curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.rpm" "$URL"
+    echo "$URL" > "$OUT/kernel.txt"
+    sha256sum "$WORK/kernel.rpm" | cut -d' ' -f1 >> "$OUT/kernel.txt"
+    mkdir -p "$WORK/k/boot"
+    (cd "$WORK/k" && rpm2cpio "$WORK/kernel.rpm" | cpio -idm --quiet './lib/modules/*/vmlinuz')
+    cp "$WORK"/k/lib/modules/*/vmlinuz "$WORK/k/boot/vmlinuz-fedora"
+    ;;
+*)
+    BASE=https://kernel.ubuntu.com/mainline/$V
+    # the image package: linux-image-unsigned-* from 5.x on, linux-image-* for the 4.x builds
+    deb=$(curl -fsSL --retry 5 --retry-delay 5 "$BASE/" | grep -oE "\"[^\"]*linux-image-(unsigned-)?[0-9][^\"]*-generic_[^\"]*_${DEB}\.deb\"" | head -1 | tr -d '"')
+    [ -n "$deb" ] || { echo "no $DEB generic image listed at $BASE/" > "$OUT/notes.txt"; exit 1; }
+    curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$BASE/$deb"
+    echo "$BASE/$deb" > "$OUT/kernel.txt"
+    sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
+    ;;
+esac
 echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"); $(ldd --version | head -1); linux-libc-dev $(dpkg-query -W -f='${Version}' linux-libc-dev 2>/dev/null || echo unknown)" >> "$OUT/kernel.txt"
 echo "devpts in the guest: mode=620,ptmxmode=666, as unix/linux/init.c mounts it" >> "$OUT/kernel.txt"
 echo "guest architecture: $ARCH" >> "$OUT/kernel.txt"
-dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
 KERNEL=$(ls "$WORK"/k/boot/vmlinuz-*)
 
 gcc -static -O2 -o "$WORK/root/init" "$HERE/linux/init.c"
@@ -62,8 +106,9 @@ gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
 gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/refuse.py's *-winch cases exec a copy of it
 gcc -static -O2 -pthread -o "$WORK/root/probes/threads" "$HERE/c/threads.c"
+gcc -static -O2 -o "$WORK/root/probes/spawn_any" "$HERE/c/spawn.c"
 gcc -static -O2 -pthread -o "$WORK/root/probes/linuxmore" "$HERE/linux/linuxmore.c"
-FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
+FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg leader_calls"
 SECOND="refuse tty_master master_end"
 AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
 OTHER_UID=65534                                                   # the other user refuse.py is given
@@ -143,13 +188,15 @@ elif [ "$ONLY" = ending ]; then
     python_lines 900 master_end > "$WORK/root-pass.list"
 elif [ "$ONLY" = fifth ]; then
     {
-        python_lines 600 user master_modes
+        python_lines 600 user master_modes proc_state_any
         echo "@300 threads $RUNS -- $AS /probes/threads $RUNS"
+        echo "@300 spawn_any $RUNS -- $AS /probes/spawn_any $RUNS"
         c_lines user linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
     } > "$WORK/root/run.list"
     {
-        python_lines 600 master_modes
+        python_lines 600 master_modes proc_state_any
         echo "@300 threads $RUNS -- /probes/threads $RUNS"
+        echo "@300 spawn_any $RUNS -- /probes/spawn_any $RUNS"
         c_lines linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
     } > "$WORK/root-pass.list"
 elif [ "$ONLY" = second ]; then
