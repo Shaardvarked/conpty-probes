@@ -53,18 +53,20 @@ debian-*)               # a Debian release's newest kernel package, signed or un
         debian-14) pat="[0-9]+\.[0-9]+\.[0-9]+\+deb14-$DEB" ;;
         *) echo "no such Debian name: $V" > "$OUT/notes.txt"; exit 1 ;;
     esac
-    deb=""
-    for pool in linux linux-signed-$DEB; do
+    for pool in linux linux-signed-$DEB; do       # since Debian 14 the kernel is in linux-binary-*, linux-image-* being empty
         curl -fsSL --retry 5 --retry-delay 5 "http://deb.debian.org/debian/pool/main/l/$pool/" \
-            | grep -oE "linux-image-${pat}(-unsigned)?_[^\"]*_${DEB}\.deb" | sed "s|^|$pool/|"
-    done | sort -u -t_ -k2,2V > "$WORK/debs.txt"
-    deb=$(tail -1 "$WORK/debs.txt")
+            | grep -oE "linux-(image|binary)-${pat}(-unsigned)?_[^\"]*_${DEB}\.deb" | sed "s|^|$pool/|"
+    done | sort -u > "$WORK/debs.txt"
+    newest=$(cut -d_ -f2 "$WORK/debs.txt" | sort -uV | tail -1)
+    deb=$(grep "_${newest}_" "$WORK/debs.txt" | grep "/linux-binary-" | head -1)
+    [ -n "$deb" ] || deb=$(grep "_${newest}_" "$WORK/debs.txt" | grep -- "-unsigned_" | head -1)
+    [ -n "$deb" ] || deb=$(grep "_${newest}_" "$WORK/debs.txt" | head -1)
     [ -n "$deb" ] || { echo "no $DEB kernel package for $V in deb.debian.org's pool" > "$OUT/notes.txt"; exit 1; }
     URL="http://deb.debian.org/debian/pool/main/l/$deb"
     curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$URL"
     echo "$URL" > "$OUT/kernel.txt"
     sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
-    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'boot/vmlinuz-*'
     ;;
 fedora-*)               # a Fedora release's newest kernel-core package, from its updates, else its release tree
     n=${V#fedora-}
@@ -90,13 +92,35 @@ fedora-*)               # a Fedora release's newest kernel-core package, from it
     curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$BASE/$deb"
     echo "$BASE/$deb" > "$OUT/kernel.txt"
     sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
-    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'boot/vmlinuz-*'
     ;;
 esac
 echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"); $(ldd --version | head -1); linux-libc-dev $(dpkg-query -W -f='${Version}' linux-libc-dev 2>/dev/null || echo unknown)" >> "$OUT/kernel.txt"
 echo "devpts in the guest: mode=620,ptmxmode=666, as unix/linux/init.c mounts it" >> "$OUT/kernel.txt"
 echo "guest architecture: $ARCH" >> "$OUT/kernel.txt"
 KERNEL=$(ls "$WORK"/k/boot/vmlinuz-*)
+if [ "$ARCH" = aarch64 ]; then         # QEMU 8.2 loads no EFI zboot image (arm64 builds of 7.x): its payload unpacked
+    form=$(python3 -I - "$KERNEL" "$WORK/Image" <<'PY'
+import gzip, struct, subprocess, sys
+d = open(sys.argv[1], "rb").read()
+if d[4:8] == b"zimg":
+    off, size = struct.unpack_from("<II", d, 8)
+    comp = d[24:32].rstrip(b"\0").decode()
+    payload = d[off:off + size]
+    img = gzip.decompress(payload) if comp == "gzip" else subprocess.run(["zstd", "-dc"], input=payload, capture_output=True, check=True).stdout
+    print(f"EFI zboot, {comp}")
+elif d[:2] == b"\x1f\x8b":
+    img = gzip.decompress(d)
+    print("gzip")
+else:
+    img = d
+    print("uncompressed")
+open(sys.argv[2], "wb").write(img)
+PY
+)
+    echo "kernel image: $form; given to QEMU uncompressed" >> "$OUT/kernel.txt"
+    KERNEL=$WORK/Image
+fi
 
 gcc -static -O2 -o "$WORK/root/init" "$HERE/linux/init.c"
 if [ "$ARCH" = aarch64 ]; then echo /dev/hvc0 > "$WORK/root/results.dev"; fi      # see init.c
