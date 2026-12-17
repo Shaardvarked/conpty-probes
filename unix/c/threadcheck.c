@@ -1,7 +1,8 @@
 /* threadcheck: whether this build can start a thread on this kernel, and if not, where it faults. Each step runs in a
  * child; the parent prints what the child printed and how it ended. Steps: "clone3" and "rseq" (what the bare system
  * calls give), "thread" (pthread_create, then pthread_join), "thread-norseq" (the same, re-run by exec with
- * GLIBC_TUNABLES=glibc.pthread.rseq=0, so the C library does not register rseq for its threads). A fault prints the
+ * GLIBC_TUNABLES=glibc.pthread.rseq=0, so the C library does not register rseq for its threads), "thread-noclone3" (the
+ * same, with a seccomp filter that answers clone3 with ENOSYS, so the C library starts the thread with clone). A fault prints the
  * signal, its address and the program counter; the build's symbol table (nm -n) is saved beside the results. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -10,7 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
 #include <sys/auxv.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <ucontext.h>
@@ -76,6 +81,25 @@ static void bare(long nr, const char *what)
 	_exit(0);
 }
 
+static void refuse_clone3(void)
+{
+	struct sock_filter f[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sock_fprog prog = { .len = sizeof f / sizeof f[0], .filter = f };
+	char b[120];
+	int r = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+	if (r == 0) r = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog);
+	snprintf(b, sizeof b, "the filter: %s; ", r == 0 ? "in place" : strerror(errno));
+	out(b);
+	long c = syscall(SYS_clone3, NULL, 0, 0, 0);
+	snprintf(b, sizeof b, "clone3 then: %ld (%s); ", c, c < 0 ? strerror(errno) : "-");
+	out(b);
+}
+
 static void step(const char *name, char *self)
 {
 	fflush(stdout);
@@ -84,6 +108,7 @@ static void step(const char *name, char *self)
 		if (!strcmp(name, "clone3")) bare(SYS_clone3, "syscall clone3");
 		if (!strcmp(name, "rseq")) bare(SYS_rseq, "syscall rseq");
 		if (!strcmp(name, "thread")) thread_step();
+		if (!strcmp(name, "thread-noclone3")) { refuse_clone3(); thread_step(); }
 		if (!strcmp(name, "thread-norseq")) {
 			setenv("GLIBC_TUNABLES", "glibc.pthread.rseq=0", 1);
 			execl(self, self, "--thread", (char *)NULL);
@@ -109,8 +134,8 @@ int main(int argc, char **argv)
 	ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
 	self[n > 0 ? n : 0] = 0;
 	printf("%s: AT_HWCAP %#lx, AT_HWCAP2 %#lx\n", build, getauxval(AT_HWCAP), getauxval(AT_HWCAP2));
-	const char *steps[] = { "clone3", "rseq", "thread", "thread-norseq" };
-	for (int i = 0; i < 4; i++) {
+	const char *steps[] = { "clone3", "rseq", "thread", "thread-norseq", "thread-noclone3" };
+	for (int i = 0; i < 5; i++) {
 		printf("%s %s: ", build, steps[i]);
 		step(steps[i], self);
 	}
