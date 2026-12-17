@@ -233,10 +233,11 @@ jobs:
           RUNS: ${{ needs.plan.outputs.runs }}
           PROBES: ${{ needs.plan.outputs.probes }}
         run: |
-          # --init: docker's init (tini) is the container's process 1 and reaps the orphans; coreutils: /bin/sleep is GNU's, not
-          # BusyBox's, which gives up set-user-id and set-group-id rights itself (refuse.py copies /bin/sleep for its set-id cases)
+          # --init: docker's init (tini) is the container's process 1 and reaps the orphans. /bin/sleep, BusyBox's, is removed:
+          # BusyBox gives up set-user-id and set-group-id rights itself, and refuse.py copies /bin/sleep for its set-id cases where
+          # there is one, else the interpreter (as in the kernels booted in QEMU, which have no sleep)
           docker run --rm --init --privileged -e RUNS -e PROBES -v "$PWD:/w" -w /w alpine:latest sh -c \
-            'apk add --no-cache python3 gcc musl-dev linux-headers procps-ng coreutils >/dev/null && ln -sf "$(readlink -f /usr/bin/sleep)" /bin/sleep && python3 -I unix/run_native.py "$RUNS" out "$PROBES"'
+            'apk add --no-cache python3 gcc musl-dev linux-headers procps-ng >/dev/null && rm -f /bin/sleep && python3 -I unix/run_native.py "$RUNS" out "$PROBES"'
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v7
