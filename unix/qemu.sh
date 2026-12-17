@@ -160,6 +160,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
 }
 case $ONLY in
     fourth|python-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    facts-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     *) WHOM="root" ;;
 esac
 mkdir -p "$OUT/as-root"
