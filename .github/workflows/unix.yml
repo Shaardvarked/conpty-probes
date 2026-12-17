@@ -1,7 +1,10 @@
 name: unix-probes
 
 # Dispatch only. native: unix/run_native.py on each runner named. qemu: unix/qemu.sh for each mainline kernel
-# build named, on ubuntu-24.04. bsd: unix/run_native.py as root in a BSD guest (vmactions) on ubuntu-latest.
+# build named, on qemu_runner (x86_64); qemu-arm: the same on ubuntu-24.04-arm (aarch64 guests). bsd:
+# unix/run_native.py as root in a BSD guest (vmactions; "-aarch64" after the release for an aarch64 guest). wsl:
+# unix/run_native.py in Ubuntu 24.04 under WSL 1 or 2 on windows-2025. alpine: unix/run_native.py in an Alpine
+# container (musl) on ubuntu-24.04 (x86_64) or ubuntu-24.04-arm (aarch64).
 # See unix/README.md.
 on:
   workflow_dispatch:
@@ -19,11 +22,27 @@ on:
         type: string
         default: "v5.4,v5.10,v5.15,v6.1,v6.6,v6.8,v6.9,v6.12,v6.18,v6.19,v7.0,v7.1,v7.2,v7.3,v7.4-rc7"
       bsd:
-        description: "comma-separated BSD guests as os-release: freebsd-15.2, openbsd-8.0, netbsd-11.1, dragonflybsd-6.4.2 (none: none)"
+        description: "comma-separated BSD guests as os-release, -aarch64 after it for an aarch64 guest: freebsd-15.2, openbsd-8.0-aarch64 (none: none)"
+        type: string
+        default: "none"
+      kernels_arm:
+        description: "comma-separated mainline kernel builds for aarch64 guests in QEMU on ubuntu-24.04-arm (none: none)"
+        type: string
+        default: "none"
+      qemu_runner:
+        description: "the runner of the x86_64 QEMU jobs, whose python3 and ps go into the guests: ubuntu-22.04, ubuntu-24.04 or ubuntu-26.04"
+        type: string
+        default: "ubuntu-24.04"
+      wsl:
+        description: "comma-separated WSL versions, 1 and/or 2 (none: none)"
+        type: string
+        default: "none"
+      alpine:
+        description: "comma-separated architectures for the Alpine (musl) container, x86_64 and/or aarch64 (none: none)"
         type: string
         default: "none"
       probes:
-        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), python for the first batch's Python probes alone, second for the second batch alone, tiocsig for py/tiocsig_more.py alone (python, second and tiocsig also in the qemu jobs), followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs); fourth for the second batch, tiocsig_more, ptyfacts and (Linux) pidfdstate as a user that is not root and then again as root into out/as-root (every job), python-user for the first batch's Python probes as a user that is not root (every job), facts-user for c/ptyfacts.c alone as a user that is not root (qemu jobs), refuse for py/refuse.py alone, as root, from a directory on a file system that honours set-id bits (native and bsd jobs), ending for py/master_end.py as a user that is not root, then py/refuse.py alone as root (as refuse does), then py/master_end.py as root into out/as-root (every job)"
+        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), python for the first batch's Python probes alone, second for the second batch alone, tiocsig for py/tiocsig_more.py alone (python, second and tiocsig also in the qemu jobs), followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs); fourth for the second batch, tiocsig_more, ptyfacts and (Linux) pidfdstate as a user that is not root and then again as root into out/as-root (every job), python-user for the first batch's Python probes as a user that is not root (every job), facts-user for c/ptyfacts.c alone as a user that is not root (qemu jobs), refuse for py/refuse.py alone, as root, from a directory on a file system that honours set-id bits (native and bsd jobs), ending for py/master_end.py as a user that is not root, then py/refuse.py alone as root (as refuse does), then py/master_end.py as root into out/as-root (every job); rootfirst as fourth with the pass as root first, user2 as fourth's first pass but as a user made for the run (uid 4242) (every job); pidmax for pidreuse with kernel.pid_max lowered to 32768, yama for linux/pidfdtrace.c under each Yama ptrace_scope (native Linux jobs); facts-sdk for c/ptyfacts.c built with each Xcode's macOS SDK (native macOS jobs)"
         type: string
         default: "all"
 
@@ -36,6 +55,10 @@ jobs:
     outputs:
       native: ${{ steps.p.outputs.native }}
       kernels: ${{ steps.p.outputs.kernels }}
+      kernels_arm: ${{ steps.p.outputs.kernels_arm }}
+      qemu_runner: ${{ steps.p.outputs.qemu_runner }}
+      wsl: ${{ steps.p.outputs.wsl }}
+      alpine: ${{ steps.p.outputs.alpine }}
       bsd: ${{ steps.p.outputs.bsd }}
       runs: ${{ steps.p.outputs.runs }}
       probes: ${{ steps.p.outputs.probes }}
@@ -44,27 +67,40 @@ jobs:
         env:
           NATIVE: ${{ inputs.native }}
           KERNELS: ${{ inputs.kernels }}
+          KERNELS_ARM: ${{ inputs.kernels_arm }}
+          QEMU_RUNNER: ${{ inputs.qemu_runner }}
+          WSL: ${{ inputs.wsl }}
+          ALPINE: ${{ inputs.alpine }}
           BSD: ${{ inputs.bsd }}
           RUNS: ${{ inputs.runs }}
           PROBES: ${{ inputs.probes }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, re
-          for key in ("NATIVE", "KERNELS"):
+          for key in ("NATIVE", "KERNELS", "KERNELS_ARM"):
               items = [x.strip() for x in os.environ[key].split(",") if x.strip() and x.strip() != "none"]
               assert all(re.fullmatch(r"[A-Za-z0-9._-]+", x) for x in items), items
               print(f"{key.lower()}={json.dumps(items)}")
           guests = []
           for x in (x.strip() for x in os.environ["BSD"].split(",") if x.strip() and x.strip() != "none"):
-              m = re.fullmatch(r"(freebsd|openbsd|netbsd|dragonflybsd)-([0-9][0-9.]*)", x)
+              m = re.fullmatch(r"(freebsd|openbsd|netbsd|dragonflybsd)-([0-9][0-9.]*)(-aarch64)?", x)
               assert m, x
-              guests.append({"os": m.group(1), "release": m.group(2)})
+              guests.append({"os": m.group(1), "release": m.group(2), "arch": "aarch64" if m.group(3) else "x86_64"})
           print(f"bsd={json.dumps(guests)}")
+          runner = os.environ["QEMU_RUNNER"].strip() or "ubuntu-24.04"
+          assert runner in ("ubuntu-22.04", "ubuntu-24.04", "ubuntu-26.04"), runner
+          print(f"qemu_runner={runner}")
+          wsl = [x.strip() for x in os.environ["WSL"].split(",") if x.strip() and x.strip() != "none"]
+          assert all(x in ("1", "2") for x in wsl), wsl
+          print(f"wsl={json.dumps(wsl)}")
+          alpine = [x.strip() for x in os.environ["ALPINE"].split(",") if x.strip() and x.strip() != "none"]
+          assert all(x in ("x86_64", "aarch64") for x in alpine), alpine
+          print(f"alpine={json.dumps([{'arch': a, 'runner': 'ubuntu-24.04' if a == 'x86_64' else 'ubuntu-24.04-arm'} for a in alpine])}")
           runs = int(os.environ["RUNS"])
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth", "python-user", "facts-user", "refuse", "ending"), probes
+          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth", "python-user", "facts-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk"), probes
           print(f"probes={probes}")
           PY
 
@@ -99,7 +135,7 @@ jobs:
       fail-fast: false
       matrix:
         kernel: ${{ fromJSON(needs.plan.outputs.kernels) }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.plan.outputs.qemu_runner }}
     timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
@@ -122,6 +158,90 @@ jobs:
           path: out
           retention-days: 1
 
+  qemu-arm:
+    needs: plan
+    if: needs.plan.outputs.kernels_arm != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ${{ fromJSON(needs.plan.outputs.kernels_arm) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-system-arm qemu-efi-aarch64 cpio
+          sudo chmod 666 /dev/kvm || true
+      - name: Boot the kernel and run the probes
+        env:
+          KERNEL: ${{ matrix.kernel }}
+          RUNS: ${{ needs.plan.outputs.runs }}
+          PROBES: ${{ needs.plan.outputs.probes }}
+          QEMU_LIMIT: "6600"
+        run: sh unix/qemu.sh "$KERNEL" "$RUNS" out "$PROBES"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-qemu-arm64-${{ matrix.kernel }}
+          path: out
+          retention-days: 1
+
+  wsl:
+    needs: plan
+    if: needs.plan.outputs.wsl != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.wsl) }}
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Vampire/setup-wsl@v7
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: ${{ matrix.version }}
+          additional-packages: python3 gcc libc6-dev procps
+      - name: Run the probes
+        shell: wsl-bash {0}
+        run: python3 -I unix/run_native.py ${{ needs.plan.outputs.runs }} out ${{ needs.plan.outputs.probes }}
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-wsl-${{ matrix.version }}
+          path: out
+          retention-days: 1
+
+  alpine:
+    needs: plan
+    if: needs.plan.outputs.alpine != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.plan.outputs.alpine) }}
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the probes in an Alpine container
+        env:
+          RUNS: ${{ needs.plan.outputs.runs }}
+          PROBES: ${{ needs.plan.outputs.probes }}
+        run: |
+          docker run --rm --privileged -e RUNS -e PROBES -v "$PWD:/w" -w /w alpine:latest sh -c \
+            'apk add --no-cache python3 gcc musl-dev linux-headers procps-ng >/dev/null && python3 -I unix/run_native.py "$RUNS" out "$PROBES"'
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: unix-alpine-${{ matrix.host.arch }}
+          path: out
+          retention-days: 1
+
   bsd:
     needs: plan
     if: needs.plan.outputs.bsd != '[]'
@@ -130,7 +250,7 @@ jobs:
       matrix:
         guest: ${{ fromJSON(needs.plan.outputs.bsd) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 80
+    timeout-minutes: 300
     env:
       RUNS: ${{ needs.plan.outputs.runs }}
       PROBES: ${{ needs.plan.outputs.probes }}
@@ -141,6 +261,7 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
+          arch: ${{ matrix.guest.arch }}
           envs: 'RUNS PROBES'
           prepare: |
             pkg install -y python3
@@ -151,6 +272,7 @@ jobs:
         uses: vmactions/openbsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
+          arch: ${{ matrix.guest.arch }}
           envs: 'RUNS PROBES'
           prepare: |
             pkg_add -I python%3 || pkg_add -I python3
@@ -162,8 +284,10 @@ jobs:
         uses: vmactions/netbsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
+          arch: ${{ matrix.guest.arch }}
           envs: 'RUNS PROBES'
           prepare: |
+            case "$(uname -r)" in 9.*) PKG_PATH="http://archive.netbsd.org/pub/pkgsrc-archive/packages/NetBSD/$(uname -p | sed 's/x86_64/amd64/')/9.0_2026Q2/All"; export PKG_PATH ;; esac
             for v in 313 312 311 310; do /usr/sbin/pkg_add python$v && break; done; true
           run: |
             PY=$(command -v python3 || ls /usr/pkg/bin/python3.[0-9]* 2>/dev/null | grep -v config | head -1)
@@ -173,6 +297,7 @@ jobs:
         uses: vmactions/dragonflybsd-vm@v1
         with:
           release: ${{ matrix.guest.release }}
+          arch: ${{ matrix.guest.arch }}
           envs: 'RUNS PROBES'
           prepare: |
             pkg install -y python3
@@ -183,6 +308,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: unix-bsd-${{ matrix.guest.os }}-${{ matrix.guest.release }}
+          name: unix-bsd-${{ matrix.guest.os }}-${{ matrix.guest.release }}${{ matrix.guest.arch == 'aarch64' && '-aarch64' || '' }}
           path: out
           retention-days: 1

@@ -39,6 +39,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PYDIR = HERE / "py"           # where py() takes the Python probes from: a copy that nobody may read in a pass as nobody
 WRAP = []                     # what a probe's command is run through in this pass: asuser.py, sudo, or nothing
+OTHER = None                  # the user id refuse.py is given for its other user, where a pass names one (user2)
 
 
 def sh(cmd):
@@ -57,6 +58,10 @@ def system(out, probes_as=None):
         lines += [f"sw_vers: {sh(['/usr/bin/sw_vers', '-productVersion'])} {sh(['/usr/bin/sw_vers', '-buildVersion'])}"]
         lines += [f"sdk: {sh(['xcrun', '--show-sdk-path'])} {sh(['xcrun', '--show-sdk-version'])}"]
     if u.sysname == "Linux":
+        if Path("/.dockerenv").exists():
+            lines.append("container: docker (this program runs inside it)")
+        if "microsoft" in u.release.lower():
+            lines.append(f"wsl: {'2' if 'wsl2' in u.release.lower() else '1'} (from the kernel's release)")
         for line in Path("/etc/os-release").read_text().splitlines() if Path("/etc/os-release").exists() else []:
             if line.startswith("PRETTY_NAME="):
                 lines.append("os-release: " + line.split("=", 1)[1].strip('"'))
@@ -158,7 +163,7 @@ def second(runs, out, notes, py, refuse=True):
     """The second batch (refuse.py left out when refuse is False)."""
     darwin = os.uname().sysname == "Darwin"
     sudo = has_sudo()
-    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
+    uid = OTHER or os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     if os.uname().sysname == "Linux":                 # no kqueue: the kq probes, proc_state and traced are not for Linux; linux/pidfdtrace.c is
         notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
         if refuse:
@@ -200,13 +205,60 @@ def nobody():
         return 65534, 65534
 
 
-def as_user(out):
-    """Sets up a pass whose probes run as a user that is not root. Gives (whom they run as, a directory to remove)."""
+USER2 = ("probeuser", 4242, 4242)
+
+
+def make_user(notes):
+    """Makes the account USER2 (name, uid, gid) where this program is root or has sudo. Gives (uid, gid) and notes what
+    was done; the ids are used even where no account could be made (setuid needs none)."""
+    name, uid, gid = USER2
+    sysname = os.uname().sysname
+    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    try:
+        pwd.getpwnam(name)
+        notes.append(f"user {name} was there already")
+        return uid, gid
+    except KeyError:
+        pass
+    if sudo and not has_sudo():
+        notes.append(f"no account {name} was made (this program is not root, and sudo asks for a password or is not there)")
+        return uid, gid
+    if sysname == "Darwin":
+        steps = [["dscl", ".", "-create", f"/Groups/{name}", "PrimaryGroupID", str(gid)], ["dscl", ".", "-create", f"/Users/{name}"],
+                 ["dscl", ".", "-create", f"/Users/{name}", "UniqueID", str(uid)], ["dscl", ".", "-create", f"/Users/{name}", "PrimaryGroupID", str(gid)],
+                 ["dscl", ".", "-create", f"/Users/{name}", "UserShell", "/usr/bin/false"],
+                 ["dscl", ".", "-create", f"/Users/{name}", "NFSHomeDirectory", "/var/empty"]]
+    elif sysname in ("FreeBSD", "DragonFly"):
+        steps = [["pw", "groupadd", name, "-g", str(gid)], ["pw", "useradd", name, "-u", str(uid), "-g", str(gid), "-d", "/nonexistent", "-s", "/usr/sbin/nologin"]]
+    elif sysname in ("OpenBSD", "NetBSD"):
+        steps = [["groupadd", "-g", str(gid), name], ["useradd", "-u", str(uid), "-g", str(gid), "-d", "/nonexistent", "-s", "/sbin/nologin", name]]
+    elif shutil.which("useradd"):
+        steps = [["groupadd", "-g", str(gid), name], ["useradd", "-u", str(uid), "-g", str(gid), "-M", "-d", "/nonexistent", "-s", "/usr/sbin/nologin", name]]
+    else:                                                      # busybox (Alpine)
+        steps = [["addgroup", "-g", str(gid), name], ["adduser", "-D", "-H", "-u", str(uid), "-G", name, "-s", "/sbin/nologin", name]]
+    failed = []
+    for cmd in steps:
+        r = subprocess.run(sudo + cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            failed.append(f"{' '.join(cmd[:2])}: {(r.stderr or r.stdout).strip()[:160]}")
+    if failed:
+        notes.append(f"the account {name} (uid {uid}, gid {gid}) was not made whole; failed steps: {'; '.join(failed)}")
+    else:
+        notes.append(f"account {name} (uid {uid}, gid {gid}) made for this run")
+    return uid, gid
+
+
+def as_user(out, other=None):
+    """Sets up a pass whose probes run as a user that is not root: nobody where this program is root, else this program's
+    user; with other (uid, gid), that user, through sudo where this program is not root. Gives (whom they run as, a
+    directory to remove); whom is None where the pass cannot be made."""
     global PYDIR, WRAP, BINDIR
-    if os.geteuid() != 0:
+    if os.geteuid() != 0 and other is None:
         PYDIR, WRAP, BINDIR = HERE / "py", [], None
         return f"this machine's user (uid {os.getuid()}), which is not root", None
-    uid, gid = nobody()
+    if os.geteuid() != 0 and not has_sudo():
+        return None, None
+    uid, gid = other or nobody()
     place = Path(tempfile.mkdtemp(prefix="probes-", dir="/tmp"))
     shutil.copytree(HERE / "py", place / "py", ignore=shutil.ignore_patterns("__pycache__"))
     (place / "bin").mkdir()
@@ -215,8 +267,9 @@ def as_user(out):
     for f in (place / "py").iterdir():
         f.chmod(0o644)
     PYDIR, BINDIR = place / "py", place / "bin"
-    WRAP = [sys.executable, "-I", str(PYDIR / "asuser.py"), str(uid), str(gid), "--"]
-    return f"nobody (uid {uid}, gid {gid}, no supplementary groups), but refuse.py, which runs as root", place
+    WRAP = ([] if os.geteuid() == 0 else ["sudo", "-n"]) + [sys.executable, "-I", str(PYDIR / "asuser.py"), str(uid), str(gid), "--"]
+    who = f"{USER2[0]}, a user made for this run" if other else "nobody"
+    return f"{who} (uid {uid}, gid {gid}, no supplementary groups), but refuse.py, which runs as root", place
 
 
 def as_root():
@@ -256,7 +309,7 @@ def refuse_alone(runs, out, notes):
         src = place / "py"
         notes.append(f"refuse.py ran from a copy of the probes in {place.parent}")
     sudo = os.geteuid() != 0 and has_sudo()
-    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
+    uid = OTHER or os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
     run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + [sys.executable, "-I", str(src / "refuse.py"), str(runs), str(uid)], 300,
         own=True)
     if place:
@@ -334,6 +387,75 @@ def linux_c(runs, out, notes, names=None):
                 run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
 
 
+def pidmax(out, notes):
+    """Linux: pidreuse with kernel.pid_max lowered to 32768 for the run, so that its sweep runs where the bound is higher."""
+    p = Path("/proc/sys/kernel/pid_max")
+    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    if os.uname().sysname != "Linux" or not p.exists() or (sudo and not has_sudo()):
+        notes.append("pidmax: not here (it is for Linux, with root or sudo)")
+        return
+    was = p.read_text().strip()
+    r = subprocess.run(sudo + ["sysctl", "-w", "kernel.pid_max=32768"], capture_output=True, text=True)
+    notes.append(f"kernel.pid_max was {was}; set to {p.read_text().strip()} for pidreuse ({'ok' if r.returncode == 0 else r.stderr.strip()[:120]})")
+    exe = build(out, HERE / "c" / "pidreuse.c", "pidreuse", notes)
+    if exe:
+        run(out, "pidreuse", "pidreuse 1", sudo + [str(exe), "1"], 3300, own=True)
+    subprocess.run(sudo + ["sysctl", "-w", f"kernel.pid_max={was}"], capture_output=True)
+    notes.append(f"kernel.pid_max set back to {p.read_text().strip()}")
+
+
+def yama(runs, out, notes):
+    """Linux: linux/pidfdtrace.c under each Yama ptrace_scope, 0 to 3, into OUT/yama-N (3 last: it cannot be undone)."""
+    p = Path("/proc/sys/kernel/yama/ptrace_scope")
+    sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    if os.uname().sysname != "Linux" or not p.exists() or (sudo and not has_sudo()):
+        notes.append("yama: not here (it is for Linux with Yama, with root or sudo)")
+        return
+    notes.append(f"kernel.yama.ptrace_scope was {p.read_text().strip()}")
+    for scope in ("0", "1", "2", "3"):
+        r = subprocess.run(sudo + ["sysctl", "-w", f"kernel.yama.ptrace_scope={scope}"], capture_output=True, text=True)
+        sub = out / f"yama-{scope}"
+        (sub / "bin").mkdir(parents=True, exist_ok=True)
+        system(sub, f"this machine's user (uid {os.getuid()})" + (", which is not root" if os.getuid() else ", root"))
+        with open(sub / "system.txt", "a") as f:
+            f.write(f"yama ptrace_scope: {p.read_text().strip()} (asked for {scope}: {'ok' if r.returncode == 0 else r.stderr.strip()[:120]})\n")
+        sub_notes = []
+        linux_c(runs, sub, sub_notes, ("pidfdtrace",))
+        (sub / "notes.txt").write_text("\n".join(sub_notes) + ("\n" if sub_notes else ""))
+        for f in (sub / "bin").iterdir():
+            f.unlink()
+        (sub / "bin").rmdir()
+
+
+def facts_sdk(runs, out, notes):
+    """Darwin: c/ptyfacts.c built with each Xcode's macOS SDK on this machine, into OUT/sdk-VERSION."""
+    if os.uname().sysname != "Darwin":
+        notes.append("facts-sdk: not here (it is for Darwin)")
+        return
+    seen = set()
+    for xcode in sorted(Path("/Applications").glob("Xcode*.app")):
+        env = dict(os.environ, DEVELOPER_DIR=str(xcode / "Contents" / "Developer"))
+        sdk = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-path"], capture_output=True, text=True, env=env).stdout.strip()
+        ver = subprocess.run(["xcrun", "--sdk", "macosx", "--show-sdk-version"], capture_output=True, text=True, env=env).stdout.strip()
+        if not sdk or ver in seen:
+            continue
+        seen.add(ver)
+        sub = out / f"sdk-{ver}"
+        sub.mkdir(parents=True, exist_ok=True)
+        system(sub)
+        cc = subprocess.run(["xcrun", "--find", "clang"], capture_output=True, text=True, env=env).stdout.strip()
+        with open(sub / "system.txt", "a") as f:
+            f.write(f"built with: {xcode.name}, SDK {sdk} {ver}, {cc}\n")
+        exe = sub / "ptyfacts"
+        r = subprocess.run(["xcrun", "--sdk", "macosx", "clang", "-O2", "-o", str(exe), str(HERE / "c" / "ptyfacts.c")], capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            notes.append(f"build with {xcode.name} failed: {r.stderr.strip()[:300]}")
+            continue
+        run(sub, "ptyfacts", f"ptyfacts {runs}", [str(exe), str(runs)], 120)
+        exe.unlink()
+    notes.append(f"SDKs: {', '.join(sorted(seen)) or 'none found'}")
+
+
 def work(runs, out, only="all"):
     (out / "bin").mkdir(parents=True, exist_ok=True)
     notes = []
@@ -342,10 +464,41 @@ def work(runs, out, only="all"):
     def py(name, *args):
         return [sys.executable, "-I", str(PYDIR / name), *args]
 
-    if only in ("fourth", "python-user", "ending"):
-        whom, place = as_user(out)
+    def root_pass(first):
+        whom = as_root()
+        if whom is None:
+            notes.append("no pass as root: this program is not root, and sudo asks for a password or is not there")
+            return
+        second_out = out / "as-root"
+        (second_out / "bin").mkdir(parents=True, exist_ok=True)
+        system(second_out, whom)
+        root_notes = ["the pass as root ran first, before the pass as a user that is not root"] if first else []
+        if only == "ending":
+            run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        else:
+            fourth_pass(runs, second_out, root_notes, py, False)
+        (second_out / "notes.txt").write_text("\n".join(dict.fromkeys(root_notes)) + ("\n" if root_notes else ""))
+        for f in (second_out / "bin").iterdir():
+            f.unlink()
+        (second_out / "bin").rmdir()
+
+    global OTHER
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2"):
+        if only == "rootfirst":
+            root_pass(True)
+            notes.append("the pass as root ran first (out/as-root), then the pass as a user that is not root")
+        other = None
+        if only == "user2":
+            other = make_user(notes)
+            OTHER = other[0]
+        whom, place = as_user(out, other)
+        if whom is None:
+            system(out, "nobody: this program is not root, and sudo asks for a password or is not there")
+            notes.append("no pass as the user made for this run: it needs root or sudo")
+            (out / "notes.txt").write_text("\n".join(notes) + "\n")
+            return
         system(out, whom)
-        if only == "fourth":
+        if only in ("fourth", "rootfirst", "user2"):
             fourth_pass(runs, out, notes, py, True)
         elif only == "ending":
             run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
@@ -357,29 +510,20 @@ def work(runs, out, only="all"):
         if only == "ending":
             refuse_alone(runs, out, notes)
         if only in ("fourth", "ending"):
-            whom = as_root()
-            if whom is None:
-                notes.append("no pass as root: this program is not root, and sudo asks for a password or is not there")
-            else:
-                second_out = out / "as-root"
-                (second_out / "bin").mkdir(parents=True, exist_ok=True)
-                system(second_out, whom)
-                root_notes = []
-                if only == "fourth":
-                    fourth_pass(runs, second_out, root_notes, py, False)
-                else:
-                    run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
-                (second_out / "notes.txt").write_text("\n".join(dict.fromkeys(root_notes)) + ("\n" if root_notes else ""))
-                for f in (second_out / "bin").iterdir():
-                    f.unlink()
-                (second_out / "bin").rmdir()
+            root_pass(False)
         PYDIR_RESET()
     elif only == "refuse":
         system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
-    if only in ("fourth", "python-user", "ending"):
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2"):
         pass
+    elif only == "pidmax":
+        pidmax(out, notes)
+    elif only == "yama":
+        yama(runs, out, notes)
+    elif only == "facts-sdk":
+        facts_sdk(runs, out, notes)
     elif only == "refuse":
         refuse_alone(runs, out, notes)
     elif only == "second":
@@ -432,9 +576,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending"):
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk"):
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse or ending")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama or facts-sdk")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

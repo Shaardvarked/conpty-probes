@@ -48,6 +48,7 @@ int main(void)
 	mkdir("/dev/pts", 0755);
 	mount("devpts", "/dev/pts", "devpts", 0, "mode=620,ptmxmode=666");
 	int fd = open("/dev/ttyS1", O_WRONLY | O_NOCTTY);
+	if (fd < 0) fd = open("/dev/hvc0", O_WRONLY | O_NOCTTY);   /* aarch64's virt machine: a virtio console */
 	if (fd < 0) fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
 		struct termios t;

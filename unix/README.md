@@ -38,9 +38,16 @@ of process numbers. They print what happened; they judge nothing.
   batch's Python probes as the first pass of `fourth` runs its probes. `refuse` runs `py/refuse.py` alone, as root,
   from a copy in a directory on a file system not mounted nosuid. `ending` runs `py/master_end.py` as the first pass
   of `fourth` runs its probes, then `refuse.py` as `refuse` does, then `master_end.py` as root into `OUTDIR/as-root`.
-  `system.txt` says whom the probes ran as.
-- `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU and runs the Linux probes in it; with
+  `rootfirst` runs `fourth` with the pass as root first; `user2` runs `fourth`'s first pass as a user made for the run
+  (`probeuser`, uid 4242), through sudo where `run_native.py` is not root; `pidmax` (Linux) runs `c/pidreuse.c` with
+  `kernel.pid_max` lowered to 32768 for the run; `yama` (Linux) runs `linux/pidfdtrace.c` under each Yama
+  `ptrace_scope`, 0 to 3, into `OUTDIR/yama-N`; `facts-sdk` (Darwin) builds `c/ptyfacts.c` with each Xcode's macOS SDK,
+  into `OUTDIR/sdk-VERSION`. `system.txt` says whom the probes ran as.
+- `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU, of the machine's own architecture
+  (x86_64, or aarch64 on an arm64 runner), and runs the Linux probes in it; 4.x builds are taken too; with
   `fourth` and `ending` it boots the kernel twice, for the two passes; `facts-user` runs `c/ptyfacts.c` alone, as
   nobody.
 
-The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.
+The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for
+(x86_64 on `qemu_runner`, aarch64 on ubuntu-24.04-arm), and `run_native.py` in the BSD guests (x86_64 or aarch64),
+under WSL 1 or 2 (Ubuntu 24.04 on windows-2025) and in an Alpine container (musl) with `--privileged`.
