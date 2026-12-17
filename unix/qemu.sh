@@ -15,6 +15,8 @@
 # and py/refuse.py as root; then py/master_end.py as root (OUTDIR/as-root).
 # "fifth": booted twice as "fourth" is: py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and
 # linux/linuxmore.c as nobody, then as root.
+# "facts-uapi": as "facts", but c/ptyfacts.c is built against the build's own linux-headers packages' uapi
+# directories, ahead of the runner's (mainline builds only).
 # "rootfirst": as "fourth", but the boot as root comes first. "user2": as fourth's first boot, each probe run as
 # probeuser (uid 4242, in the guest's /etc/passwd) where fourth runs it as nobody; refuse.py is given that user.
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
@@ -104,6 +106,22 @@ done
 gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
 gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
+if [ "$ONLY" = facts-uapi ]; then      # ptyfacts again, built against this build's own uapi headers ahead of the runner's
+    case $V in debian-*|fedora-*) echo "facts-uapi takes mainline builds only" > "$OUT/notes.txt"; exit 1 ;; esac
+    H=$WORK/h
+    mkdir -p "$H"
+    for hd in $(curl -fsSL --retry 5 --retry-delay 5 "$BASE/" | grep -oE "\"[^\"]*linux-headers-[0-9][^\"]*(_all|-generic_[^\"]*_${DEB})\.deb\"" | tr -d '"' | sort -u); do
+        curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/h.deb" "$BASE/$hd"
+        dpkg-deb -x "$WORK/h.deb" "$H"
+        echo "headers: $BASE/$hd $(sha256sum "$WORK/h.deb" | cut -d' ' -f1)" >> "$OUT/kernel.txt"
+    done
+    KH=$(ls -d "$H"/usr/src/linux-headers-* | grep -v -- '-generic$' | head -1)
+    GH=$(ls -d "$H"/usr/src/linux-headers-*-generic | head -1)
+    case $ARCH in x86_64) KA=x86 ;; aarch64) KA=arm64 ;; esac
+    gcc -static -O2 -isystem "$KH/include/uapi" -isystem "$KH/arch/$KA/include/uapi" -isystem "$GH/arch/$KA/include/generated/uapi" \
+        -isystem "$GH/include/generated/uapi" -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
+    echo "ptyfacts built against this build's own uapi headers ($(basename "$KH")), ahead of the runner's" >> "$OUT/kernel.txt"
+fi
 gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/refuse.py's *-winch cases exec a copy of it
 gcc -static -O2 -pthread -o "$WORK/root/probes/threads" "$HERE/c/threads.c"
 gcc -static -O2 -o "$WORK/root/probes/spawn_any" "$HERE/c/spawn.c"
@@ -143,7 +161,7 @@ pidfdtrace_lines() {
         i=$((i + 1))
     done
 }
-if [ "$ONLY" != sessid ] && [ "$ONLY" != facts ]; then      # this machine's python3 and ps, with what they load
+if [ "$ONLY" != sessid ] && [ "$ONLY" != facts ] && [ "$ONLY" != facts-uapi ]; then      # this machine's python3 and ps, with what they load
     PYBIN=$(readlink -f "$(command -v python3)")
     PYLIB=$(python3 -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
     mkdir -p "$WORK/root/usr/bin" "$WORK/root/bin" "$WORK/root/etc" "$WORK/root/probes/py" "$WORK/root$(dirname "$PYLIB")"
@@ -203,7 +221,7 @@ elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
 elif [ "$ONLY" = tiocsig ]; then
     python_lines 600 tiocsig_more > "$WORK/root/run.list"
-elif [ "$ONLY" = facts ]; then
+elif [ "$ONLY" = facts ] || [ "$ONLY" = facts-uapi ]; then
     echo "/probes/ptyfacts $RUNS" > "$WORK/root/run.list"
 elif [ "$ONLY" = facts-user ]; then
     echo "@120 ptyfacts $RUNS -- $AS /probes/ptyfacts $RUNS" > "$WORK/root/run.list"
