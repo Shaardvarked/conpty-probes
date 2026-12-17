@@ -437,6 +437,7 @@ static void seize(void)
 	if (d == 0) {
 		role = "D";
 		close(rep_r);
+		close(d_cmd[1]);                        /* so that O's close of its end ends D */
 		for (;;) {
 			char k = 0;
 			ssize_t r;
@@ -488,8 +489,9 @@ static void seize(void)
 	if (pfd >= 0) item("O's reap of C through the pidfd: %s", waitid_text((idtype_t)P_PIDFD, (id_t)pfd, WEXITED | WNOHANG));
 	untrack(c);
 	close(d_cmd[1]);
-	item("D's wait status: %s", reap_text(d, 2000));
-	untrack(d);
+	const char *ds = reap_text(d, 2000);
+	item("D's wait status: %s", ds);
+	if (strcmp(ds, "not ended")) untrack(d);
 }
 
 /* ---- vhangup */
