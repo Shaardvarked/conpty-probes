@@ -39,8 +39,8 @@ mkdir -p "$OUT" "$WORK/root/probes" "$WORK/k"
 
 ARCH=$(uname -m)                    # the guest is this machine's architecture: x86_64, or aarch64 on an arm64 runner
 case $ARCH in
-    x86_64) DEB=amd64; QEMU=qemu-system-x86_64; MACHINE="accel=kvm:tcg"; CONSOLE=ttyS0; CPU=max ;;
-    aarch64) DEB=arm64; QEMU=qemu-system-aarch64; MACHINE="virt,gic-version=3,accel=kvm:tcg"; CONSOLE=ttyAMA0; CPU=cortex-a72 ;;   # 5.4 hung with max
+    x86_64) DEB=amd64; QEMU=qemu-system-x86_64; MACHINE="accel=kvm:tcg"; CONSOLE=ttyS0; KARGS=""; CPU=max ;;
+    aarch64) DEB=arm64; QEMU=qemu-system-aarch64; MACHINE="virt,gic-version=3,accel=kvm:tcg"; CONSOLE=ttyAMA0; KARGS=" loglevel=1"; CPU=cortex-a72 ;;   # 5.4 hung with max
     *) echo "no guest for $ARCH" > "$OUT/notes.txt"; exit 1 ;;
 esac
 LIMIT=${QEMU_LIMIT:-3300}           # seconds a boot may take
@@ -290,9 +290,13 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     dir=$1
     shift 2
     timeout "$LIMIT" "$QEMU" -machine "$MACHINE" -cpu "$CPU" -smp 2 -m 2048 -display none -no-reboot \
-        -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "console=$CONSOLE quiet panic=-1" "$@" || rc=$?
+        -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "console=$CONSOLE quiet panic=-1$KARGS" "$@" || rc=$?
     set -- "$dir"
     echo "qemu exit: $rc" >> "$dir/kernel.txt"
+    if ! grep -q "^== end of list" "$dir/results.txt" 2>/dev/null && grep -q "^== end of list" "$dir/console.txt" 2>/dev/null; then
+        grep -v '^\[ *[0-9]*\.[0-9]*\] ' "$dir/console.txt" > "$dir/results.txt"     # the kernel's own lines left out
+        echo "results: read from the console, this kernel having no /dev/hvc0 (its virtio console is a module)" >> "$dir/kernel.txt"
+    fi
 }
 case $ONLY in
     user2) WHOM="probeuser, a user made for this run (uid 4242, gid 4242, no supplementary groups), but refuse.py, which runs as root" ;;

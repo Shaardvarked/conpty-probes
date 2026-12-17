@@ -14,7 +14,8 @@ refusing   kill(group, 0) at a group of root's processes, made by a process that
            and saved user is 0. Where the probe runs as root the call is made by a helper that first becomes the
            user "nobody"; the item says so.
 
-mixed      (root) G, a child of the top process, leads a group and keeps root's ids; H, G's child in that group,
+mixed      (root; where the probe is not root, the case alone is run again through "sudo -n", where sudo asks
+           for no password, and its items are given with a first item saying so) G, a child of the top process, leads a group and keeps root's ids; H, G's child in that group,
            takes nobody's ids; both count SIGCONT and SIGUSR1. Then kill at the group with signal 0, SIGCONT and
            SIGUSR1, made by a helper that becomes nobody in the top process's session (G's session), and then by
            one that first calls setsid (another session) and becomes nobody; after each, what G and H counted.
@@ -144,7 +145,13 @@ def become_nobody():
 
 def mixed():
     if os.geteuid() != 0:
-        return ["not run here: the probe is not root"]
+        try:
+            r = subprocess.run(["sudo", "-n", sys.executable, "-I", os.path.abspath(__file__), "--mixed-only"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        if r is None or r.returncode != 0 or not r.stdout.strip():
+            return ["not run here: the probe is not root, and sudo asks for a password or is not there"]
+        return ["the case ran through sudo, as root"] + r.stdout.strip().split("; ")
     nobody = pwd.getpwnam("nobody")
     sig = {"G": kit.Signals(), "H": kit.Signals()}
     ready_r, ready_w = os.pipe()
@@ -201,4 +208,7 @@ def select_ready(fd, timeout=5.0):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--mixed-only"]:
+        print("; ".join(mixed()))
+        sys.exit(0)
     kit.main("killpg", [("absent", absent), ("zombie", zombie), ("refusing", refusing), ("mixed", mixed)])
