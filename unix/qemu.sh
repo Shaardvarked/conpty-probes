@@ -156,6 +156,12 @@ gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/ref
 gcc -static -O2 -pthread -o "$WORK/root/probes/threads" "$HERE/c/threads.c"
 gcc -static -O2 -o "$WORK/root/probes/spawn_any" "$HERE/c/spawn.c"
 gcc -static -O2 -pthread -o "$WORK/root/probes/linuxmore" "$HERE/linux/linuxmore.c"
+if [ "$ONLY" = threadcheck ]; then      # c/threadcheck.c built as the probes are (static) and dynamic, against the C library
+                                        # that the initramfs holds for python3; the static build's symbols for a fault's address
+    gcc -static -O2 -pthread -o "$WORK/root/probes/threadcheck" "$HERE/c/threadcheck.c"
+    gcc -O2 -pthread -o "$WORK/root/probes/threadcheck-dynamic" "$HERE/c/threadcheck.c"
+    nm -n "$WORK/root/probes/threadcheck" > "$OUT/threadcheck.nm"
+fi
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg leader_calls"
 SECOND="refuse tty_master master_end"
 AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
@@ -247,6 +253,12 @@ elif [ "$ONLY" = fifth ]; then
         echo "@300 spawn_any $RUNS -- /probes/spawn_any $RUNS"
         c_lines linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
     } > "$WORK/root-pass.list"
+elif [ "$ONLY" = threadcheck ]; then
+    {
+        echo "@60 threadcheck 1 -- /probes/threadcheck static"
+        echo "@60 threadcheck-dynamic 1 -- /probes/threadcheck-dynamic dynamic"
+        echo "@60 threadcheck-nobody 1 -- $AS /probes/threadcheck static-as-nobody"
+    } > "$WORK/root/run.list"
 elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
 elif [ "$ONLY" = tiocsig ]; then
