@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and runs the probes on this machine and writes one text file per probe.
 
-  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|sessid|second|followup|third|both|fourth|python-user]
+  python3 -I unix/run_native.py RUNS OUTDIR [all|pidreuse|sessid|second|followup|third|both|fourth|python-user|refuse|ending]
 
 "all" (the default) is the first batch: the Python probes of py/ named in FIRST, c/sessid.c and c/pidreuse.c, and
 on Linux the C probes of linux/. pidreuse runs through sudo where sudo asks for no password (Linux only), so that
@@ -23,7 +23,10 @@ nobody, through py/asuser.py, from a copy of py/ and of the programs it built in
 may read; elsewhere as the user this program runs as. refuse.py runs as root in that pass, as before. The second pass
 runs the same probes but refuse.py as root, into OUTDIR/as-root, which has a system.txt of its own: directly where
 this program is root, through sudo where sudo asks for no password, and not at all elsewhere. "python-user" runs the
-first batch's Python probes once, as "fourth" runs its first pass. Each system.txt says whom the probes ran as."""
+first batch's Python probes once, as "fourth" runs its first pass. "refuse" runs py/refuse.py alone, as root (through
+sudo where this program is not root), from a copy in a directory on a file system that honours set-id bits.
+"ending" runs py/master_end.py as "fourth" runs its first pass, then refuse.py as "refuse" does, then master_end.py
+as root into OUTDIR/as-root as "fourth" runs its second pass. Each system.txt says whom the probes ran as."""
 import os
 import platform
 import pwd
@@ -244,9 +247,11 @@ def refuse_alone(runs, out, notes):
     src = HERE / "py"
     if place:
         shutil.copytree(src, place / "py", ignore=shutil.ignore_patterns("__pycache__"))
-        for d in (place, place / "py"):
+        (place / "c").mkdir()
+        shutil.copy2(HERE / "c" / "winch.c", place / "c" / "winch.c")      # refuse.py's *-winch cases build it
+        for d in (place, place / "py", place / "c"):
             d.chmod(0o755)
-        for f in (place / "py").iterdir():
+        for f in [*(place / "py").iterdir(), place / "c" / "winch.c"]:
             f.chmod(0o644)
         src = place / "py"
         notes.append(f"refuse.py ran from a copy of the probes in {place.parent}")
@@ -337,17 +342,21 @@ def work(runs, out, only="all"):
     def py(name, *args):
         return [sys.executable, "-I", str(PYDIR / name), *args]
 
-    if only in ("fourth", "python-user"):
+    if only in ("fourth", "python-user", "ending"):
         whom, place = as_user(out)
         system(out, whom)
         if only == "fourth":
             fourth_pass(runs, out, notes, py, True)
+        elif only == "ending":
+            run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
         else:
             for name in FIRST:
                 run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
         if place:
             shutil.rmtree(place, ignore_errors=True)
-        if only == "fourth":
+        if only == "ending":
+            refuse_alone(runs, out, notes)
+        if only in ("fourth", "ending"):
             whom = as_root()
             if whom is None:
                 notes.append("no pass as root: this program is not root, and sudo asks for a password or is not there")
@@ -356,7 +365,10 @@ def work(runs, out, only="all"):
                 (second_out / "bin").mkdir(parents=True, exist_ok=True)
                 system(second_out, whom)
                 root_notes = []
-                fourth_pass(runs, second_out, root_notes, py, False)
+                if only == "fourth":
+                    fourth_pass(runs, second_out, root_notes, py, False)
+                else:
+                    run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
                 (second_out / "notes.txt").write_text("\n".join(dict.fromkeys(root_notes)) + ("\n" if root_notes else ""))
                 for f in (second_out / "bin").iterdir():
                     f.unlink()
@@ -366,7 +378,7 @@ def work(runs, out, only="all"):
         system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
-    if only in ("fourth", "python-user"):
+    if only in ("fourth", "python-user", "ending"):
         pass
     elif only == "refuse":
         refuse_alone(runs, out, notes)
@@ -420,9 +432,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse"):
+                    "python-user", "refuse", "ending"):
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user or refuse")
+                 "fourth, python-user, refuse or ending")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

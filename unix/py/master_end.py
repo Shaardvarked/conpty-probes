@@ -35,6 +35,10 @@ no-session          no process has the slave as its controlling terminal. The to
 The five cases with a session end the same way: once D has ended (and in leader-exits-top-holds the top process has
 closed its own slave descriptor), no process holds the slave, and H opens it by its name and writes "again" there,
 as in no-session.
+
+Every case then ends with writes on the master, H's descriptor closed and no process holding the slave: one write of
+the byte "y", then writes of 256 bytes ("z") one after another until one is refused or 65,536 bytes have been taken;
+the master is looked at after the first write and after the last.
 """
 import os
 import select
@@ -170,6 +174,25 @@ def late_open(master, name):
         h.done()
 
 
+def master_writes(master):
+    """The writes on the master at the end of a case, no process holding the slave."""
+    items = [f"the master's write of 1 byte at the end: {kit.write_text(master, b'y')}"]
+    kit.pause(0.1)
+    items += look(master, "after that write")
+    taken, refused = 0, None
+    while taken < 65536:
+        try:
+            taken += os.write(master, b"z" * 256)
+        except OSError as e:
+            refused = kit.en(e.errno)
+            break
+    items.append(f"the master's writes of 256 bytes at the end, until one is refused or 65,536 bytes were taken: {taken} bytes taken, "
+                 f"{'then ' + refused if refused else 'none refused'}")
+    kit.pause(0.1)
+    items += look(master, "after those writes")
+    return items
+
+
 def d_actions(slave):
     held = {}
 
@@ -266,6 +289,7 @@ def leader_exits(top_holds):
         os.close(own)
         items += look(master, "after the top process closed its slave descriptor")
     items += late_open(master, name)
+    items += master_writes(master)
     sig_d.close()
     os.close(master)
     return items
@@ -350,6 +374,7 @@ def leader_stays(devtty):
     items.append(d.end())
     items += look(master, "after D's end")
     items += late_open(master, name)
+    items += master_writes(master)
     for t in (el, c):
         t.done()
     sig_d.close()
@@ -368,6 +393,7 @@ def no_session():
     items += look(master, "after the slave's last close")
     items += look(master, "after the slave's last close, a second time")
     items += late_open(master, name)
+    items += master_writes(master)
     os.close(master)
     return items
 

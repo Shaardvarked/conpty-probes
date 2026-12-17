@@ -25,20 +25,35 @@ setid-child         P, the top process's child, takes UID's ids. T, P's child, w
                     with NOTE_EXIT, and NOTE_EXITSTATUS on Darwin; Linux: P opens a pidfd for T) before T's exec and
                     again after it; sends T the null signal, SIGCONT and SIGWINCH; ends T with SIGTERM (SIGKILL where
                     SIGTERM is refused); and gives what each watch then shows and what its wait for T gives.
+setid-winch         P, the top process's child, takes UID's ids and opens a new pty pair. T, P's child, leads a
+                    session with the slave as its controlling terminal (its group the terminal's foreground group)
+                    and execs c/winch.c (built with cc where the probe runs; on the QEMU guests, which have no cc,
+                    built static on the runner beforehand), which counts the SIGWINCH it receives and tells P the
+                    count when asked; the top process has made the copy T execs set-user-id root, as in
+                    setid-child. P sets a new window size on the master (TIOCSWINSZ, 30 rows and 100 columns),
+                    then sends SIGWINCH to T with kill, then to T's group with kill, and asks T's count 0.3 s after
+                    each; then P closes its end of the pipe T reads, and T exits.
+same-user-winch     the same, but the copy is not set-user-id (the control). The one other case that runs when the
+                    top process is not root: P then has the top process's ids.
 """
 import ctypes
+import fcntl
 import os
 import pwd
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
+
+HERE_UP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))     # unix/, or the copy's directory above py/
 
 DARWIN = os.uname().sysname == "Darwin"
 LINUX = os.uname().sysname == "Linux"
@@ -304,6 +319,156 @@ def watcher(argv):
     return out
 
 
+WINCH_SOURCE = os.path.join(HERE_UP, "c", "winch.c")
+WINCH_BUILT = os.path.join(HERE_UP, "winch")             # built ahead, static, where there is no cc (the QEMU guests)
+
+
+def setid_place():
+    """A new directory, mode 755, on a file system that honours set-id bits; None where there is none."""
+    for base in ("/tmp", "/var/tmp", os.path.dirname(os.path.abspath(__file__))):
+        try:
+            if os.statvfs(base).f_flag & os.ST_NOSUID:
+                continue
+            place = tempfile.mkdtemp(prefix="refuse-", dir=base)
+            os.chmod(place, 0o755)
+            return place
+        except OSError:
+            continue
+    return None
+
+
+def times(n):
+    return {"0": "none", "1": "once", "2": "twice"}.get(n, f"{n} times" if n.isdigit() else n)
+
+
+def line_from(fd, timeout):
+    """One line from fd within timeout seconds, without its newline; "" if none came."""
+    text, end = b"", time.monotonic() + timeout
+    while not text.endswith(b"\n") and select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+        more = os.read(fd, 1)
+        if not more:
+            break
+        text += more
+    return text.decode(errors="replace").strip()
+
+
+def winch_watch(exe):
+    """In P: T leads a session on a new pty's slave and execs exe; what P's calls do. The lines of the case's items."""
+    master, slave = os.openpty()
+    cmd_r, cmd_w = os.pipe()
+    ans_r, ans_w = os.pipe()
+    t = os.fork()
+    if t == 0:
+        try:
+            os.close(master)
+            kit.take_terminal(slave)
+            os.dup2(cmd_r, 0)
+            os.dup2(ans_w, 1)
+            os.dup2(slave, 2)
+            os.execv(exe, [exe])
+        finally:
+            os._exit(127)
+    os.close(cmd_r), os.close(ans_w), os.close(slave)
+    out = [f"T {t}"]
+
+    def count():
+        try:
+            os.write(cmd_w, b"?")
+        except OSError as e:
+            return f"T did not answer ({kit.en(e.errno)})"
+        return times(line_from(ans_r, 2.0)) or "T did not answer within 2 s"
+    ready = line_from(ans_r, 5.0).split()
+    if ready[:1] != ["ready"] or len(ready) != 3:
+        out.append(f"T's exec: {'T gave ' + ' '.join(ready) if ready else 'no word from T within 5 s'}")
+    else:
+        name = {str(UID): "UID's", "0": "root's"}
+        out.append(f"T's ids after the exec: real {name.get(ready[1], ready[1])}, effective {name.get(ready[2], ready[2])}")
+        try:
+            g = os.tcgetpgrp(master)
+            out.append(f"tcgetpgrp on the master: {'T' + chr(39) + 's group' if g == t else 'another group' if g > 0 else g}")
+        except OSError as e:
+            out.append(f"tcgetpgrp on the master: {kit.en(e.errno)}")
+        size = struct.pack("HHHH", 30, 100, 0, 0)
+        out.append(f"P's TIOCSWINSZ on the master: {call(fcntl.ioctl, master, termios.TIOCSWINSZ, size)}")
+        kit.pause(0.3)
+        out.append(f"SIGWINCH that T had received 0.3 s later: {count()}")
+        out.append(f"P's SIGWINCH to T with kill: {call(os.kill, t, signal.SIGWINCH)}")
+        kit.pause(0.3)
+        out.append(f"SIGWINCH that T had received 0.3 s after that: {count()}")
+        out.append(f"P's SIGWINCH to T's group with kill: {call(os.kill, -t, signal.SIGWINCH)}")
+        kit.pause(0.3)
+        out.append(f"SIGWINCH that T had received 0.3 s after that: {count()}")
+    os.close(cmd_w)
+    out.append(f"P's wait for T, P having closed the pipe T reads: {kit.reap(t, 3.0)}")
+    os.close(ans_r), os.close(master)
+    return out
+
+
+def winch_case(setid):
+    def f():
+        if setid and not ROOT:
+            return ["not run here: the top process is not root"]
+        if ROOT and UID == 0:
+            return ["not run here: the top process is root and was given no other user id for P"]
+        place = setid_place() if setid else tempfile.mkdtemp(prefix="refuse-")
+        if place is None:
+            return ["not run here: no directory on a file system that honours set-id bits"]
+        try:
+            os.chmod(place, 0o755)
+            exe = os.path.join(place, "winch")
+            if os.path.exists(WINCH_BUILT):
+                shutil.copy2(WINCH_BUILT, exe)
+            elif not os.path.exists(WINCH_SOURCE):
+                return ["not run here: neither c/winch.c nor a build of it is here"]
+            else:
+                try:
+                    r = subprocess.run(["cc", "-O2", "-o", exe, WINCH_SOURCE], capture_output=True, text=True, timeout=120)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    return [f"not run here: c/winch.c could not be built ({e.__class__.__name__})"]
+                if r.returncode != 0:
+                    return [f"not run here: c/winch.c could not be built ({(r.stderr.strip().splitlines() or ['cc failed'])[0][:200]})"]
+            if setid:
+                os.chown(exe, 0, 0)
+                os.chmod(exe, 0o4755)
+            else:
+                os.chmod(exe, 0o755)
+            rep_r, rep_w = os.pipe()
+            p = os.fork()
+            if p == 0:
+                try:
+                    os.close(rep_r)
+                    if ROOT:
+                        take_ids()
+                    os.write(rep_w, "\n".join(winch_watch(exe)).encode())
+                except Exception as e:
+                    os.write(rep_w, f"\nP: {e.__class__.__name__} {e}".encode())
+                finally:
+                    os._exit(0)
+            os.close(rep_w)
+            text, end = b"", time.monotonic() + 20
+            while time.monotonic() < end and select.select([rep_r], [], [], max(0.0, end - time.monotonic()))[0]:
+                more = os.read(rep_r, 65536)
+                if not more:
+                    break
+                text += more
+            os.close(rep_r)
+            if kit._wait(p, 3.0) is None:
+                kit.end_all([p])                      # not reaped yet: the number is still P's
+                kit._wait(p, 2.0)
+            lines = text.decode().split("\n")
+            tpid = int(lines[0][2:]) if lines and lines[0].startswith("T ") and lines[0][2:].isdigit() else None
+            if tpid and kit.ps_state(tpid) not in ("gone", "Z"):
+                try:
+                    os.kill(tpid, signal.SIGKILL)     # left by a P that did not end it: its number is still T's while it is not reaped
+                except OSError:
+                    pass
+            out = [x for x in lines[1:] if x] or ["P: no report within 20 s"]
+            return [f"the copy T execs: {'set-user-id root, on a file system not mounted nosuid' if setid else 'not set-user-id'}"] + out
+        finally:
+            shutil.rmtree(place, ignore_errors=True)
+    return f
+
+
 def setid_child():
     if not ROOT:
         return ["not run here: the top process is not root"]
@@ -366,4 +531,5 @@ def setid_child():
 runs = sys.argv[1] if len(sys.argv) > 1 else "1"
 sys.argv = [sys.argv[0], runs] + sys.argv[3:]         # the second argument is the user id; case names may follow it
 kit.main("refuse", [("root-same-session", case(True, False)), ("root-other-session", case(True, True)), ("same-user", case(False, False, True)),
-                    ("same-user-no-exec", case(False, False)), ("setid-child", setid_child)])
+                    ("same-user-no-exec", case(False, False)), ("setid-child", setid_child), ("setid-winch", winch_case(True)),
+                    ("same-user-winch", winch_case(False))])

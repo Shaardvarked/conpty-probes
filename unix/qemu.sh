@@ -7,7 +7,8 @@
 # "python-user": the same, each run as nobody (uid 65534) through py/asuser.py. "fourth": the kernel is booted twice:
 # first with the second batch's Linux probes, py/tiocsig_more.py, linux/pidfdstate.c and c/ptyfacts.c, each run as
 # nobody but py/refuse.py, which runs as root as before (output in OUTDIR); then with the same but refuse.py, run as
-# root (output in OUTDIR/as-root, with a kernel.txt of its own).
+# root (output in OUTDIR/as-root, with a kernel.txt of its own). "ending": booted twice too: py/master_end.py as nobody
+# and py/refuse.py as root; then py/master_end.py as root (OUTDIR/as-root).
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
@@ -44,6 +45,7 @@ done
 gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
 gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
+gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/refuse.py's *-winch cases exec a copy of it
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
 SECOND="refuse tty_master master_end"
 AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
@@ -114,6 +116,9 @@ elif [ "$ONLY" = fourth ]; then
         c_lines pidfdstate life exec other
         echo "@120 ptyfacts $RUNS -- /probes/ptyfacts $RUNS"
     } > "$WORK/root-pass.list"
+elif [ "$ONLY" = ending ]; then
+    { python_lines 900 user master_end; python_lines 300 refuse; } > "$WORK/root/run.list"
+    python_lines 900 master_end > "$WORK/root-pass.list"
 elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
 elif [ "$ONLY" = tiocsig ]; then
@@ -159,7 +164,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     echo "qemu exit: $rc" >> "$1/kernel.txt"
 }
 case $ONLY in
-    fourth|python-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    fourth|python-user|ending) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
     facts-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     *) WHOM="root" ;;
 esac
@@ -168,7 +173,7 @@ cp "$OUT/kernel.txt" "$OUT/as-root/kernel.txt"            # the kernel and the b
 boot "$OUT" "$WHOM"
 ok=0
 grep -q "^== end of list" "$OUT/results.txt" || ok=1
-if [ "$ONLY" = fourth ]; then
+if [ "$ONLY" = fourth ] || [ "$ONLY" = ending ]; then
     cp "$WORK/root-pass.list" "$WORK/root/run.list"
     boot "$OUT/as-root" root
     grep -q "^== end of list" "$OUT/as-root/results.txt" || ok=1
