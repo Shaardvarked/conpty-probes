@@ -39,8 +39,8 @@ mkdir -p "$OUT" "$WORK/root/probes" "$WORK/k"
 
 ARCH=$(uname -m)                    # the guest is this machine's architecture: x86_64, or aarch64 on an arm64 runner
 case $ARCH in
-    x86_64) DEB=amd64; QEMU=qemu-system-x86_64; MACHINE="accel=kvm:tcg"; CONSOLE=ttyS0 ;;
-    aarch64) DEB=arm64; QEMU=qemu-system-aarch64; MACHINE="virt,gic-version=max,accel=kvm:tcg"; CONSOLE=ttyAMA0 ;;
+    x86_64) DEB=amd64; QEMU=qemu-system-x86_64; MACHINE="accel=kvm:tcg"; CONSOLE=ttyS0; CPU=max ;;
+    aarch64) DEB=arm64; QEMU=qemu-system-aarch64; MACHINE="virt,gic-version=3,accel=kvm:tcg"; CONSOLE=ttyAMA0; CPU=cortex-a72 ;;   # 5.4 hung with max
     *) echo "no guest for $ARCH" > "$OUT/notes.txt"; exit 1 ;;
 esac
 LIMIT=${QEMU_LIMIT:-3300}           # seconds a boot may take
@@ -279,6 +279,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     echo "runs as root: yes" >> "$1/kernel.txt"
     echo "probes run as: $2" >> "$1/kernel.txt"
     "$QEMU" --version | head -1 >> "$1/kernel.txt"
+    echo "machine: $MACHINE; cpu: $CPU" >> "$1/kernel.txt"
     rc=0
     if [ "$ARCH" = aarch64 ]; then         # one UART on the virt machine: the results go to a virtio console (/dev/hvc0)
         set -- "$1" "$2" -nic none -serial "file:$1/console.txt" -device virtio-serial-pci \
@@ -288,7 +289,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     fi
     dir=$1
     shift 2
-    timeout "$LIMIT" "$QEMU" -machine "$MACHINE" -cpu max -smp 2 -m 2048 -display none -no-reboot \
+    timeout "$LIMIT" "$QEMU" -machine "$MACHINE" -cpu "$CPU" -smp 2 -m 2048 -display none -no-reboot \
         -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "console=$CONSOLE quiet panic=-1" "$@" || rc=$?
     set -- "$dir"
     echo "qemu exit: $rc" >> "$dir/kernel.txt"
