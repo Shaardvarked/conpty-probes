@@ -52,6 +52,7 @@ dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './
 KERNEL=$(ls "$WORK"/k/boot/vmlinuz-*)
 
 gcc -static -O2 -o "$WORK/root/init" "$HERE/linux/init.c"
+if [ "$ARCH" = aarch64 ]; then echo /dev/hvc0 > "$WORK/root/results.dev"; fi      # see init.c
 for p in hup oldpgrp lastslave leader pidfdgrp leaderexit pidfdstate pidfdtrace; do
     gcc -static -O2 -o "$WORK/root/probes/$p" "$HERE/linux/$p.c"
 done

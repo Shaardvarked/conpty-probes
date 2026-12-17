@@ -47,8 +47,15 @@ int main(void)
 	mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
 	mkdir("/dev/pts", 0755);
 	mount("devpts", "/dev/pts", "devpts", 0, "mode=620,ptmxmode=666");
-	int fd = open("/dev/ttyS1", O_WRONLY | O_NOCTTY);
-	if (fd < 0) fd = open("/dev/hvc0", O_WRONLY | O_NOCTTY);   /* aarch64's virt machine: a virtio console */
+	/* the results go to the second serial port, or to the device named in /results.dev (aarch64's virt machine has
+	 * one UART: there qemu.sh names a virtio console, /dev/hvc0, since the 8250 driver's ttyS1 has no UART behind it) */
+	char dev[64] = "/dev/ttyS1";
+	FILE *named = fopen("/results.dev", "re");
+	if (named) {
+		if (fgets(dev, sizeof dev, named)) dev[strcspn(dev, "\n")] = 0;
+		fclose(named);
+	}
+	int fd = open(dev, O_WRONLY | O_NOCTTY);
 	if (fd < 0) fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
 		struct termios t;
