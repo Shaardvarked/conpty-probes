@@ -2,13 +2,17 @@
  * headers give them, and what a new pair is like.
  * usage: ptyfacts RUNS
  *
- * numbers  values from the system's headers: open and descriptor flags, terminal requests, wait flags, sizes of
- *          types, and, where the system has kqueue, its filters, flags and the layout of struct kevent. "not
- *          defined" is a name the headers do not define.
+ * numbers  values from the headers the program was built with: open and descriptor flags, terminal requests, wait
+ *          flags, sizes of types, and, where the system has kqueue, its filters, flags and the layout of struct
+ *          kevent. "not defined" is a name those headers do not define. They are the headers of the machine that
+ *          built the program: for a kernel booted in QEMU, those of the runner that built its initramfs, and on
+ *          macOS those of the SDK the compiler used (both are named in the machine's own files).
  * pair     posix_openpt with and without O_CLOEXEC, grantpt, unlockpt, ptsname, and an open of the slave with
  *          O_NOCTTY and O_CLOEXEC; fcntl(F_DUPFD_CLOEXEC) on the master; the new slave's terminal settings (the four
  *          flag words in hexadecimal and the names of the flags that are set, the control characters, the speeds)
- *          and its window size; whether tcgetattr on the master gives the same settings.
+ *          and its window size; whether tcgetattr on the master gives the same settings and speeds. The speeds,
+ *          and the speed bits of c_cflag, are what the C library makes of the kernel's; Linux's C libraries differ
+ *          there.
  * erase    the terminal as it is made (canonical mode, ECHO set): the top process writes five bytes to the master,
  *          the two bytes of the letter e with an acute accent in UTF-8 (c3 a9), the terminal's erase character, the
  *          letter x and a newline; what the slave then reads, and what the master reads back as the echo, in
@@ -310,11 +314,11 @@ static void pair(int run)
 	char name[128] = "";
 	int m = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), e = errno;
 	item("posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC): %s", m < 0 ? en(e) : "opens");
-	if (m >= 0) item("that master's close-on-exec flag: %s", cloexec(m));
+	if (m >= 0) item("the close-on-exec flag of the master opened with O_CLOEXEC: %s", cloexec(m));
 	int m2 = posix_openpt(O_RDWR | O_NOCTTY);
 	e = errno;
 	item("posix_openpt(O_RDWR | O_NOCTTY): %s", m2 < 0 ? en(e) : "opens");
-	if (m2 >= 0) item("that master's close-on-exec flag: %s", cloexec(m2));
+	if (m2 >= 0) item("the close-on-exec flag of the master opened without O_CLOEXEC: %s", cloexec(m2));
 	if (m < 0) { m = m2; m2 = -1; }
 	if (m2 >= 0) close(m2);
 	if (m < 0) { finish("pair", run); item("not run here: no master could be opened"); finish("erase", run); return; }
@@ -369,7 +373,8 @@ static void pair(int run)
 	}
 	if (tcgetattr(m, &tm) != 0) item("tcgetattr on the master: %s", en(errno));
 	else item("tcgetattr on the master: gives %s", tm.c_iflag == t.c_iflag && tm.c_oflag == t.c_oflag && tm.c_cflag == t.c_cflag && tm.c_lflag == t.c_lflag &&
-	          !memcmp(tm.c_cc, t.c_cc, sizeof t.c_cc) ? "the slave's settings" : "other settings than the slave's");
+	          !memcmp(tm.c_cc, t.c_cc, sizeof t.c_cc) && cfgetispeed(&tm) == cfgetispeed(&t) && cfgetospeed(&tm) == cfgetospeed(&t) ?
+	          "the slave's settings and speeds" : "other settings or speeds than the slave's");
 	if (ioctl(s, TIOCGWINSZ, &ws) != 0) item("TIOCGWINSZ on the slave: %s", en(errno));
 	else item("the new slave's window size, rows, columns, x pixels, y pixels: %u, %u, %u, %u", ws.ws_row, ws.ws_col, ws.ws_xpixel, ws.ws_ypixel);
 	finish("pair", run);

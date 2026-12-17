@@ -19,9 +19,10 @@ stop-detach-zero    the same, passing no signal
 stop-kill           P sends SIGKILL to the stopped T, looks 0.3 s later, and then calls PT_DETACH passing SIGUSR1
 
 attach         T does not trace itself. P has an exit watch on T from before D starts. D, another child of P, calls
-               PT_ATTACH on T and later PT_CONTINUE; T then exits 7; D waits for it 0.5 s later and stays; P looks
-               at its watch and waits for T; then D is told to end, and P looks again. D is darwin/attach.c, whose
-               path the environment gives in PROBE_ATTACH; the case is not run without it.
+               PT_ATTACH on T and later PT_CONTINUE; T then exits 7; P looks at its watch (for up to 0.5 s) and
+               waits for T; then D waits for T and stays; P looks again; then D is told to end, and P looks again.
+               D is darwin/attach.c, whose path the environment gives in PROBE_ATTACH; the case is not run without
+               it.
 """
 import ctypes
 import os
@@ -71,6 +72,17 @@ def watcher(log, target):
                 log.put("W", "NOTE_EXIT")
                 os._exit(0)
     os._exit(0)
+
+
+def kill_ours(*pids):
+    """SIGKILL to the processes named that are still in this process's group, and to no other: a number that was a
+    process of the case may be another's by now (T, W and D never leave the group)."""
+    for pid in pids:
+        try:
+            if os.getpgid(pid) == os.getpgrp():
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def wait_stop(pid, timeout=3.0):
@@ -132,7 +144,7 @@ def case(trace, do_exec=None):
         at = next((ts for ts, who, x in records if who == "W" and x == note), None)
         when = "none" if at is None else ("before P's wait for the exit" if at < waited else "after P's wait for the exit")
         out.append(f"the watcher's {note}: {when}")
-    kit.end_all([t, w])
+    kill_ours(t, w)
     for p in (t, w):
         try:
             os.waitpid(p, 0)
@@ -199,7 +211,7 @@ def stop_case(passing, kill):
                 out.append(f"a second SIGUSR1: P's wait {wait_now(t)}, T's handler {'ran' if m > n else 'did not run'}")
             return out
         finally:
-            kit.end_all([t])
+            kill_ours(t)
             kit._wait(t, 2.0)
             log.close()
     return f
@@ -249,11 +261,14 @@ def attach():
         out.append(f"D's PT_CONTINUE: {line('continue')}")
         t_go.open()
         note = kq.control(None, 1, 0.5)
-        out += [f"P's exit watch 0.5 s after T's exit: {'the note' if note else 'no note'}", f"P's wait then: {wait_now(t)}"]
+        out += [f"P's exit watch within 0.5 s of T's exit: {'the note' if note else 'no note'}", f"P's wait then: {wait_now(t)}"]
         d.stdin.write(b"wait\n")
         out.append(f"D's wait: {line('lastwait')}")
-        note = note or kq.control(None, 1, 1.0)
-        out.append(f"P's exit watch after D's wait, D still there: {'the note' if note else 'no note within 1 s'}")
+        if note:
+            out.append("P's exit watch after D's wait, D still there: it had given the note before")
+        else:
+            note = kq.control(None, 1, 1.0)
+            out.append(f"P's exit watch after D's wait, D still there: {'the note' if note else 'no note within 1 s'}")
         out.append(f"P's wait for T after D's wait, D still there: {settled()}")
         d.stdin.write(b"end\n")
         out.append(f"D is told to end: {kit._wait(d.pid, 3.0) or 'not ended 3 s later'}")
@@ -263,7 +278,7 @@ def attach():
         return out
     finally:
         kq.close()
-        kit.end_all([t, d.pid])
+        kill_ours(t, d.pid)
         kit._wait(d.pid, 2.0)
         kit._wait(t, 1.0)
         d.stdin.close(), d.stdout.close()

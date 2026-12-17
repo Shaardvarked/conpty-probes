@@ -3,8 +3,8 @@
 
   python3 -I master_end.py RUNS [case ...]
 
-The top process holds the master of a pty, non-blocking, and looks at it with poll (for POLLIN and POLLOUT, zero
-timeout) and one read of up to 16 bytes at each step. D counts SIGHUP and SIGCONT and does what the top process
+The top process holds the master of a pty, non-blocking, and looks at it at each step with two polls of zero
+timeout, one for POLLIN alone and one for POLLOUT alone, and one read of up to 16 bytes. D counts SIGHUP and SIGCONT and does what the top process
 tells it, one thing at a time: write the 5 bytes "late!" on its slave descriptor; close that descriptor; open
 /dev/tty (a blocking open, O_NOCTTY) and write the 5 bytes "back!" there; close that; exit. No newline is written,
 so the terminal adds no byte of its own. A step that D has not answered after 3 s is given as "has not returned
@@ -15,21 +15,26 @@ leader-exits        L leads a session with the slave as its controlling terminal
                     descriptor. L exits (by _exit) and is reaped; 0.3 s later D writes; then D closes its
                     descriptor; then D opens /dev/tty; then D exits.
 leader-exits-top-holds
-                    the same, but the top process keeps a slave descriptor of its own (non-blocking) and writes 1
-                    byte on it after D's write.
+                    the same, but the top process holds a slave descriptor of its own, opened by the slave's name
+                    (O_NOCTTY, O_NONBLOCK) after L and D had theirs, and writes 1 byte on it after D's write.
 leader-stays        L leads the session and holds no slave descriptor after the set-up. C is L's child and leads
                     the terminal's foreground group; D is C's child in that group; both hold the slave. C exits and
                     L reaps it; D writes; D closes its descriptor, the slave's last, while L lives; D opens
                     /dev/tty, writes there and closes it; then L exits and is reaped; D opens /dev/tty again; then
                     D exits. No process of the session has opened /dev/tty before D does.
 leader-stays-devtty-once
-                    the same, but in the set-up L opens /dev/tty once and closes it again.
+                    the same, but in the set-up, after C was made, L opens /dev/tty once and closes it again.
 leader-stays-devtty-held
-                    the same, but L keeps that /dev/tty descriptor until its exit.
+                    the same, but L keeps that /dev/tty descriptor until its exit. L opens it after C was made, so
+                    neither C nor D holds a copy of it.
 no-session          no process has the slave as its controlling terminal. The top process holds the slave too,
                     writes 1 byte on it and closes it, the slave's last descriptor. Then H, a child of the top
                     process that holds neither side, opens the slave by its name (O_NOCTTY, O_NONBLOCK), writes the
                     5 bytes "again" there, and closes it when told.
+
+The five cases with a session end the same way: once D has ended (and in leader-exits-top-holds the top process has
+closed its own slave descriptor), no process holds the slave, and H opens it by its name and writes "again" there,
+as in no-session.
 """
 import os
 import select
@@ -108,8 +113,61 @@ class Told:
                 pass
 
 
+def poll_for(fd, events):
+    """poll with a zero timeout for the events named, on one descriptor: the bits it returned, by name."""
+    try:
+        p = select.poll()
+        p.register(fd, events)
+        got = p.poll(0)
+    except OSError as e:
+        return kit.en(e.errno)
+    if not got:
+        return "nothing"
+    ev = got[0][1]
+    rest = ev & ~sum(v for _, v in kit.POLL_BITS)
+    return "|".join([n for n, v in kit.POLL_BITS if ev & v] + ([f"{rest:#x}"] if rest else []))
+
+
 def look(master, when):
-    return [f"the master's poll {when}: {kit.poll_text(master)}", f"the master's read {when}: {kit.read_text(master)}"]
+    return [f"the master's poll for POLLIN {when}: {poll_for(master, select.POLLIN)}", f"the master's poll for POLLOUT {when}: {poll_for(master, select.POLLOUT)}",
+            f"the master's read {when}: {kit.read_text(master)}"]
+
+
+def late_open(master, name):
+    """H, a child of the top process that holds neither side and is in no session of the pair, opens the slave by its
+    name and writes "again" there; what the master shows then and after H's close."""
+    h = Told()
+    held = {}
+
+    def again():
+        held["fd"] = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        return f"opens, and the write of 5 bytes there {kit.write_text(held['fd'], b'again')}"
+    hpid = os.fork()
+    if hpid == 0:
+        try:
+            os.close(master)
+            h.serve({"p": lambda: "ready", "o": again, "c": lambda: kit.ok(os.close, held.pop("fd")) if "fd" in held else "not open"})
+        finally:
+            os._exit(0)
+    h.teller()
+    try:
+        if h.ask("p", 8.0) != "ready":
+            return ["H: did not get ready"]
+        answer = h.ask("o")
+        items = [f"H's open of the slave by its name then: {answer}"]
+        kit.pause(0.1)
+        items += look(master, "after H's open and write")
+        if answer.startswith("opens"):
+            items.append(f"H's close of that descriptor: {h.ask('c')}")
+            kit.pause(0.1)
+            items += look(master, "after H's close")
+        return items
+    finally:
+        h.leave()
+        if kit._wait(hpid, 3.0) is None:
+            kit.end_all([hpid])                       # not reaped yet: the number is still H's
+            kit._wait(hpid, 2.0)
+        h.done()
 
 
 def d_actions(slave):
@@ -158,6 +216,7 @@ class D:
 
 def leader_exits(top_holds):
     master, slave = os.openpty()
+    name = os.ttyname(slave)
     kit.nonblocking(master)
     sig_d = kit.Signals()
     told = Told()
@@ -176,15 +235,17 @@ def leader_exits(top_holds):
         finally:
             os._exit(0)
     told.teller()
-    if top_holds:
-        kit.nonblocking(slave)
-    else:
-        os.close(slave)
+    os.close(slave)
+    own = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK) if top_holds else None      # its own open file, not L's and D's
     dpid = told.ask("p", 8.0)
     if not dpid.isdigit():
         kit.end_all([lpid])
         kit.reap(lpid, 2.0)
-        os.close(master)
+        for fd in (master, own):
+            if fd is not None:
+                os.close(fd)
+        told.done()
+        sig_d.close()
         return ["the processes did not get ready"]
     d = D(told, int(dpid), master)
     items = look(master, "before L's exit")
@@ -195,15 +256,16 @@ def leader_exits(top_holds):
     items += look(master, "0.3 s after L's exit")
     items += d.step("w", "D's write of 5 bytes on its slave descriptor after L's exit", "after D's write")
     if top_holds:
-        items.append(f"the top process's write of 1 byte on its own slave descriptor: {kit.write_text(slave, b'x')}")
+        items.append(f"the top process's write of 1 byte on its own slave descriptor: {kit.write_text(own, b'x')}")
         items += look(master, "after the top process's write")
     items += d.step("c", "D's close of its slave descriptor", "after D's close of its slave descriptor")
     items += d.devtty("after L's exit")
     items.append(d.end())
     items += look(master, "after D's end")
     if top_holds:
-        os.close(slave)
+        os.close(own)
         items += look(master, "after the top process closed its slave descriptor")
+    items += late_open(master, name)
     sig_d.close()
     os.close(master)
     return items
@@ -211,6 +273,7 @@ def leader_exits(top_holds):
 
 def leader_stays(devtty):
     master, slave = os.openpty()
+    name = os.ttyname(slave)
     kit.nonblocking(master)
     sig_d = kit.Signals()
     el, c, told = Told(), Told(), Told()
@@ -222,14 +285,6 @@ def leader_stays(devtty):
             kit.unwatched()
             signal.signal(signal.SIGTTOU, signal.SIG_IGN)
             opened = "not made"
-            if devtty:
-                try:
-                    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
-                    opened = "opens"
-                    if devtty == "once":
-                        os.close(fd)
-                except OSError as e:
-                    opened = kit.en(e.errno)
             go = kit.Gate()
             cpid = os.fork()
             if cpid == 0:
@@ -243,6 +298,14 @@ def leader_stays(devtty):
                 told.others()
                 os.close(slave)
                 c.serve({})
+            if devtty:                                 # after C's fork: no other process has a copy of this descriptor
+                try:
+                    fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+                    opened = "opens"
+                    if devtty == "once":
+                        os.close(fd)
+                except OSError as e:
+                    opened = kit.en(e.errno)
             os.setpgid(cpid, cpid)
             os.tcsetpgrp(slave, cpid)
             os.close(slave)
@@ -260,6 +323,9 @@ def leader_stays(devtty):
         kit.end_all([lpid])
         kit.reap(lpid, 2.0)
         os.close(master)
+        for t in (el, c, told):
+            t.done()
+        sig_d.close()
         return ["the processes did not get ready"]
     d = D(told, int(dpid), master)
     items = [f"L's open of /dev/tty in the set-up: {opened}"] if devtty else []
@@ -270,7 +336,9 @@ def leader_stays(devtty):
     items.append(f"handlers that ran in D from C's exit to 0.3 s after it: {sig_d.take()}")
     items += look(master, "0.3 s after C's exit")
     items += d.step("w", "D's write of 5 bytes on its slave descriptor after C's exit", "after D's write")
-    items += d.step("c", "D's close of its slave descriptor, the last descriptor of the slave that any process holds, L alive", "after that close")
+    last = ("D's close of its slave descriptor, the last one opened on the slave itself, L alive and holding its /dev/tty descriptor" if devtty == "held" else
+            "D's close of its slave descriptor, the last descriptor of the slave that any process holds, L alive")
+    items += d.step("c", last, "after that close")
     items += look(master, "after that close, a second time")
     items += d.devtty("while L lives")
     el.leave()
@@ -280,6 +348,8 @@ def leader_stays(devtty):
     items += look(master, "0.3 s after L's exit")
     items += d.devtty("after L's exit")
     items.append(d.end())
+    items += look(master, "after D's end")
+    items += late_open(master, name)
     for t in (el, c):
         t.done()
     sig_d.close()
@@ -292,45 +362,12 @@ def no_session():
     kit.nonblocking(master)
     kit.nonblocking(slave)
     name = os.ttyname(slave)
-    h = Told()
-    held = {}
-
-    def again():
-        held["fd"] = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        return f"opens, and the write of 5 bytes there {kit.write_text(held['fd'], b'again')}"
-    hpid = os.fork()
-    if hpid == 0:
-        try:
-            os.close(master)
-            os.close(slave)
-            h.serve({"p": lambda: "ready", "o": again, "c": lambda: kit.ok(os.close, held.pop("fd")) if "fd" in held else "not open"})
-        finally:
-            os._exit(0)
-    h.teller()
-    if h.ask("p", 8.0) != "ready":
-        kit.end_all([hpid])
-        kit.reap(hpid, 2.0)
-        os.close(slave)
-        os.close(master)
-        return ["the processes did not get ready"]
     items = [f"the top process's write of 1 byte on the slave: {kit.write_text(slave, b'x')}"]
     items += look(master, "after that write")
     os.close(slave)
     items += look(master, "after the slave's last close")
     items += look(master, "after the slave's last close, a second time")
-    answer = h.ask("o")
-    items.append(f"H's open of the slave by its name then: {answer}")
-    kit.pause(0.1)
-    items += look(master, "after H's open and write")
-    if answer.startswith("opens"):
-        items.append(f"H's close of that descriptor: {h.ask('c')}")
-        kit.pause(0.1)
-        items += look(master, "after H's close")
-    h.leave()
-    if answer == LATE:
-        kit.end_all([hpid])
-    kit.reap(hpid, 3.0)
-    h.done()
+    items += late_open(master, name)
     os.close(master)
     return items
 

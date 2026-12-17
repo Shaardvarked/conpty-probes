@@ -59,6 +59,8 @@ def event(kq, timeout):
     e = ev[0]
     if NOTE_EXITSTATUS and e.fflags & NOTE_EXITSTATUS:
         data = "a wait status, " + kit.status(e.data)
+    elif not DARWIN and e.fflags & EXIT:
+        data = kit.status(e.data)                    # the BSDs give the wait status with NOTE_EXIT itself: 0 is "exited 0"
     else:
         data = "0" if e.data == 0 else kit.status(e.data)
     return e, f"{notes(e.fflags)}, data {data}"

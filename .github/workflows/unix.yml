@@ -23,7 +23,7 @@ on:
         type: string
         default: "none"
       probes:
-        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), python for the first batch's Python probes alone, second for the second batch alone, tiocsig for py/tiocsig_more.py alone (python, second and tiocsig also in the qemu jobs), followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs)"
+        description: "all, pidreuse, sessid or sidreuse for that probe alone (sessid also in the qemu jobs), python for the first batch's Python probes alone, second for the second batch alone, tiocsig for py/tiocsig_more.py alone (python, second and tiocsig also in the qemu jobs), followup for its added cases, third for the third batch, or both for the second and third in one job (native and bsd jobs); fourth for the second batch, tiocsig_more, ptyfacts and (Linux) pidfdstate as a user that is not root and then again as root into out/as-root (every job), python-user for the first batch's Python probes as a user that is not root (every job)"
         type: string
         default: "all"
 
@@ -64,7 +64,7 @@ jobs:
           assert 1 <= runs <= 20, runs
           print(f"runs={runs}")
           probes = os.environ["PROBES"].strip() or "all"
-          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both"), probes
+          assert probes in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth", "python-user"), probes
           print(f"probes={probes}")
           PY
 

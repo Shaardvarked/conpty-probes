@@ -6,10 +6,15 @@
 The top process holds the master. A child leads a session with the slave as its controlling terminal.
 
 master-last-close   the child writes 2 bytes, which the top process does not read, and exits; it held the only slave
-                    descriptor. What a read watch on the master gives, what poll gives, and what reads give.
+                    descriptor. What a read watch on the master gives, what poll gives, and what reads give, once the
+                    child can be reaped. Where its exit waits for the 2 bytes to be read (the child cannot be reaped
+                    3 s after it was let go), the watch and the polls are looked at while it waits, the master is
+                    read once, and the child is waited for again (3 s) before the rest.
 slave-leader-exit   the top process also holds a slave descriptor and watches it (a read watch, and a vnode watch for
                     NOTE_REVOKE and the like); the child exits with the master open.
 slave-master-close  the same watches; the child ignores SIGHUP and lives; the top process closes the master.
+
+poll is called with a zero timeout twice on a descriptor: once for POLLIN alone, once for POLLOUT alone.
 """
 import fcntl
 import os
@@ -55,11 +60,15 @@ def events(kq, timeout):
     return " | ".join(out) or "no event"
 
 
-def poll(fd):
+def poll_for(fd, events):
     p = select.poll()
-    p.register(fd, select.POLLIN | select.POLLPRI | select.POLLOUT)
+    p.register(fd, events)
     got = p.poll(0)
     return names(got[0][1], POLL) if got else "nothing"
+
+
+def polls(fd, what, when):
+    return [f"poll on {what} for POLLIN{when}: {poll_for(fd, select.POLLIN)}", f"poll on {what} for POLLOUT{when}: {poll_for(fd, select.POLLOUT)}"]
 
 
 def reads(fd, n=3):
@@ -100,10 +109,28 @@ def master_last_close():
     kit.nonblocking(master)
     kq = select.kqueue()
     out = [f"read watch on the master: {add(kq, master, select.KQ_FILTER_READ)}", f"the watch before the exit: {events(kq, 0.3)}"]
+    t0 = time.monotonic()
     go.open()
-    how, took = kit.timed_reap(pid)
-    out += [f"the child: {how}", f"its exit took: {took}", f"the watch after the exit: {events(kq, 0.5)}", f"poll on the master: {poll(master)}",
-            f"reads of the master: {reads(master)}"]
+    how = kit._wait(pid, 3.0)
+    if how is not None:
+        out.append(f"the child's exit: {how}, in {time.monotonic() - t0:.3f} s")
+    else:
+        out.append("the child's exit: cannot be reaped 3 s after it was let go")
+        out.append(f"the watch while the exit waits: {events(kq, 0.3)}")
+        out += polls(master, "the master", " while the exit waits")
+        out.append(f"one read of the master while the exit waits: {reads(master, 1)}")
+        t1 = time.monotonic()
+        how = kit._wait(pid, 3.0)
+        out.append(f"the child after that read: {how}, in {time.monotonic() - t1:.3f} s" if how else "the child after that read: cannot be reaped 3 s later")
+        if how is None:
+            kit.end_all([pid])                        # not reaped yet: the number is still the child's
+            kit._wait(pid, 2.0)
+            out.append("the rest: not asked, the child did not end")
+            kq.close()
+            os.close(master)
+            return out
+    out += [f"the watch after the child's end: {events(kq, 0.5)}"] + polls(master, "the master", " after the child's end")
+    out.append(f"reads of the master after the child's end: {reads(master)}")
     kq.close()
     os.close(master)
     return out
@@ -123,7 +150,7 @@ def slave_case(close_master):
     else:
         go.open()
         out += [f"the leader: {kit.reap(pid)}", f"the watches after the leader's exit: {events(kq, 0.6)}"]
-    out += [f"poll on the slave: {poll(slave)}", f"reads of the slave: {reads(slave, 2)}"]
+    out += polls(slave, "the slave", "") + [f"reads of the slave: {reads(slave, 2)}"]
     if close_master:
         go.open()
         out.append(f"the leader, told to exit: {kit.reap(pid)}")

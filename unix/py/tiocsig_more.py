@@ -11,15 +11,20 @@ SIGINFO, unless a case says otherwise. "recorded" names the signals the three re
 TIOCSIG's number is each system's own; OpenBSD's takes a pointer to the signal's number, the others the number.
 
 each-signal     TIOCSIG with each of those signals, one after the other; then with the number 0 and with a number
-                above every signal's (the system's NSIG); then with SIGKILL, and what L's wait gives for F.
+                above every signal's (the system's NSIG); then with SIGKILL, and what L's wait gives for F and B
+                (no "recorded" for SIGKILL, which no handler sees).
 tstp-default    F has put SIGTSTP back to its default. TIOCSIG SIGTSTP; what L's waitpid for F with WUNTRACED and
                 WNOHANG gives 0.3 s later; then the top process sends F SIGCONT with kill.
 isig-clear      F has cleared ISIG in the terminal's settings. TIOCSIG SIGINT.
-no-foreground   the top process kills F (SIGKILL, with kill) and L reaps it: the foreground group has no member.
-                tcgetpgrp on the master; TIOCSIG SIGINT.
+no-foreground   the top process kills F (SIGKILL, with kill) and L reaps it (waited for up to 3 s): the foreground
+                group has no member. tcgetpgrp on the master; TIOCSIG SIGINT, SIGQUIT and SIGTSTP; then kill to
+                the group tcgetpgrp named (kill with its number negated), with SIGTERM, SIGHUP and SIGINT.
 leader-exited   L exits and the top process reaps it; F and B live and hold the slave. 0.3 s later tcgetpgrp on
-                the master and TIOCSIG SIGINT.
-nobody          L, F and B exit, so no process holds the slave. 0.3 s later TIOCSIG SIGINT.
+                the master, TIOCSIG SIGINT, and kill with SIGTERM to the group tcgetpgrp named.
+nobody          L, F and B exit, so no process holds the slave. 0.3 s later tcgetpgrp on the master, TIOCSIG SIGINT
+                (no "recorded": nobody is there to record), and kill with SIGTERM to the group tcgetpgrp named.
+
+kill to the group is not asked where tcgetpgrp gave no positive number, or gave this process's own group.
 """
 import fcntl
 import os
@@ -70,7 +75,7 @@ class Session:
         while time.monotonic() < end and sum(1 for _, _, x in self.log.read(0.02) if x == "ready") < 3:
             pass
         self.pid = {w: int(x[4:]) for _, w, x in self.log.read(0) if x.startswith("pid ")}
-        self.there = dict(self.pid)                  # the processes not yet known to be gone: the end signals these alone
+        self.there = {"L": self.leader, **self.pid}  # the processes not yet known to be gone: the end signals these alone
         if len(self.pid) < 3:
             self.end()
             raise RuntimeError("the session's three processes did not start")
@@ -174,12 +179,28 @@ class Session:
         return text
 
     def group(self):
-        """tcgetpgrp on the master, as whose group it is."""
+        """tcgetpgrp on the master, as whose group it is; the number is kept for kill_group."""
+        self.number = None
         try:
             g = os.tcgetpgrp(self.master)
         except OSError as e:
             return kit.en(e.errno)
+        self.number = g
         return {self.pid["L"]: "L's group", self.pid["F"]: "F's group", self.pid["B"]: "B's group"}.get(g, f"the number {g}")
+
+    def kill_group(self, sig, record=True):
+        """kill(-g, sig) for the group number the last tcgetpgrp gave, and what was recorded in the 0.3 s after it."""
+        g = getattr(self, "number", None)
+        if g is None or g <= 1 or g == os.getpgrp():
+            return f"not asked, tcgetpgrp gave {g if g is not None else 'no number'}"
+        t0 = time.monotonic()
+        try:
+            os.kill(-g, sig)
+            r = "ok"
+        except OSError as e:
+            r = kit.en(e.errno)
+        kit.pause(0.3)
+        return f"{r}, recorded: {kit.got(self.log.read(0.05), since=t0)}" if record else r
 
     def gone(self, who, timeout=2.0):
         """Waits until a process that is not the top process's child is there no more."""
@@ -232,8 +253,8 @@ def each_signal(s):
     r, who = s.send(signal.NSIG)
     out.append(f"TIOCSIG with a number above every signal's: {r}, recorded: {who}")
     t0 = time.monotonic()
-    r, who = s.send(signal.SIGKILL)
-    out.append(f"TIOCSIG SIGKILL: {r}, recorded: {who}")
+    r, _ = s.send(signal.SIGKILL)
+    out.append(f"TIOCSIG SIGKILL: {r}")
     out.append(f"F after TIOCSIG SIGKILL, as L's wait gives it: {s.reaped('F', t0)}")
     out.append(f"B after it: {s.reaped('B', t0)}")
     return out
@@ -261,11 +282,16 @@ def isig_clear(s):
 def no_foreground(s):
     t0 = time.monotonic()
     out = [f"the top process's SIGKILL to F: {kit.attempt(os.kill, s.pid['F'], signal.SIGKILL)}"]
-    kit.pause(0.3)
+    end = time.monotonic() + 3
+    while s.reaped("F", t0) == "L has reaped nothing" and time.monotonic() < end:
+        pass
     out.append(f"F, as L's wait gives it: {s.reaped('F', t0)}")
     out.append(f"tcgetpgrp on the master: {s.group()}")
-    r, who = s.send(signal.SIGINT)
-    out.append(f"TIOCSIG SIGINT: {r}, recorded: {who}")
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTSTP):
+        r, who = s.send(sig)
+        out.append(f"TIOCSIG {kit.NAMES[int(sig)]}: {r}, recorded: {who}")
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        out.append(f"kill to that group with {kit.NAMES[int(sig)]}: {s.kill_group(sig)}")
     return out
 
 
@@ -278,6 +304,7 @@ def leader_exited(s):
     out.append(f"tcgetpgrp on the master: {s.group()}")
     r, who = s.send(signal.SIGINT)
     out.append(f"TIOCSIG SIGINT: {r}, recorded: {who}")
+    out.append(f"kill to that group with SIGTERM: {s.kill_group(signal.SIGTERM)}")
     return out
 
 
@@ -287,8 +314,10 @@ def nobody(s):
     out = [f"L: {s.reap_leader()}"]
     out.append("F and B: " + ("gone" if s.gone("F") and s.gone("B") else "still there 2 s later"))
     kit.pause(0.3)
-    r, who = s.send(signal.SIGINT)
-    out.append(f"TIOCSIG SIGINT: {r}, recorded: {who}")
+    out.append(f"tcgetpgrp on the master: {s.group()}")
+    r, _ = s.send(signal.SIGINT)
+    out.append(f"TIOCSIG SIGINT: {r}")
+    out.append(f"kill to that group with SIGTERM: {s.kill_group(signal.SIGTERM, record=False)}")
     return out
 
 

@@ -2,7 +2,8 @@
  * waitid while the tracer has not yet asked for the child's stop and, later, for the child's end.
  * usage: pidfdtrace CASE RUN        CASE: traceme, attached, tracer-ends
  *
- * O is the owner, the top process, and C's parent. O opens a pidfd for C before any tracing. C counts SIGUSR2.
+ * O is the owner, the top process, and C's parent. O opens a pidfd for C once C is ready: in traceme after C's
+ * PTRACE_TRACEME, in the other two before any tracing. C counts SIGUSR2.
  * O's calls at each step, in the order of the items: C as /proc shows it; poll of the pidfd for POLLIN; waitid on
  * the pidfd and waitid on C's number, each with WEXITED, WSTOPPED, WNOHANG and WNOWAIT, which reap nothing.
  *
@@ -15,7 +16,10 @@
  *              waits for it and lets C run with the signal. O sends C SIGKILL and makes its calls while D has not
  *              waited for C; D then waits for C, and O makes its calls again and reaps C through the pidfd.
  * tracer-ends  the same up to O's calls after its SIGKILL of C. Then O kills D (SIGKILL) and reaps it, D never
- *              having waited for C, and makes its calls on C again. */
+ *              having waited for C, and makes its calls on C again.
+ *
+ * At the end O sends SIGKILL to its children that it has not reaped, and to no other process: a reaped child's
+ * number may be another process's by then. */
 #include "common.h"
 #include <sys/ptrace.h>
 #ifndef P_PIDFD
@@ -100,6 +104,19 @@ static pid_t start_c(int traceme)
 	}
 	track(C);
 	return C;
+}
+
+/* the children of O's that have not been reaped: waitid with WNOWAIT reaps nothing, and gives ECHILD for a number
+ * that is no longer a child of O's (a zombie is still one) */
+static void cleanup_ours(pid_t *pids, int n)
+{
+	pid_t keep[4];
+	int k = 0;
+	for (int i = 0; i < n && k < 4; i++) {
+		siginfo_t si;
+		if (pids[i] > 1 && waitid(P_PID, (id_t)pids[i], &si, WEXITED | WSTOPPED | WCONTINUED | WNOHANG | WNOWAIT) == 0) keep[k++] = pids[i];
+	}
+	cleanup(keep, k);
 }
 
 static int traceme(const char *run)
@@ -225,7 +242,7 @@ static int attached(const char *name, const char *run, int tracer_ends)
 	close(p[1]);
 	close(fd);
 	pid_t a[] = { D, C };
-	cleanup(a, 2);
+	cleanup_ours(a, 2);
 	finish(name, run);
 	return 0;
 }

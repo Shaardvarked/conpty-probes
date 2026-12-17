@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""What a process may do to a process that has other user ids. Darwin, the BSDs and Linux.
+"""What a process may do to a process that has other user ids, and to a child that runs a set-user-id program.
+Darwin, the BSDs and Linux.
 
   sudo -n python3 -I refuse.py RUNS UID
 
-The top process is root. A, its child, in a group of its own, is stopped by the top process's SIGSTOP before each
-SIGCONT. B, another child, takes the user ids of UID (real, effective and saved) and then, one call at a time:
+The top process is root. A process that "takes UID's ids" drops every supplementary group and takes UID's group id
+and then UID's user ids (real, effective and saved). In the first four cases A, the top process's child, in a group
+of its own, is stopped by the top process's SIGSTOP before each SIGCONT. B, another child, takes UID's ids and then,
+one call at a time:
 the null signal to A and to A's group, SIGCONT to A, SIGCONT to A's group, SIGHUP to A, an exit watch on A (a kqueue's
 EVFILT_PROC with NOTE_EXIT) without and with NOTE_EXITSTATUS, and (Darwin) libproc's short and full record of A.
 After each SIGCONT the top process looks whether A still is stopped. Linux has no kqueue: there B opens a pidfd for
@@ -12,14 +15,26 @@ A (pidfd_open) and sends the null signal through it (pidfd_send_signal).
 
 root-same-session   A keeps root's ids; A and B are in the top process's session
 root-other-session  A keeps root's ids and leads a session of its own
-same-user           A takes UID's ids too (the control); the one case that runs when the top process is not root
+same-user           A takes UID's ids too and then execs a program that sleeps (/bin/sleep, or the interpreter where
+                    there is none), as a program of UID's that never changed its ids would be (the control). The one
+                    case that runs when the top process is not root: A then has the top process's ids, and execs too.
+same-user-no-exec   A takes UID's ids too and does not exec after it
+setid-child         P, the top process's child, takes UID's ids. T, P's child, waits, and then execs a copy of the
+                    program that sleeps, which the top process has made set-user-id root, in a directory of its own
+                    on a file system that is not mounted nosuid. P watches T for its exit (a kqueue's EVFILT_PROC
+                    with NOTE_EXIT, and NOTE_EXITSTATUS on Darwin; Linux: P opens a pidfd for T) before T's exec and
+                    again after it; sends T the null signal, SIGCONT and SIGWINCH; ends T with SIGTERM (SIGKILL where
+                    SIGTERM is refused); and gives what each watch then shows and what its wait for T gives.
 """
 import ctypes
 import os
+import pwd
 import select
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,6 +45,25 @@ LINUX = os.uname().sysname == "Linux"
 NOTE_EXITSTATUS = 0x04000000 if DARWIN else 0
 ROOT = os.geteuid() == 0
 UID = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else os.getuid()
+try:
+    GID = pwd.getpwuid(UID).pw_gid
+except KeyError:
+    GID = UID
+
+
+def take_ids():
+    """No supplementary groups, UID's group id, then UID's user ids."""
+    os.setgroups([])
+    os.setgid(GID)
+    os.setuid(UID)
+
+
+def sleeper():
+    """argv of a program that sleeps 600 s: /bin/sleep where there is one, else this interpreter."""
+    for path in ("/bin/sleep", "/usr/bin/sleep"):
+        if os.access(path, os.X_OK):
+            return [path, "600"]
+    return [sys.executable, "-I", "-c", "import time; time.sleep(600)"]
 
 
 def call(f, *a):
@@ -88,33 +122,46 @@ def serve(a, ask, answer):
         os.write(answer, (calls[c.decode()]() + "\n").encode())
 
 
-def case(a_root, own_session):
+def case(a_root, own_session, exec_after=False):
     def f():
-        if a_root and not ROOT:
+        if (a_root or not exec_after) and not ROOT:
             return ["not run here: the top process is not root"]
         if ROOT and UID == 0:
             return ["not run here: the top process is root and was given no other user id for B"]
-        ready = kit.Gate()
+        ready_r, ready_w = os.pipe()                  # close-on-exec: an exec ends the write end as a byte would
         a = os.fork()
         if a == 0:
-            signal.signal(signal.SIGHUP, signal.SIG_IGN)
-            if own_session:
-                os.setsid()
-            else:
-                os.setpgid(0, 0)
-            if not a_root and ROOT:
-                os.setuid(UID)
-            ready.open()
-            while True:
-                time.sleep(1)
-        ready.wait()
+            try:
+                os.close(ready_r)
+                signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                if own_session:
+                    os.setsid()
+                else:
+                    os.setpgid(0, 0)
+                if not a_root and ROOT:
+                    take_ids()
+                if exec_after:
+                    argv = sleeper()
+                    os.execv(argv[0], argv)
+                os.write(ready_w, b"g")
+                while True:
+                    time.sleep(1)
+            finally:
+                os._exit(127)
+        os.close(ready_w)
+        select.select([ready_r], [], [], 10)
+        os.close(ready_r)
+        kit.pause(0.1)
+        if stopped(a) == "A is gone":
+            kit._wait(a, 2.0)
+            return ["A: gone before the questions (its exec failed)"]
         ask_r, ask_w = os.pipe()
         ans_r, ans_w = os.pipe()
         b = os.fork()
         if b == 0:
             os.close(ask_w)
             if ROOT:
-                os.setuid(UID)
+                take_ids()
             serve(a, ask_r, ans_w)
         os.close(ask_r), os.close(ans_w)
 
@@ -150,13 +197,173 @@ def case(a_root, own_session):
                 out += [f"an exit watch on A with NOTE_EXITSTATUS: {ask('W')}", f"libproc's short record of A: {ask('s')}", f"libproc's full record of A: {ask('f')}"]
             return out
         finally:
-            kit.end_all([a, b])
+            kit.end_all([a, b])                       # neither is reaped before this: the numbers are still theirs
             kit._wait(a, 2.0), kit._wait(b, 2.0)
             os.close(ask_w), os.close(ans_r)
-            ready.close()
     return f
+
+
+def ids_of(pid):
+    """T's real and effective user ids, as ps gives them, in words."""
+    r = subprocess.run(["ps", "-o", "ruid=", "-o", "uid=", "-p", str(pid)], capture_output=True, text=True).stdout.split()
+    if len(r) != 2 or not all(x.isdigit() for x in r):
+        return f"ps gave {' '.join(r) or 'nothing'}"
+    name = {UID: "UID's", 0: "root's"}
+    return f"real {name.get(int(r[0]), r[0])}, effective {name.get(int(r[1]), r[1])}"
+
+
+def exit_watch(pid):
+    """(kqueue or None, "ok" or the errno's name): an exit watch on pid, with NOTE_EXITSTATUS where the system has it."""
+    kq = select.kqueue()
+    try:
+        kq.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT | NOTE_EXITSTATUS)], 0, 0)
+        return kq, "ok"
+    except OSError as e:
+        kq.close()
+        return None, kit.en(e.errno)
+
+
+def note(kq, timeout=1.0):
+    if kq is None:
+        return "no watch"
+    ev = kq.control(None, 1, timeout)
+    if not ev:
+        return f"no note within {timeout:g} s"
+    e = ev[0]
+    data = kit.status(e.data) if (NOTE_EXITSTATUS and e.fflags & NOTE_EXITSTATUS) or not DARWIN else str(e.data)
+    return f"{'NOTE_EXIT' if e.fflags & select.KQ_NOTE_EXIT else hex(e.fflags)}, data {data}"
+
+
+def watcher(argv):
+    """In P, with UID's ids: T, its exec of the set-id copy, and what P may do to T. The lines of the case's items."""
+    go_r, go_w = os.pipe()
+    ex_r, ex_w = os.pipe()                           # close-on-exec: T's exec ends it
+    t = os.fork()
+    if t == 0:
+        try:
+            os.close(go_w), os.close(ex_r)
+            os.read(go_r, 1)
+            os.execv(argv[0], argv)
+        finally:
+            os._exit(127)
+    os.close(go_r), os.close(ex_w)
+    out = [f"T {t}"]
+    fds = {}
+    if LINUX:
+        try:
+            fds["before"] = os.pidfd_open(t)
+            out.append("P's pidfd_open for T before T's exec: opens")
+        except OSError as e:
+            out.append(f"P's pidfd_open for T before T's exec: {kit.en(e.errno)}")
+        kq1 = kq2 = None
+    else:
+        kq1, r = exit_watch(t)
+        out.append(f"P's exit watch on T before T's exec: {r}")
+    os.write(go_w, b"g")
+    done = select.select([ex_r], [], [], 3)[0]
+    state = kit.ps_state(t)
+    out.append(f"T's exec: {'not done 3 s later' if not done else 'T ended without it' if os.read(ex_r, 1) or state == 'gone' or state.startswith('Z') else 'done'}")
+    os.close(ex_r), os.close(go_w)
+    out.append(f"T's ids after the exec: {ids_of(t)}")
+    if LINUX:
+        try:
+            fds["after"] = os.pidfd_open(t)
+            out.append("P's pidfd_open for T after T's exec: opens")
+        except OSError as e:
+            out.append(f"P's pidfd_open for T after T's exec: {kit.en(e.errno)}")
+        fd = fds.get("after", fds.get("before"))
+        out.append(f"P's null signal to T through a pidfd: {call(signal.pidfd_send_signal, fd, 0) if fd is not None else 'no pidfd'}")
+    else:
+        kq2, r = exit_watch(t)
+        out.append(f"P's exit watch on T after T's exec: {r}")
+    for sig, name in ((0, "the null signal"), (signal.SIGCONT, "SIGCONT"), (signal.SIGWINCH, "SIGWINCH")):
+        out.append(f"P's {name} to T: {call(os.kill, t, sig)}")
+    r = call(os.kill, t, signal.SIGTERM)
+    out.append(f"P's SIGTERM to T: {r}")
+    if r != "ok":
+        out.append(f"P's SIGKILL to T: {call(os.kill, t, signal.SIGKILL)}")
+    end = time.monotonic() + 3
+    while kit.ps_state(t) not in ("gone", "Z") and time.monotonic() < end:
+        time.sleep(0.02)
+    if LINUX:
+        for when in ("before", "after"):
+            if when in fds:
+                p = select.poll()
+                p.register(fds[when], select.POLLIN)
+                got = p.poll(1000)
+                out.append(f"the pidfd opened {when} T's exec, polled for POLLIN at T's end: {'POLLIN' if got and got[0][1] & select.POLLIN else 'nothing within 1 s'}")
+    else:
+        out.append(f"the watch made before T's exec, at T's end: {note(kq1)}")
+        out.append(f"the watch made after T's exec, at T's end: {note(kq2)}")
+    out.append(f"P's wait for T: {kit.reap(t, 3.0)}")
+    for fd in fds.values():
+        os.close(fd)
+    for kq in (kq1, kq2):
+        if kq is not None:
+            kq.close()
+    return out
+
+
+def setid_child():
+    if not ROOT:
+        return ["not run here: the top process is not root"]
+    if UID == 0:
+        return ["not run here: the top process is root and was given no other user id for P"]
+    argv = sleeper()
+    place = None
+    for base in ("/tmp", "/var/tmp", os.path.dirname(os.path.abspath(__file__))):
+        try:
+            if os.statvfs(base).f_flag & os.ST_NOSUID:
+                continue
+            place = tempfile.mkdtemp(prefix="refuse-", dir=base)
+            break
+        except OSError:
+            continue
+    if place is None:
+        return ["not run here: no directory on a file system that honours set-id bits"]
+    try:
+        os.chmod(place, 0o755)
+        copy = os.path.join(place, os.path.basename(argv[0]))
+        shutil.copy2(argv[0], copy)
+        os.chown(copy, 0, 0)
+        os.chmod(copy, 0o4755)
+        rep_r, rep_w = os.pipe()
+        p = os.fork()
+        if p == 0:
+            try:
+                os.close(rep_r)
+                take_ids()
+                os.write(rep_w, "\n".join(watcher([copy] + argv[1:])).encode())
+            except Exception as e:
+                os.write(rep_w, f"\nP: {e.__class__.__name__} {e}".encode())
+            finally:
+                os._exit(0)
+        os.close(rep_w)
+        text, end = b"", time.monotonic() + 20
+        while time.monotonic() < end and select.select([rep_r], [], [], max(0.0, end - time.monotonic()))[0]:
+            more = os.read(rep_r, 65536)
+            if not more:
+                break
+            text += more
+        os.close(rep_r)
+        if kit._wait(p, 3.0) is None:
+            kit.end_all([p])                          # not reaped yet: the number is still P's
+            kit._wait(p, 2.0)
+        lines = text.decode().split("\n")
+        tpid = int(lines[0][2:]) if lines and lines[0].startswith("T ") and lines[0][2:].isdigit() else None
+        if tpid and kit.ps_state(tpid) != "gone":
+            try:
+                if os.getpgid(tpid) == os.getpgrp():  # T, left by a P that did not end it, is in this process's group
+                    os.kill(tpid, signal.SIGKILL)
+            except OSError:
+                pass
+        out = [x for x in lines[1:] if x] or ["P: no report within 20 s"]
+        return [f"the set-id copy: {os.path.basename(argv[0])}, its file system not mounted nosuid"] + out
+    finally:
+        shutil.rmtree(place, ignore_errors=True)
 
 
 runs = sys.argv[1] if len(sys.argv) > 1 else "1"
 sys.argv = [sys.argv[0], runs] + sys.argv[3:]         # the second argument is the user id; case names may follow it
-kit.main("refuse", [("root-same-session", case(True, False)), ("root-other-session", case(True, True)), ("same-user", case(False, False))])
+kit.main("refuse", [("root-same-session", case(True, False)), ("root-other-session", case(True, True)), ("same-user", case(False, False, True)),
+                    ("same-user-no-exec", case(False, False)), ("setid-child", setid_child)])

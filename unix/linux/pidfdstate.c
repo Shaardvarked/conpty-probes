@@ -207,7 +207,7 @@ static int other(const char *run)
 	item("G exited and not reaped, O's waitid on the pidfd with WEXITED, WNOHANG and WNOWAIT: %s", waitid_text(fd, WNOWAIT, G, "G"));
 	item("G exited and not reaped, pidfd_send_signal with signal 0: %s", res(pss(fd, 0)));
 	close(fd);
-	pid_t a[] = { C, G };
+	pid_t a[] = { G, C };                    /* G first: once C is gone, G's number may be given again */
 	cleanup(a, 2);
 	finish("other", run);
 	return 0;

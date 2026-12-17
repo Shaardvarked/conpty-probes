@@ -4,14 +4,19 @@
 #   sh unix/qemu.sh VERSION RUNS OUTDIR [WHAT]    VERSION as in https://kernel.ubuntu.com/mainline/ (v6.1, v7.4-rc7)
 #
 # WHAT: "sessid": only c/sessid.c runs in the guest. "python": only the Python probes of the first batch.
+# "python-user": the same, each run as nobody (uid 65534) through py/asuser.py. "fourth": the kernel is booted twice:
+# first with the second batch's Linux probes, py/tiocsig_more.py, linux/pidfdstate.c and c/ptyfacts.c, each run as
+# nobody but py/refuse.py, which runs as root as before (output in OUTDIR); then with the same but refuse.py, run as
+# root (output in OUTDIR/as-root, with a kernel.txt of its own).
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "tiocsig": only py/tiocsig_more.py.Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
 # Needs gcc with a static libc, cpio, dpkg-deb, curl, ldd, python3, ps and qemu-system-x86_64. The kernel image is
 # taken from the amd64 "generic" package of that build; nothing of it is installed. The Python probes run under
 # this machine's own python3 and ps, copied into the initramfs with the libraries they load, so the guest's
-# programs and C library are this machine's and its kernel is the build named. The probes run as root in the
-# guest, which has no disk and no network.
+# programs and C library are this machine's and its kernel is the build named. The C probes are built here, static,
+# with this machine's C library and kernel headers (kernel.txt names them). The probes run as root in the guest,
+# which has no disk and no network, but where WHAT says otherwise.
 set -eu
 V=$1
 RUNS=$2
@@ -27,6 +32,8 @@ deb=$(curl -fsSL --retry 5 --retry-delay 5 "$BASE/" | grep -o '"[^"]*linux-image
 curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$BASE/$deb"
 echo "$BASE/$deb" > "$OUT/kernel.txt"
 sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
+echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"); $(ldd --version | head -1); linux-libc-dev $(dpkg-query -W -f='${Version}' linux-libc-dev 2>/dev/null || echo unknown)" >> "$OUT/kernel.txt"
+echo "devpts in the guest: mode=620,ptmxmode=666, as unix/linux/init.c mounts it" >> "$OUT/kernel.txt"
 dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards './boot/vmlinuz-*'
 KERNEL=$(ls "$WORK"/k/boot/vmlinuz-*)
 
@@ -39,11 +46,25 @@ gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
 SECOND="refuse tty_master master_end"
-python_lines() {      # one line of run.list for each probe named, each with the time run_native.py allows it
+AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
+python_lines() {      # LIMIT [user] PROBE...: one line of run.list for each probe, with the time run_native.py allows it;
+                      # "user" runs each as nobody, but refuse.py, which is root's in every pass
     limit=$1; shift
+    pre=""
+    if [ "${1:-}" = user ]; then pre="$AS "; shift; fi
     for p in "$@"; do
         case $p in refuse) echo "@$limit $p $RUNS -- /usr/bin/python3 -I /probes/py/$p.py $RUNS 65534" ;;      # the other user: nobody
-                   *) echo "@$limit $p $RUNS -- /usr/bin/python3 -I /probes/py/$p.py $RUNS" ;; esac
+                   *) echo "@$limit $p $RUNS -- $pre/usr/bin/python3 -I /probes/py/$p.py $RUNS" ;; esac
+    done
+}
+c_lines() {           # [user] PROBE CASE...: RUNS runs of each case of a C probe, each within 120 s
+    pre=""
+    if [ "$1" = user ]; then pre="$AS "; shift; fi
+    name=$1; shift
+    i=1
+    while [ "$i" -le "$RUNS" ]; do
+        for c in "$@"; do echo "@120 $name $c $i -- $pre/probes/$name $c $i"; done
+        i=$((i + 1))
     done
 }
 pidfdtrace_lines() {
@@ -76,6 +97,23 @@ if [ "$ONLY" = sessid ]; then
     echo "/probes/sessid $RUNS" > "$WORK/root/run.list"
 elif [ "$ONLY" = python ]; then
     python_lines 1500 $FIRST > "$WORK/root/run.list"
+elif [ "$ONLY" = python-user ]; then
+    python_lines 1500 user $FIRST > "$WORK/root/run.list"
+elif [ "$ONLY" = fourth ]; then
+    {
+        python_lines 1800 user $SECOND
+        c_lines user pidfdtrace traceme attached tracer-ends
+        python_lines 600 user tiocsig_more
+        c_lines user pidfdstate life exec other
+        echo "@120 ptyfacts $RUNS -- $AS/probes/ptyfacts $RUNS"
+    } > "$WORK/root/run.list"
+    {
+        python_lines 1800 tty_master master_end
+        c_lines pidfdtrace traceme attached tracer-ends
+        python_lines 600 tiocsig_more
+        c_lines pidfdstate life exec other
+        echo "@120 ptyfacts $RUNS -- /probes/ptyfacts $RUNS"
+    } > "$WORK/root-pass.list"
 elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
 elif [ "$ONLY" = tiocsig ]; then
@@ -106,15 +144,33 @@ else
     echo "/probes/pidreuse 1"
 } > "$WORK/root/run.list"
 fi
-(cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd.gz"
-
-if [ -w /dev/kvm ]; then echo "accel: kvm" >> "$OUT/kernel.txt"; else echo "accel: tcg" >> "$OUT/kernel.txt"; fi
-echo "runs as root: yes" >> "$OUT/kernel.txt"
-qemu-system-x86_64 --version | head -1 >> "$OUT/kernel.txt"
-rc=0
-timeout 3300 qemu-system-x86_64 -machine accel=kvm:tcg -cpu max -smp 2 -m 2048 -display none -no-reboot \
-    -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "console=ttyS0 quiet panic=-1" \
-    -serial "file:$OUT/console.txt" -serial "file:$OUT/results.txt" || rc=$?
-echo "qemu exit: $rc" >> "$OUT/kernel.txt"
+boot() {              # DIR WHOM: the initramfs with the run.list it has now, booted once; the output in DIR
+    (cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd.gz"
+    if [ -w /dev/kvm ]; then echo "accel: kvm" >> "$1/kernel.txt"; else echo "accel: tcg" >> "$1/kernel.txt"; fi
+    echo "runs as root: yes" >> "$1/kernel.txt"
+    echo "probes run as: $2" >> "$1/kernel.txt"
+    qemu-system-x86_64 --version | head -1 >> "$1/kernel.txt"
+    rc=0
+    timeout 3300 qemu-system-x86_64 -machine accel=kvm:tcg -cpu max -smp 2 -m 2048 -display none -no-reboot \
+        -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "console=ttyS0 quiet panic=-1" \
+        -serial "file:$1/console.txt" -serial "file:$1/results.txt" || rc=$?
+    echo "qemu exit: $rc" >> "$1/kernel.txt"
+}
+case $ONLY in
+    fourth|python-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    *) WHOM="root" ;;
+esac
+mkdir -p "$OUT/as-root"
+cp "$OUT/kernel.txt" "$OUT/as-root/kernel.txt"            # the kernel and the builds are the same in both passes
+boot "$OUT" "$WHOM"
+ok=0
+grep -q "^== end of list" "$OUT/results.txt" || ok=1
+if [ "$ONLY" = fourth ]; then
+    cp "$WORK/root-pass.list" "$WORK/root/run.list"
+    boot "$OUT/as-root" root
+    grep -q "^== end of list" "$OUT/as-root/results.txt" || ok=1
+else
+    rm -rf "$OUT/as-root"
+fi
 rm -rf "$WORK"
-grep -q "^== end of list" "$OUT/results.txt"
+exit $ok
