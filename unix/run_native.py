@@ -121,6 +121,7 @@ def descendants(pid):
 
 
 BINDIR = None
+SCALE = float(os.environ.get("PROBE_TIME_SCALE") or 1)       # each probe's time limit is multiplied by this (an emulated guest is slower)
 
 
 def run(out, outfile, label, cmd, timeout, env=None, own=False):
@@ -131,6 +132,7 @@ def run(out, outfile, label, cmd, timeout, env=None, own=False):
         extra = [f"{k}={v}" for k, v in env.items() if os.environ.get(k) != v]
         wrap = wrap + (["env", *extra] if extra else [])
     cmd = wrap + list(cmd)
+    timeout = int(timeout * SCALE)
     with open(out / f"{outfile}.txt", "a") as f:
         f.write(f"##### {label}\n")
         f.flush()
@@ -484,6 +486,8 @@ def facts_sdk(runs, out, notes):
 def work(runs, out, only="all"):
     (out / "bin").mkdir(parents=True, exist_ok=True)
     notes = []
+    if SCALE != 1:
+        notes.append(f"time limits: each probe's limit multiplied by {SCALE:g} (PROBE_TIME_SCALE)")
     sysname = os.uname().sysname
 
     def py(name, *args):

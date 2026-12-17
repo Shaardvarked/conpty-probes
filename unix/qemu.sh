@@ -44,6 +44,7 @@ case $ARCH in
     *) echo "no guest for $ARCH" > "$OUT/notes.txt"; exit 1 ;;
 esac
 LIMIT=${QEMU_LIMIT:-3300}           # seconds a boot may take
+SCALE=${PROBE_TIME_SCALE:-1}        # each probe's time limit is multiplied by this (an emulated guest is slower)
 case $V in
 debian-*)               # a Debian release's newest kernel package, signed or unsigned, from deb.debian.org
     case $V in
@@ -274,7 +275,13 @@ else
 } > "$WORK/root/run.list"
 fi
 boot() {              # DIR WHOM: the initramfs with the run.list it has now, booted once; the output in DIR
+    cp "$WORK/root/run.list" "$WORK/run.list.as-made"
+    if [ "$SCALE" != 1 ]; then           # each "@SECONDS" multiplied by SCALE, in the copy the guest gets
+        awk -v s="$SCALE" '/^@[0-9]+ / { n = substr($1, 2) * s; $1 = "@" n } { print }' "$WORK/run.list.as-made" > "$WORK/root/run.list"
+        echo "time limits: each probe's limit multiplied by $SCALE (PROBE_TIME_SCALE)" >> "$1/kernel.txt"
+    fi
     (cd "$WORK/root" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/initrd.gz"
+    cp "$WORK/run.list.as-made" "$WORK/root/run.list"
     if [ -w /dev/kvm ]; then echo "accel: kvm" >> "$1/kernel.txt"; else echo "accel: tcg" >> "$1/kernel.txt"; fi
     echo "runs as root: yes" >> "$1/kernel.txt"
     echo "probes run as: $2" >> "$1/kernel.txt"
