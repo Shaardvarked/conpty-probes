@@ -177,8 +177,8 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     "$QEMU" --version | head -1 >> "$1/kernel.txt"
     rc=0
     if [ "$ARCH" = aarch64 ]; then         # one UART on the virt machine: the results go to a virtio console (/dev/hvc0)
-        set -- "$1" "$2" -serial "file:$1/console.txt" -device virtio-serial-pci -chardev "file,id=res,path=$1/results.txt" \
-            -device virtconsole,chardev=res
+        set -- "$1" "$2" -nic none -serial "file:$1/console.txt" -device virtio-serial-pci \
+            -chardev "file,id=res,path=$1/results.txt" -device virtconsole,chardev=res      # no network: no NIC's option ROM
     else
         set -- "$1" "$2" -serial "file:$1/console.txt" -serial "file:$1/results.txt"
     fi
