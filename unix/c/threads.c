@@ -147,22 +147,50 @@ static int wait_for(const char *prefix, char *out, size_t n, long ms)
 	}
 }
 
+/* ps's state for pid, without the marks of a raised or lowered priority. "gone" where ps printed nothing and the
+ * process is not there (kill(pid, 0): ESRCH). Where ps printed nothing, or failed, for a process that is there: what it
+ * printed and its exit status, and on Linux the state in /proc/PID/stat. */
 static const char *ps_state(pid_t pid)
 {
-	static char buf[64];
-	char cmd[64];
-	snprintf(cmd, sizeof cmd, "/bin/ps -o stat= -p %ld", (long)pid);
+	static char buf[400];
+	char cmd[96], out[200] = "";
+	snprintf(cmd, sizeof cmd, "/bin/ps -o stat= -p %ld 2>&1", (long)pid);
 	FILE *f = popen(cmd, "r");
-	buf[0] = 0;
+	int st = -1;
 	if (f) {
-		if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
-		pclose(f);
+		size_t n = 0;
+		char line[200];
+		while (fgets(line, sizeof line, f))
+			for (char *r = line; *r && n + 1 < sizeof out; r++) out[n++] = *r == '\n' ? ' ' : *r;
+		out[n] = 0;
+		while (n && out[n - 1] == ' ') out[--n] = 0;
+		st = pclose(f);
 	}
-	char *w = buf;
-	for (char *r = buf; *r && *r != '\n' && *r != '/'; r++)
-		if (*r != '<' && *r != 'N' && *r != ' ') *w++ = *r;
-	*w = 0;
-	return buf[0] ? buf : "gone";
+	int ok = st != -1 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	if (ok && out[0] && !strchr(out, ':')) {
+		char *w = buf;
+		for (char *r = out; *r && *r != '/'; r++)
+			if (*r != '<' && *r != 'N' && *r != ' ') *w++ = *r;
+		*w = 0;
+		if (buf[0]) return buf;
+	}
+	if (kill(pid, 0) != 0 && errno == ESRCH && !out[0]) return "gone";
+	int len = snprintf(buf, sizeof buf, "ps printed %s%s%s (exit status %d), the process being there", out[0] ? "\"" : "nothing",
+	                   out, out[0] ? "\"" : "", st != -1 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+#ifdef __linux__
+	char path[64], stat[512];
+	snprintf(path, sizeof path, "/proc/%ld/stat", (long)pid);
+	FILE *s = fopen(path, "r");
+	if (s && fgets(stat, sizeof stat, s)) {
+		char *close_paren = strrchr(stat, ')');
+		if (close_paren && close_paren[1] == ' ' && close_paren[2])
+			snprintf(buf + len, sizeof buf - len, "; the state in /proc/PID/stat: %c", close_paren[2]);
+	}
+	if (s) fclose(s);
+#else
+	(void)len;
+#endif
+	return buf;
 }
 
 static const char *status_text(int st)
