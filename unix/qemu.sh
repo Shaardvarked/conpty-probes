@@ -66,7 +66,7 @@ debian-*)               # a Debian release's newest kernel package, signed or un
     curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$URL"
     echo "$URL" > "$OUT/kernel.txt"
     sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
-    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'boot/vmlinuz-*'
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'vmlinuz*'
     ;;
 fedora-*)               # a Fedora release's newest kernel-core package, from its updates, else its release tree
     n=${V#fedora-}
@@ -80,9 +80,7 @@ fedora-*)               # a Fedora release's newest kernel-core package, from it
     curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.rpm" "$URL"
     echo "$URL" > "$OUT/kernel.txt"
     sha256sum "$WORK/kernel.rpm" | cut -d' ' -f1 >> "$OUT/kernel.txt"
-    mkdir -p "$WORK/k/boot"
-    (cd "$WORK/k" && rpm2cpio "$WORK/kernel.rpm" | cpio -idm --quiet './lib/modules/*/vmlinuz')
-    cp "$WORK"/k/lib/modules/*/vmlinuz "$WORK/k/boot/vmlinuz-fedora"
+    (cd "$WORK/k" && rpm2cpio "$WORK/kernel.rpm" | cpio -idm --quiet '*/modules/*/vmlinuz')
     ;;
 *)
     BASE=https://kernel.ubuntu.com/mainline/$V
@@ -92,13 +90,15 @@ fedora-*)               # a Fedora release's newest kernel-core package, from it
     curl -fsSL --retry 5 --retry-delay 5 -o "$WORK/kernel.deb" "$BASE/$deb"
     echo "$BASE/$deb" > "$OUT/kernel.txt"
     sha256sum "$WORK/kernel.deb" | cut -d' ' -f1 >> "$OUT/kernel.txt"
-    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'boot/vmlinuz-*'
+    dpkg-deb --fsys-tarfile "$WORK/kernel.deb" | tar -x -C "$WORK/k" --wildcards --no-anchored 'vmlinuz*'
     ;;
 esac
 echo "built on: $(. /etc/os-release && echo "$PRETTY_NAME"); $(ldd --version | head -1); linux-libc-dev $(dpkg-query -W -f='${Version}' linux-libc-dev 2>/dev/null || echo unknown)" >> "$OUT/kernel.txt"
 echo "devpts in the guest: mode=620,ptmxmode=666, as unix/linux/init.c mounts it" >> "$OUT/kernel.txt"
 echo "guest architecture: $ARCH" >> "$OUT/kernel.txt"
-KERNEL=$(ls "$WORK"/k/boot/vmlinuz-*)
+KERNEL=$(find "$WORK/k" -type f -name 'vmlinuz*' | head -1)       # boot/vmlinuz-* (Ubuntu, Debian to 13), modules/*/vmlinuz (Fedora, Debian 14)
+[ -n "$KERNEL" ] || { echo "no vmlinuz in the kernel package" > "$OUT/notes.txt"; exit 1; }
+echo "kernel file in the package: ${KERNEL#"$WORK/k/"}" >> "$OUT/kernel.txt"
 if [ "$ARCH" = aarch64 ]; then         # QEMU 8.2 loads no EFI zboot image (arm64 builds of 7.x): its payload unpacked
     form=$(python3 -I - "$KERNEL" "$WORK/Image" <<'PY'
 import gzip, struct, subprocess, sys
