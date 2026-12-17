@@ -434,7 +434,8 @@ def winch_watch(exe, mode="master", plain=None):
         return text if mode != "member" else f"{text}; U's: {ask(ucmd_w, uans_r, 'U')}"
     if mode == "member":
         u_ready = line_from(uans_r, 5.0).split()
-        out.append(f"U's exec: {'done, ids ' + ' '.join(u_ready[1:]) if u_ready[:1] == ['ready'] else 'no word from U within 5 s'}")
+        uname = {str(UID): "UID's", "0": "root's"}
+        out.append(f"U's exec: {'done; its ids: real ' + uname.get(u_ready[1], u_ready[1]) + ', effective ' + uname.get(u_ready[2], u_ready[2]) if u_ready[:1] == ['ready'] and len(u_ready) == 3 else 'no word from U within 5 s'}")
     ready = line_from(ans_r, 5.0).split()
     if ready[:1] != ["ready"] or len(ready) != 3:
         out.append(f"T's exec: {'T gave ' + ' '.join(ready) if ready else 'no word from T within 5 s'}")
