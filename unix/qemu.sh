@@ -8,7 +8,7 @@
 # first with the second batch's Linux probes, py/tiocsig_more.py, linux/pidfdstate.c and c/ptyfacts.c, each run as
 # nobody but py/refuse.py, which runs as root as before (output in OUTDIR); then with the same but refuse.py, run as
 # root (output in OUTDIR/as-root, with a kernel.txt of its own).
-# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "tiocsig": only py/tiocsig_more.py.Any other word,
+# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
 # Needs gcc with a static libc, cpio, dpkg-deb, curl, ldd, python3, ps and qemu-system-x86_64. The kernel image is
@@ -105,7 +105,7 @@ elif [ "$ONLY" = fourth ]; then
         c_lines user pidfdtrace traceme attached tracer-ends
         python_lines 600 user tiocsig_more
         c_lines user pidfdstate life exec other
-        echo "@120 ptyfacts $RUNS -- $AS/probes/ptyfacts $RUNS"
+        echo "@120 ptyfacts $RUNS -- $AS /probes/ptyfacts $RUNS"
     } > "$WORK/root/run.list"
     {
         python_lines 1800 tty_master master_end
@@ -120,6 +120,8 @@ elif [ "$ONLY" = tiocsig ]; then
     python_lines 600 tiocsig_more > "$WORK/root/run.list"
 elif [ "$ONLY" = facts ]; then
     echo "/probes/ptyfacts $RUNS" > "$WORK/root/run.list"
+elif [ "$ONLY" = facts-user ]; then
+    echo "@120 ptyfacts $RUNS -- $AS /probes/ptyfacts $RUNS" > "$WORK/root/run.list"
 elif [ "$ONLY" = pidfdstate ]; then
     i=1
     while [ "$i" -le "$RUNS" ]; do

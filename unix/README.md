@@ -37,6 +37,6 @@ of process numbers. They print what happened; they judge nothing.
   `OUTDIR/as-root`, where the machine allows it (root, or sudo without a password). `python-user` runs the first
   batch's Python probes as the first pass of `fourth` runs its probes. `system.txt` says whom the probes ran as.
 - `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU and runs the Linux probes in it; with
-  `fourth` it boots the kernel twice, for the two passes.
+  `fourth` it boots the kernel twice, for the two passes; `facts-user` runs `c/ptyfacts.c` alone, as nobody.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for.
