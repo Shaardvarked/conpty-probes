@@ -229,6 +229,35 @@ def as_root():
     return None
 
 
+def refuse_alone(runs, out, notes):
+    """refuse.py alone, as root (through sudo where this program is not root). It runs from a copy of py/ in a directory that every user may enter, on
+    a file system not mounted nosuid, where there is one: its setid-child case looks for such a directory in /tmp, /var/tmp and its own, and on some
+    systems the first two are mounted nosuid."""
+    place = None
+    for base in ("/tmp", "/var/tmp", "/usr/local", "/opt", "/"):
+        try:
+            if os.path.isdir(base) and os.access(base, os.W_OK) and os.stat(base).st_mode & 0o001 and not os.statvfs(base).f_flag & os.ST_NOSUID:
+                place = Path(tempfile.mkdtemp(prefix="probes-", dir=base))
+                break
+        except OSError:
+            continue
+    src = HERE / "py"
+    if place:
+        shutil.copytree(src, place / "py", ignore=shutil.ignore_patterns("__pycache__"))
+        for d in (place, place / "py"):
+            d.chmod(0o755)
+        for f in (place / "py").iterdir():
+            f.chmod(0o644)
+        src = place / "py"
+        notes.append(f"refuse.py ran from a copy of the probes in {place.parent}")
+    sudo = os.geteuid() != 0 and has_sudo()
+    uid = os.getuid() or pwd.getpwnam("nobody").pw_uid          # run as root, the other user is nobody
+    run(out, "refuse", f"refuse {runs}", (["sudo", "-n"] if sudo else []) + [sys.executable, "-I", str(src / "refuse.py"), str(runs), str(uid)], 300,
+        own=True)
+    if place:
+        shutil.rmtree(place, ignore_errors=True)
+
+
 def fourth_pass(runs, out, notes, py, refuse):
     """One pass of the fourth batch."""
     second(runs, out, notes, py, refuse)
@@ -333,10 +362,14 @@ def work(runs, out, only="all"):
                     f.unlink()
                 (second_out / "bin").rmdir()
         PYDIR_RESET()
+    elif only == "refuse":
+        system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
     if only in ("fourth", "python-user"):
         pass
+    elif only == "refuse":
+        refuse_alone(runs, out, notes)
     elif only == "second":
         second(runs, out, notes, py)
     elif only == "third":
@@ -387,9 +420,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user"):
+                    "python-user", "refuse"):
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth or python-user")
+                 "fourth, python-user or refuse")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

@@ -35,7 +35,8 @@ of process numbers. They print what happened; they judge nothing.
   on Linux, `linux/pidfdstate.c`: first with every probe but `refuse.py` running as a user that is not root (as
   nobody, through `py/asuser.py`, where `run_native.py` runs as root), then again, but `refuse.py`, as root, into
   `OUTDIR/as-root`, where the machine allows it (root, or sudo without a password). `python-user` runs the first
-  batch's Python probes as the first pass of `fourth` runs its probes. `system.txt` says whom the probes ran as.
+  batch's Python probes as the first pass of `fourth` runs its probes. `refuse` runs `py/refuse.py` alone, as root,
+  from a copy in a directory on a file system not mounted nosuid. `system.txt` says whom the probes ran as.
 - `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU and runs the Linux probes in it; with
   `fourth` it boots the kernel twice, for the two passes; `facts-user` runs `c/ptyfacts.c` alone, as nobody.
 
