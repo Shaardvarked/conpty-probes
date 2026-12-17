@@ -62,6 +62,12 @@ def system(out, probes_as=None):
     if u.sysname == "Linux":
         if Path("/.dockerenv").exists():
             lines.append("container: docker (this program runs inside it)")
+            try:
+                lines.append(f"container process 1: {Path('/proc/1/comm').read_text().strip()}")
+            except OSError as e:
+                lines.append(f"container process 1: not read ({e.strerror})")
+        if Path("/bin/sleep").exists():
+            lines.append(f"sleep: {os.path.realpath('/bin/sleep')}")
         if "microsoft" in u.release.lower():
             lines.append(f"wsl: {'2' if 'wsl2' in u.release.lower() else '1'} (from the kernel's release)")
         for line in Path("/etc/os-release").read_text().splitlines() if Path("/etc/os-release").exists() else []:

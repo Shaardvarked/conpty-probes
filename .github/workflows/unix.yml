@@ -233,8 +233,10 @@ jobs:
           RUNS: ${{ needs.plan.outputs.runs }}
           PROBES: ${{ needs.plan.outputs.probes }}
         run: |
-          docker run --rm --privileged -e RUNS -e PROBES -v "$PWD:/w" -w /w alpine:latest sh -c \
-            'apk add --no-cache python3 gcc musl-dev linux-headers procps-ng >/dev/null && python3 -I unix/run_native.py "$RUNS" out "$PROBES"'
+          # --init: docker's init (tini) is the container's process 1 and reaps the orphans; coreutils: /bin/sleep is GNU's, not
+          # BusyBox's, which gives up set-user-id and set-group-id rights itself (refuse.py copies /bin/sleep for its set-id cases)
+          docker run --rm --init --privileged -e RUNS -e PROBES -v "$PWD:/w" -w /w alpine:latest sh -c \
+            'apk add --no-cache python3 gcc musl-dev linux-headers procps-ng coreutils >/dev/null && ln -sf "$(readlink -f /usr/bin/sleep)" /bin/sleep && python3 -I unix/run_native.py "$RUNS" out "$PROBES"'
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v7
