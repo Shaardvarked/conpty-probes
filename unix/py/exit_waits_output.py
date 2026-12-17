@@ -29,6 +29,9 @@ unread-last-devtty        as unread-last; S opened /dev/tty once and closed it a
 unread-last-slow-reader   as unread-last, but from the exit on the top process reads 64 bytes of the master every
                           0.25 s, for 6 s at most, then reads the rest.
 unread-last-then-close    as unread-last, but instead of reading the top process closes the master.
+unread-held-30s           as unread-held, but the top process waits 30 s before it reads.
+unread-last-30s           as unread-last, but the top process waits 30 s before it reads.
+unread-last-slower-reader as unread-last-slow-reader, but 16 bytes every 1 s, for 20 s at most.
 
 After the exit, in the held cases, the top process tries its own slave descriptors: a 1-byte write through the
 non-blocking one, and tcgetattr, F_GETFL, F_SETFL adding O_NONBLOCK and F_GETFL again on the other. It does that
@@ -47,7 +50,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
 CASES = ["no-output", "close-first", "unread-held", "unread-held-nonblocking", "unread-held-8s", "unread-held-then-close", "unread-last",
-         "unread-last-nonblocking", "unread-last-devtty", "unread-last-slow-reader", "unread-last-then-close"]
+         "unread-last-nonblocking", "unread-last-devtty", "unread-last-slow-reader", "unread-last-then-close", "unread-held-30s", "unread-last-30s",
+         "unread-last-slower-reader"]
 
 
 def leader(case, master, slave, rep_w, go):
@@ -87,11 +91,12 @@ def read_dry(master):
     return total
 
 
-def slow_reader(master, pid, limit):
-    """Reads 64 bytes of the master every 0.25 s until S can be reaped or limit seconds passed: (seconds or None, wait status, bytes read)."""
+def slow_reader(master, pid, limit, size=64, every=0.25):
+    """Reads size bytes of the master every so many seconds until S can be reaped or limit seconds passed: (seconds or None, wait status,
+    bytes read)."""
     os.set_blocking(master, False)
     t0 = time.monotonic()
-    nread, due = 0, t0 + 0.25
+    nread, due = 0, t0 + every
     while True:
         got, st = os.waitpid(pid, os.WNOHANG)
         now = time.monotonic()
@@ -101,10 +106,10 @@ def slow_reader(master, pid, limit):
             return None, None, nread
         if now >= due:
             try:
-                nread += len(os.read(master, 64))
+                nread += len(os.read(master, size))
             except OSError:
                 pass
-            due += 0.25
+            due += every
         time.sleep(0.002)
 
 
@@ -149,21 +154,22 @@ def run(case):
         time.sleep(0.2)
     go.open()
     skip_own = False
-    if case.endswith("slow-reader"):
-        took, st, nread = slow_reader(master, pid, 6.0)
+    if case.endswith("slow-reader") or case.endswith("slower-reader"):
+        size, every, limit = (64, 0.25, 6.0) if case.endswith("slow-reader") else (16, 1.0, 20.0)
+        took, st, nread = slow_reader(master, pid, limit, size, every)
         if took is not None:
-            items.append(f"S's exit, the master read 64 bytes every 0.25 s: done in {took:.3f} s")
+            items.append(f"S's exit, the master read {size} bytes every {every:g} s: done in {took:.3f} s")
             items.append(f"bytes read from the master by the end of that wait, of those the slave took: {nread} of {queued}")
             done = (took, st)
         else:
-            items.append("S's exit, the master read 64 bytes every 0.25 s: not done after 6 s")
+            items.append(f"S's exit, the master read {size} bytes every {every:g} s: not done after {limit:g} s")
             items.append(f"bytes read from the master by the end of that wait, of those the slave took: {nread} of {queued}")
             t1 = time.monotonic()
             read_dry(master)
             done = kit.wait_end(pid, 2.0)
             items.append("S's exit after the rest was read: " + (f"the exit is done {time.monotonic() - t1:.3f} s later" if done else "the exit is not done after 2 s"))
     else:
-        limit = 8.0 if case.endswith("8s") else 1.5
+        limit = 8.0 if case.endswith("-8s") else 30.0 if case.endswith("-30s") else 1.5
         done = kit.wait_end(pid, limit)
         if done:
             items.append(f"S's exit: done in {done[0]:.3f} s")

@@ -1,6 +1,6 @@
 /* A session leader with a stopped job in its own group: what the job gets from the leader's exit and from the
  * master's close (Linux).
- * usage: oldpgrp CASE RUN      CASE: a, a2, b, b2
+ * usage: oldpgrp CASE RUN      CASE: a, a2, b, b2, a-clocal, b-clocal
  *
  * O (the owner) holds the master and adopts orphans of the probe, so that it can reap J. L leads a session with
  * the slave as its controlling terminal, on its descriptors 0, 1 and 2 too. J is L's child and stays in L's own
@@ -10,6 +10,7 @@
  *   a2   as a, but J closed its slave descriptors first, so L's are the slave's only opens.
  *   b    O closes the master first; L ignores SIGHUP; then L exits. J as in a.
  *   b2   as b, but J counts SIGHUP and SIGCONT.
+*   a-clocal, b-clocal   as a and b, but L sets CLOCAL on the terminal (and reads it back) before J's fork.
  * L counts SIGCONT, and SIGHUP too in a and a2. */
 #include "common.h"
 
@@ -19,6 +20,7 @@ int main(int argc, char **argv)
 	int close_first = (cs[0] == 'b');
 	int j_handlers = !strcmp(cs, "b2");
 	int j_closes = !strcmp(cs, "a2");
+	int clocal = strstr(cs, "clocal") != NULL;
 	char name[128];
 	pid_t L, J = 0;
 
@@ -38,6 +40,14 @@ int main(int argc, char **argv)
 		int s = open(name, O_RDWR);
 		if (s < 0 || ioctl(s, TIOCSCTTY, 0) < 0) { rec("failed"); _exit(1); }
 		dup2(s, 0); dup2(s, 1); dup2(s, 2);
+		if (clocal) {
+			struct termios t;
+			tcgetattr(s, &t);
+			t.c_cflag |= CLOCAL;
+			tcsetattr(s, TCSANOW, &t);
+			tcgetattr(s, &t);
+			recf("clocal %s", t.c_cflag & CLOCAL ? "set" : "clear");
+		}
 		pid_t j = fork();
 		if (j == 0) {
 			role = "J";
@@ -59,6 +69,7 @@ int main(int argc, char **argv)
 	if (!rdy) { item("L did not get ready"); pid_t a[] = { L }; cleanup(a, 1); finish(cs, run); return 1; }
 	sscanf(rdy, "%d", &J);
 	track(J);
+	if (clocal) item("CLOCAL on the terminal, as L read it back: %s", or_none(said("L", "clocal ", 0, 0)));
 	item("J at its start: %s", or_none(said("J", "where ", 0, 1000)));
 	item("the terminal's foreground group: %s", or_none(said("L", "fg ", 0, 0)));
 	for (int i = 0; i < 200 && strncmp(proc_text(J), "stopped", 7); i++) msleep(5);

@@ -42,7 +42,8 @@ of process numbers. They print what happened; they judge nothing.
   (`probeuser`, uid 4242), through sudo where `run_native.py` is not root; `pidmax` (Linux) runs `c/pidreuse.c` with
   `kernel.pid_max` lowered to 32768 for the run; `yama` (Linux) runs `linux/pidfdtrace.c` under each Yama
   `ptrace_scope`, 0 to 3, into `OUTDIR/yama-N`; `facts-sdk` (Darwin) builds `c/ptyfacts.c` with each Xcode's macOS SDK,
-  into `OUTDIR/sdk-VERSION`. `system.txt` says whom the probes ran as.
+  into `OUTDIR/sdk-VERSION`; `fifth` runs `py/master_modes.py`, `c/threads.c` and (Linux) `linux/linuxmore.c` in the
+  two passes `fourth` has. `system.txt` says whom the probes ran as.
 - `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU, of the machine's own architecture
   (x86_64, or aarch64 on an arm64 runner), and runs the Linux probes in it; 4.x builds are taken too; with
   `fourth` and `ending` it boots the kernel twice, for the two passes; `facts-user` runs `c/ptyfacts.c` alone, as

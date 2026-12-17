@@ -17,6 +17,7 @@ refuse.py runs through sudo where sudo asks for no password. A probe that does n
 killed; one that SIGKILL does not end either is left, and the next probe starts. With "followup" only the cases
 added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second batch's first runs are run.
 
+"fifth" runs py/master_modes.py, c/threads.c and, on Linux, linux/linuxmore.c, in the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
 The first pass runs every probe as a user that is not root: where this program runs as root (a BSD guest), as
 nobody, through py/asuser.py, from a copy of py/ and of the programs it built in a directory of its own that nobody
@@ -326,6 +327,22 @@ def fourth_pass(runs, out, notes, py, refuse):
         run(out, "ptyfacts", f"ptyfacts {runs}", [str(exe), str(runs)], 120)
 
 
+LINUXMORE = ["epoll-pidfd", "epoll-master", "epoll-slave", "connector", "pidfd-thread", "leader-thread-exits", "seize", "vhangup"]
+
+
+def fifth_pass(runs, out, notes, py):
+    """One pass of the fifth batch: py/master_modes.py, c/threads.c and, on Linux, linux/linuxmore.c."""
+    run(out, "master_modes", f"master_modes {runs}", py("master_modes.py", str(runs)), 600)
+    exe = build(out, HERE / "c" / "threads.c", "threads", notes, first=("-pthread",))
+    if exe:
+        run(out, "threads", f"threads {runs}", [str(exe), str(runs)], 300)
+    if os.uname().sysname == "Linux":
+        exe = build(out, HERE / "linux" / "linuxmore.c", "linuxmore", notes, first=("-pthread",))
+        for case in LINUXMORE if exe else []:
+            for n in range(1, runs + 1):
+                run(out, "linuxmore", f"linuxmore {case} {n}", [str(exe), case, str(n)], 120)
+
+
 def third(runs, out, notes):
     """The third batch (Darwin): a failing posix_spawn, the ceilings, and the time fork takes."""
     if os.uname().sysname != "Darwin":
@@ -370,7 +387,8 @@ def sessid(runs, out, notes):
 
 
 FIRST = ("leader_exit_hup", "leader_exit_stopped", "last_close", "holder_calls", "exit_waits_output", "stopped_signal", "orphaned_group", "killpg")
-LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2"]), ("lastslave", ["devtty", "bare"]),
+LINUX_C = [("hup", ["plain", "clocal", "second-holder", "clocal-second-holder"]), ("oldpgrp", ["a", "a2", "b", "b2", "a-clocal", "b-clocal"]),
+           ("lastslave", ["devtty", "bare", "devtty-clocal", "bare-clocal"]),
            ("leader", [None]), ("pidfdgrp", [None]), ("leaderexit", ["run", "stop", "orphaned-stop", "orphaned-stop-default"]),
            ("pidfdstate", ["life", "exec", "other"]), ("pidfdtrace", ["traceme", "attached", "tracer-ends"])]
 
@@ -475,6 +493,8 @@ def work(runs, out, only="all"):
         root_notes = ["the pass as root ran first, before the pass as a user that is not root"] if first else []
         if only == "ending":
             run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        elif only == "fifth":
+            fifth_pass(runs, second_out, root_notes, py)
         else:
             fourth_pass(runs, second_out, root_notes, py, False)
         (second_out / "notes.txt").write_text("\n".join(dict.fromkeys(root_notes)) + ("\n" if root_notes else ""))
@@ -483,7 +503,7 @@ def work(runs, out, only="all"):
         (second_out / "bin").rmdir()
 
     global OTHER
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2"):
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth"):
         if only == "rootfirst":
             root_pass(True)
             notes.append("the pass as root ran first (out/as-root), then the pass as a user that is not root")
@@ -500,6 +520,8 @@ def work(runs, out, only="all"):
         system(out, whom)
         if only in ("fourth", "rootfirst", "user2"):
             fourth_pass(runs, out, notes, py, True)
+        elif only == "fifth":
+            fifth_pass(runs, out, notes, py)
         elif only == "ending":
             run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
         else:
@@ -509,14 +531,14 @@ def work(runs, out, only="all"):
             shutil.rmtree(place, ignore_errors=True)
         if only == "ending":
             refuse_alone(runs, out, notes)
-        if only in ("fourth", "ending"):
+        if only in ("fourth", "ending", "fifth"):
             root_pass(False)
         PYDIR_RESET()
     elif only == "refuse":
         system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2"):
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth"):
         pass
     elif only == "pidmax":
         pidmax(out, notes)
@@ -576,9 +598,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk"):
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth"):
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama or facts-sdk")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk or fifth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

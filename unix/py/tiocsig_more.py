@@ -24,7 +24,24 @@ leader-exited   L exits and the top process reaps it; F and B live and hold the 
 nobody          L, F and B exit, so no process holds the slave. 0.3 s later tcgetpgrp on the master, TIOCSIG SIGINT
                 (no "recorded": nobody is there to record), and kill with SIGTERM to the group tcgetpgrp named.
 
-kill to the group is not asked where tcgetpgrp gave no positive number, or gave this process's own group.
+more-signals    TIOCSIG with SIGTTIN, SIGTTOU, SIGPIPE, SIGABRT and the first real-time signal (where the system
+                has one), which the three record too; then SIGSTOP: L's waitpid for F with WUNTRACED, ps for F and
+                for B, then the top process's SIGCONT to F's group.
+stopped-group   the top process stops F's group (kill SIGSTOP to it); L's waitpid for F with WUNTRACED; TIOCSIG
+                SIGINT twice and SIGQUIT once, F stopped; what F has pending, as ps shows it; then kill SIGCONT to F's
+                group, and the signals F's handlers ran for after it, in the order the kernel delivered them.
+blocked         F blocks SIGINT, SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2; TIOCSIG SIGUSR2, SIGINT, SIGQUIT, SIGINT
+                again, SIGTERM and SIGUSR1, in that order; what F has pending, as ps shows it; then F unblocks them,
+                and the signals F's handlers ran for, in the order the kernel delivered them.
+ignored         F ignores SIGINT (SIG_IGN); TIOCSIG SIGINT; what F has pending, as ps shows it.
+no-foreground-every
+                as no-foreground, but then TIOCSIG with every signal from 1 to the system's NSIG less 1, and kill to
+                the group tcgetpgrp named with each of them: the answers, by signal number; then whether L and B are
+                still there.
+
+kill to the group is not asked where tcgetpgrp gave no positive number, or gave this process's own group. "in the
+order the kernel delivered them" is from F's wakeup descriptor (signal.set_wakeup_fd), which the interpreter's own
+C handler writes a signal's number to as the signal arrives, so a signal that arrived twice is there twice.
 """
 import fcntl
 import os
@@ -41,6 +58,8 @@ SYS = os.uname().sysname
 # each system's own value (sys/ttycom.h; Linux: asm-generic/ioctls.h)
 TIOCSIG = {"Darwin": 0x2000745F, "FreeBSD": 0x2004745F, "NetBSD": 0x2000745F, "DragonFly": 0x2000745F, "OpenBSD": 0x8004745F, "Linux": 0x40045436}.get(SYS)
 SENT = [getattr(signal, n) for n in ("SIGINT", "SIGQUIT", "SIGTSTP", "SIGHUP", "SIGWINCH", "SIGCONT", "SIGTERM", "SIGUSR1", "SIGUSR2", "SIGINFO") if hasattr(signal, n)]
+MORE = [getattr(signal, n) for n in ("SIGTTIN", "SIGTTOU", "SIGPIPE", "SIGABRT", "SIGRTMIN") if hasattr(signal, n)]
+HELD = {signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2}
 LATE = "has not answered after 3 s"
 
 
@@ -58,6 +77,9 @@ class Session:
     def __init__(self):
         self.log = kit.Log()
         self.master, slave = os.openpty()
+        self.order_r, self.order_w = os.pipe()           # F's wakeup descriptor: its signals in the order they arrived
+        os.set_blocking(self.order_r, False)
+        os.set_blocking(self.order_w, False)
         pipes = {w: os.pipe() for w in "LFB"}
         self.cmd = {w: p[1] for w, p in pipes.items()}
         self.leader = os.fork()
@@ -68,6 +90,7 @@ class Session:
             finally:
                 os._exit(9)
         os.close(slave)
+        os.close(self.order_w)
         for p in pipes.values():
             os.close(p[0])
         kit.nonblocking(self.master)
@@ -113,7 +136,11 @@ class Session:
             pass
 
     def _serve(self, who, slave, cmd, gate):
-        self.log.catch(who, *SENT)
+        self.log.catch(who, *SENT, *MORE)
+        if who == "F":
+            signal.set_wakeup_fd(self.order_w, warn_on_full_buffer=False)
+        else:
+            os.close(self.order_w)
         self.log.put(who, f"pid {os.getpid()}")
         if gate:
             gate.open()
@@ -131,6 +158,15 @@ class Session:
     def _act(self, who, c, slave):
         if c == "d":                                 # SIGTSTP back to its default
             signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+            return "ok"
+        if c == "k":                                 # the signals of HELD blocked
+            signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
+            return "ok"
+        if c == "u":                                 # and unblocked
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, HELD)
+            return "ok"
+        if c == "g":                                 # SIGINT ignored
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             return "ok"
         if c == "i":                                 # ISIG cleared
             a = termios.tcgetattr(slave)
@@ -216,6 +252,19 @@ class Session:
             time.sleep(0.01)
         return False
 
+    def arrived(self):
+        """The signals F's interpreter took since the last call, in the order they arrived, repeats kept."""
+        seen = b""
+        while True:
+            try:
+                chunk = os.read(self.order_r, 4096)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            seen += chunk
+        return ", ".join(kit.NAMES.get(n, str(n)) for n in seen) or "none"
+
     def end(self):
         there = getattr(self, "there", {"L": self.leader})
         for pid in there.values():
@@ -223,7 +272,7 @@ class Session:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        for fd in [self.master] + list(self.cmd.values()):     # the master first: an exit that waits for the terminal ends at its close
+        for fd in [self.master, self.order_r] + list(self.cmd.values()):     # the master first: an exit that waits for the terminal ends at its close
             try:
                 os.close(fd)
             except OSError:
@@ -321,6 +370,95 @@ def nobody(s):
     return out
 
 
+def more_signals(s):
+    out = []
+    for sig in MORE:
+        r, who = s.send(sig)
+        out.append(f"TIOCSIG {kit.NAMES[int(sig)]}: {r}, recorded: {who}")
+    r, who = s.send(signal.SIGSTOP)
+    out.append(f"TIOCSIG SIGSTOP: {r}, recorded: {who}")
+    out.append(f"L's waitpid for F with WUNTRACED: {s.ask('L', 'w')}")
+    out.append(f"ps for F: {kit.ps_state(s.pid['F'])}; for B: {kit.ps_state(s.pid['B'])}")
+    t0 = time.monotonic()
+    out.append(f"the top process's SIGCONT to F's group: {kit.attempt(os.kill, -s.pid['F'], signal.SIGCONT)}")
+    kit.pause(0.3)
+    out.append(f"recorded after it: {kit.got(s.log.read(0.05), since=t0)}")
+    return out
+
+
+def stopped_group(s):
+    s.arrived()
+    out = [f"the top process's SIGSTOP to F's group: {kit.attempt(os.kill, -s.pid['F'], signal.SIGSTOP)}"]
+    kit.pause(0.3)
+    out.append(f"L's waitpid for F with WUNTRACED: {s.ask('L', 'w')}")
+    for sig in (signal.SIGINT, signal.SIGINT, signal.SIGQUIT):
+        r, who = s.send(sig)
+        out.append(f"TIOCSIG {kit.NAMES[int(sig)]}, F stopped: {r}, recorded: {who}")
+    out.append(f"ps for F then: {kit.ps_state(s.pid['F'])}, pending: {kit.ps_pending(s.pid['F'])}")
+    t0 = time.monotonic()
+    out.append(f"the top process's SIGCONT to F's group: {kit.attempt(os.kill, -s.pid['F'], signal.SIGCONT)}")
+    kit.pause(0.3)
+    out.append(f"recorded after it: {kit.got(s.log.read(0.05), since=t0)}")
+    out.append(f"F's signals after it, in the order they arrived: {s.arrived()}")
+    return out
+
+
+def blocked(s):
+    out = [f"F blocks SIGINT, SIGQUIT, SIGTERM, SIGUSR1 and SIGUSR2: {s.ask('F', 'k')}"]
+    s.arrived()
+    for sig in (signal.SIGUSR2, signal.SIGINT, signal.SIGQUIT, signal.SIGINT, signal.SIGTERM, signal.SIGUSR1):
+        r, who = s.send(sig)
+        out.append(f"TIOCSIG {kit.NAMES[int(sig)]}, F blocking it: {r}, recorded: {who}")
+    out.append(f"what F has pending, as ps shows it: {kit.ps_pending(s.pid['F'])}")
+    t0 = time.monotonic()
+    out.append(f"F unblocks them: {s.ask('F', 'u')}")
+    kit.pause(0.3)
+    out.append(f"recorded after it: {kit.got(s.log.read(0.05), since=t0)}")
+    out.append(f"F's signals after it, in the order they arrived: {s.arrived()}")
+    return out
+
+
+def ignored(s):
+    out = [f"F ignores SIGINT: {s.ask('F', 'g')}"]
+    r, who = s.send(signal.SIGINT)
+    out.append(f"TIOCSIG SIGINT: {r}, recorded: {who}")
+    out.append(f"what F has pending, as ps shows it: {kit.ps_pending(s.pid['F'])}")
+    return out
+
+
+def spans(answers):
+    """{signal number: answer} as "ok: 1-31, 34-64; EINVAL: 32-33"."""
+    by = {}
+    for n in sorted(answers):
+        by.setdefault(answers[n], []).append(n)
+    parts = []
+    for text, nums in by.items():
+        runs, start = [], nums[0]
+        for a, b in zip(nums, nums[1:] + [None]):
+            if b != a + 1:
+                runs.append(f"{start}" if start == a else f"{start}-{a}")
+                start = b
+        parts.append(f"{text}: {', '.join(runs)}")
+    return "; ".join(parts)
+
+
+def no_foreground_every(s):
+    out = no_foreground(s)
+    t0 = time.monotonic()
+    out.append(f"TIOCSIG with each signal from 1 to {signal.NSIG - 1}: " + spans({n: tiocsig(s.master, n) for n in range(1, signal.NSIG)}))
+    g = getattr(s, "number", None)
+    if g is None or g <= 1 or g == os.getpgrp():
+        out.append(f"kill to that group with each signal: not asked, tcgetpgrp gave {g if g is not None else 'no number'}")
+    else:
+        out.append(f"kill to that group with each signal from 1 to {signal.NSIG - 1}: " + spans({n: kit.attempt(os.kill, -g, n) for n in range(1, signal.NSIG)}))
+    kit.pause(0.3)
+    out.append(f"recorded after them: {kit.got(s.log.read(0.05), since=t0)}")
+    out.append(f"ps for L then: {kit.ps_state(s.pid['L'])}; for B: {kit.ps_state(s.pid['B'])}")
+    return out
+
+
 CASES = [("each-signal", case(each_signal)), ("tstp-default", case(tstp_default)), ("isig-clear", case(isig_clear)),
-         ("no-foreground", case(no_foreground)), ("leader-exited", case(leader_exited)), ("nobody", case(nobody))]
+         ("no-foreground", case(no_foreground)), ("leader-exited", case(leader_exited)), ("nobody", case(nobody)),
+         ("more-signals", case(more_signals)), ("stopped-group", case(stopped_group)), ("blocked", case(blocked)), ("ignored", case(ignored)),
+         ("no-foreground-every", case(no_foreground_every))]
 kit.main("tiocsig_more", CASES)

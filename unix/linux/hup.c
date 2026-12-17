@@ -9,7 +9,8 @@
  * Half a second after the close L, M and F each make these calls, one process after the other: a 1-byte write on
  * the slave descriptor, poll for POLLIN with a zero timeout, a read if poll gave anything, tcgetattr, and a new
  * open of the slave by name (O_NONBLOCK, O_NOCTTY); F also writes 1 byte to its second open.
- * Then O kills L alone (SIGKILL), reaps it, and looks at M and F 0.4 s later. */
+ * Then O, which is outside the session, opens the slave by name (O_RDWR, O_NOCTTY, O_NONBLOCK) and writes 1 byte
+ * there. Then O kills L alone (SIGKILL), reaps it, and looks at M and F 0.4 s later. */
 #include "common.h"
 #include <pty.h>
 
@@ -164,6 +165,16 @@ int main(int argc, char **argv)
 	ask("after the master's last close, tcgetattr by L, M and F", "io tcgetattr=", three, who, 3, t2);
 	ask("after the master's last close, a new open of the slave by name by L, M and F", "io open=", three, who, 3, t2);
 	item("after the master's last close, F's 1-byte write on its second open of the slave: %s", or_none(said("F", "io write2=", t2, 0)));
+	{
+		int o = open(name, O_RDWR | O_NOCTTY | O_NONBLOCK);
+		item("after the master's last close, an open of the slave by name by O, outside the session: %s", o < 0 ? en(errno) : "opens");
+		if (o >= 0) {
+			char c = 'o';
+			ssize_t w = write(o, &c, 1);
+			item("O's 1-byte write there: %s", w < 0 ? en(errno) : "writes 1");
+			close(o);
+		}
+	}
 	long t3 = now_us();
 	item("handlers that ran while those calls were made, in L, M and F: %s / %s / %s", sigs("L", t2, t3), sigs("M", t2, t3), sigs("F", t2, t3));
 

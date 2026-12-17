@@ -27,6 +27,19 @@ leader-stays-devtty-once
 leader-stays-devtty-held
                     the same, but L keeps that /dev/tty descriptor until its exit. L opens it after C was made, so
                     neither C nor D holds a copy of it.
+leader-killed       as leader-exits, but L is ended by the top process's SIGKILL instead of calling _exit.
+leader-notty        as leader-exits, but first L gives up the terminal and lives on: ioctl TIOCNOTTY on its slave
+                    descriptor, and where that is refused, on a descriptor of /dev/tty that L opens for it (and
+                    closes); then the master is looked at, D writes, and only then is L told to exit.
+member-notty        as leader-exits, but before L's exit D gives up the terminal as leader-notty's L does, then D
+                    opens /dev/tty (and closes it where that opens), and only then is L told to exit.
+leader-exits-clocal as leader-exits, but L sets CLOCAL on the slave in the set-up.
+leader-exits-unread as leader-exits, but D writes its 5 bytes before L's exit, unread: 0.3 s after L is told to
+                    exit, before the master reads, ps for L, whether L can be reaped, and the master's poll; then the
+                    master reads, and the time until L can be reaped after that read (5 s at most).
+leader-exits-master-write
+                    as leader-exits, but 0.3 s after L's exit, D still holding the slave, the top process writes 1 byte
+                    on the master before D's steps.
 no-session          no process has the slave as its controlling terminal. The top process holds the slave too,
                     writes 1 byte on it and closes it, the slave's last descriptor. Then H, a child of the top
                     process that holds neither side, opens the slave by its name (O_NOCTTY, O_NONBLOCK), writes the
@@ -38,10 +51,14 @@ as in no-session.
 
 Every case then ends with writes on the master, H's descriptor closed and no process holding the slave: one write of
 the byte "y", then writes of 256 bytes ("z") one after another until one is refused or 65,536 bytes have been taken;
-the master is looked at after the first write and after the last.
+the master is looked at after the first write and after the last. Last, a child of the top process clears O_NONBLOCK
+on the master (it is the top process's open file, so the flag is cleared for both) and writes 1 byte: what that write
+gave, or that it had not returned 2 s later (the child is then killed).
 """
+import fcntl
 import os
 import select
+import termios
 import signal
 import sys
 import time
@@ -49,7 +66,8 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit  # noqa: E402
 
-CASES = ["leader-exits", "leader-exits-top-holds", "leader-stays", "leader-stays-devtty-once", "leader-stays-devtty-held", "no-session"]
+CASES = ["leader-exits", "leader-exits-top-holds", "leader-stays", "leader-stays-devtty-once", "leader-stays-devtty-held", "no-session",
+         "leader-killed", "leader-notty", "member-notty", "leader-exits-clocal", "leader-exits-unread", "leader-exits-master-write"]
 LATE = "has not returned after 3 s"
 
 
@@ -190,7 +208,27 @@ def master_writes(master):
                  f"{'then ' + refused if refused else 'none refused'}")
     kit.pause(0.1)
     items += look(master, "after those writes")
+
+    def blocking():
+        fcntl.fcntl(master, fcntl.F_SETFL, fcntl.fcntl(master, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        return kit.write_text(master, b"y")
+    text = kit.in_a_child(blocking, 2.0)
+    items.append(f"a blocking write of 1 byte on the master, in a child: {text if text is not None else 'has not returned after 2 s'}")
     return items
+
+
+def notty(slave):
+    """ioctl TIOCNOTTY on the slave descriptor and, where that is refused, on a descriptor of /dev/tty opened for it."""
+    text = kit.ok(fcntl.ioctl, slave, termios.TIOCNOTTY)
+    if text == "succeeds":
+        return "on the slave descriptor: succeeds"
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR)
+    except OSError as e:
+        return f"on the slave descriptor: {text}; the open of /dev/tty for it: {kit.en(e.errno)}"
+    again = kit.ok(fcntl.ioctl, fd, termios.TIOCNOTTY)
+    os.close(fd)
+    return f"on the slave descriptor: {text}; on a descriptor of /dev/tty: {again}"
 
 
 def d_actions(slave):
@@ -202,7 +240,8 @@ def d_actions(slave):
 
     def tty_close():
         return kit.ok(os.close, held.pop("fd")) if "fd" in held else "not open"
-    return {"w": lambda: kit.write_text(slave, b"late!"), "c": lambda: kit.ok(os.close, slave), "t": tty, "u": tty_close, "p": lambda: str(os.getpid())}
+    return {"w": lambda: kit.write_text(slave, b"late!"), "c": lambda: kit.ok(os.close, slave), "t": tty, "u": tty_close, "p": lambda: str(os.getpid()),
+            "n": lambda: notty(slave)}
 
 
 class D:
@@ -237,27 +276,34 @@ class D:
         return f"ps for D 0.2 s after it was told to exit: {state}"
 
 
-def leader_exits(top_holds):
+def leader_exits(top_holds, variant=None):
     master, slave = os.openpty()
     name = os.ttyname(slave)
     kit.nonblocking(master)
     sig_d = kit.Signals()
     told = Told()
-    leave = kit.Gate()
+    el = Told()                                       # L: told to give up the terminal (n) or to exit (q)
     lpid = os.fork()
     if lpid == 0:
         try:
             os.close(master)
             kit.take_terminal(slave)
             kit.unwatched()
+            clocal = "not asked"
+            if variant == "clocal":
+                a = termios.tcgetattr(slave)
+                a[2] |= termios.CLOCAL
+                clocal = kit.ok(termios.tcsetattr, slave, termios.TCSANOW, a)
             if os.fork() == 0:
+                el.others()
                 sig_d.watch(signal.SIGHUP, signal.SIGCONT)
                 told.serve(d_actions(slave))
             told.others()
-            leave.wait(120)
+            el.serve({"n": lambda: notty(slave), "c": lambda: clocal})
         finally:
             os._exit(0)
     told.teller()
+    el.teller()
     os.close(slave)
     own = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK) if top_holds else None      # its own open file, not L's and D's
     dpid = told.ask("p", 8.0)
@@ -268,15 +314,49 @@ def leader_exits(top_holds):
             if fd is not None:
                 os.close(fd)
         told.done()
+        el.done()
         sig_d.close()
         return ["the processes did not get ready"]
     d = D(told, int(dpid), master)
-    items = look(master, "before L's exit")
-    leave.open()
-    items.append(f"L's wait status: {kit.reap(lpid, 5.0)}")
+    items = [f"L's setting of CLOCAL on the slave in the set-up: {el.ask('c')}"] if variant == "clocal" else []
+    items += look(master, "before L's exit")
+    if variant == "notty":
+        items.append(f"L's TIOCNOTTY {el.ask('n')}")
+        kit.pause(0.3)
+        items.append(f"handlers that ran in D from L's TIOCNOTTY to 0.3 s after it: {sig_d.take()}")
+        items += look(master, "0.3 s after L's TIOCNOTTY")
+        items += d.step("w", "D's write of 5 bytes on its slave descriptor after L's TIOCNOTTY, L alive", "after that write")
+        items.append(f"ps for L then: {kit.ps_state(lpid)}")
+    if variant == "unread":
+        items.append(f"D's write of 5 bytes on its slave descriptor before L's exit, the master not reading: {told.ask('w')}")
+    if variant == "member-notty":
+        items += d.step("n", "D's TIOCNOTTY", "after D's TIOCNOTTY")
+        items.append(f"handlers that ran in D from its TIOCNOTTY to 0.1 s after it: {sig_d.take()}")
+        items += d.devtty("after its TIOCNOTTY, L alive")
+    if variant == "killed":
+        items.append(f"the top process's SIGKILL to L: {kit.ok(os.kill, lpid, signal.SIGKILL)}")
+    else:
+        el.leave()
+    if variant == "unread":
+        kit.pause(0.3)
+        got = os.waitpid(lpid, os.WNOHANG)
+        items.append(f"ps for L 0.3 s after it was told to exit, the master not read: {kit.ps_state(lpid) if not got[0] else 'reaped'}")
+        items.append(f"L then: {('reaped, ' + kit.status(got[1])) if got[0] else 'cannot be reaped yet'}")
+        items.append(f"handlers that ran in D from then to 0.3 s after it: {sig_d.take()}")
+        items.append(f"the master's poll for POLLIN then: {poll_for(master, select.POLLIN)}")
+        items.append(f"the master's read then: {kit.read_text(master, 64)}")
+        if not got[0]:
+            done = kit.wait_end(lpid, 5.0)
+            items.append("L after that read: " + (f"reaped {done[0]:.3f} s later, {kit.status(done[1])}" if done else f"cannot be reaped 5 s later; at the end: {kit.reap(lpid, 1.0)}"))
+    else:
+        items.append(f"L's wait status: {kit.reap(lpid, 5.0)}")
     kit.pause(0.3)
     items.append(f"handlers that ran in D from L's exit to 0.3 s after it: {sig_d.take()}")
     items += look(master, "0.3 s after L's exit")
+    if variant == "master-write":
+        items.append(f"the master's write of 1 byte 0.3 s after L's exit, D holding the slave: {kit.write_text(master, b'm')}")
+        kit.pause(0.1)
+        items += look(master, "after that write")
     items += d.step("w", "D's write of 5 bytes on its slave descriptor after L's exit", "after D's write")
     if top_holds:
         items.append(f"the top process's write of 1 byte on its own slave descriptor: {kit.write_text(own, b'x')}")
@@ -291,6 +371,7 @@ def leader_exits(top_holds):
     items += late_open(master, name)
     items += master_writes(master)
     sig_d.close()
+    el.done()
     os.close(master)
     return items
 
@@ -399,6 +480,11 @@ def no_session():
 
 
 def run(case):
+    variants = {"leader-killed": "killed", "leader-notty": "notty", "member-notty": "member-notty", "leader-exits-clocal": "clocal",
+                "leader-exits-unread": "unread",
+                "leader-exits-master-write": "master-write"}
+    if case in variants:
+        return leader_exits(False, variants[case])
     if case.startswith("leader-exits"):
         return leader_exits(case.endswith("top-holds"))
     if case.startswith("leader-stays"):

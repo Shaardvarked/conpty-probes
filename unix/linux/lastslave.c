@@ -1,9 +1,10 @@
 /* A session leader closes its only slave descriptor while the master stays open (Linux).
- * usage: lastslave CASE RUN      CASE: devtty, bare
+ * usage: lastslave CASE RUN      CASE: devtty, bare, devtty-clocal, bare-clocal
  *
  * O (the owner) holds the master. L leads a session with the slave as its controlling terminal, counts SIGHUP and
  * SIGCONT, and closes its slave descriptor, the slave's only open. L reads the terminal number of its own
  * /proc/self/stat before and after. "devtty": L then opens /dev/tty and closes it again. "bare": it does not.
+ * "-clocal": L sets CLOCAL on the terminal (and reads it back) before closing its slave descriptor.
  * Then O closes the master and looks at L 0.4 s later. */
 #include "common.h"
 
@@ -26,7 +27,7 @@ static long tty_nr(void)
 int main(int argc, char **argv)
 {
 	const char *cs = argc > 1 ? argv[1] : "devtty", *run = argc > 2 ? argv[2] : "1";
-	int devtty = !strcmp(cs, "devtty");
+	int devtty = !strncmp(cs, "devtty", 6), clocal = strstr(cs, "clocal") != NULL;
 	char name[128];
 	owner_init();
 	int m = posix_openpt(O_RDWR | O_NOCTTY);
@@ -41,6 +42,14 @@ int main(int argc, char **argv)
 		setsid();
 		int s = open(name, O_RDWR);
 		if (s < 0 || ioctl(s, TIOCSCTTY, 0) < 0) { rec("failed"); _exit(1); }
+		if (clocal) {
+			struct termios t;
+			tcgetattr(s, &t);
+			t.c_cflag |= CLOCAL;
+			tcsetattr(s, TCSANOW, &t);
+			tcgetattr(s, &t);
+			recf("clocal %s", t.c_cflag & CLOCAL ? "set" : "clear");
+		}
 		long before = tty_nr();
 		recf("a %s", before > 0 ? "yes" : "no");
 		int c = close(s);
@@ -57,6 +66,7 @@ int main(int argc, char **argv)
 	}
 	track(L);
 	if (!said("L", "ready", 0, 4000)) { item("L did not get ready"); pid_t a[] = { L }; cleanup(a, 1); finish(cs, run); return 1; }
+	if (clocal) item("CLOCAL on the terminal, as L read it back: %s", or_none(said("L", "clocal ", 0, 0)));
 	item("L's terminal number in /proc/self/stat, the slave open, is not 0: %s", or_none(said("L", "a ", 0, 0)));
 	item("L's close of its slave descriptor, the slave's only open: %s", or_none(said("L", "b ", 0, 0)));
 	item("L's terminal number after that close is the same: %s", or_none(said("L", "c ", 0, 0)));

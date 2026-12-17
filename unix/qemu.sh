@@ -11,6 +11,7 @@
 # nobody but py/refuse.py, which runs as root as before (output in OUTDIR); then with the same but refuse.py, run as
 # root (output in OUTDIR/as-root, with a kernel.txt of its own). "ending": booted twice too: py/master_end.py as nobody
 # and py/refuse.py as root; then py/master_end.py as root (OUTDIR/as-root).
+# "fifth": booted twice as "fourth" is: py/master_modes.py, c/threads.c and linux/linuxmore.c as nobody, then as root.
 # "rootfirst": as "fourth", but the boot as root comes first. "user2": as fourth's first boot, each probe run as
 # probeuser (uid 4242, in the guest's /etc/passwd) where fourth runs it as nobody; refuse.py is given that user.
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
@@ -60,6 +61,8 @@ gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
 gcc -static -O2 -DHAVE_WAITID -o "$WORK/root/probes/sessid" "$HERE/c/sessid.c"
 gcc -static -O2 -o "$WORK/root/probes/ptyfacts" "$HERE/c/ptyfacts.c"
 gcc -static -O2 -o "$WORK/root/probes/winch" "$HERE/c/winch.c"          # py/refuse.py's *-winch cases exec a copy of it
+gcc -static -O2 -pthread -o "$WORK/root/probes/threads" "$HERE/c/threads.c"
+gcc -static -O2 -pthread -o "$WORK/root/probes/linuxmore" "$HERE/linux/linuxmore.c"
 FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_output stopped_signal orphaned_group killpg"
 SECOND="refuse tty_master master_end"
 AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
@@ -138,6 +141,17 @@ elif [ "$ONLY" = fourth ] || [ "$ONLY" = rootfirst ] || [ "$ONLY" = user2 ]; the
 elif [ "$ONLY" = ending ]; then
     { python_lines 900 user master_end; python_lines 300 refuse; } > "$WORK/root/run.list"
     python_lines 900 master_end > "$WORK/root-pass.list"
+elif [ "$ONLY" = fifth ]; then
+    {
+        python_lines 600 user master_modes
+        echo "@300 threads $RUNS -- $AS /probes/threads $RUNS"
+        c_lines user linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
+    } > "$WORK/root/run.list"
+    {
+        python_lines 600 master_modes
+        echo "@300 threads $RUNS -- /probes/threads $RUNS"
+        c_lines linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
+    } > "$WORK/root-pass.list"
 elif [ "$ONLY" = second ]; then
     { python_lines 1800 $SECOND; pidfdtrace_lines; } > "$WORK/root/run.list"
 elif [ "$ONLY" = tiocsig ]; then
@@ -158,8 +172,8 @@ else
     i=1
     while [ "$i" -le "$RUNS" ]; do
         for c in plain clocal second-holder clocal-second-holder; do echo "/probes/hup $c $i"; done
-        for c in a a2 b b2; do echo "/probes/oldpgrp $c $i"; done
-        for c in devtty bare; do echo "/probes/lastslave $c $i"; done
+        for c in a a2 b b2 a-clocal b-clocal; do echo "/probes/oldpgrp $c $i"; done
+        for c in devtty bare devtty-clocal bare-clocal; do echo "/probes/lastslave $c $i"; done
         echo "/probes/leader $i"
         echo "/probes/pidfdgrp $i"
         for c in run stop orphaned-stop orphaned-stop-default; do echo "/probes/leaderexit $c $i"; done
@@ -192,7 +206,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
 }
 case $ONLY in
     user2) WHOM="probeuser, a user made for this run (uid 4242, gid 4242, no supplementary groups), but refuse.py, which runs as root" ;;
-    fourth|python-user|ending|rootfirst) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    fourth|python-user|ending|rootfirst|fifth) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
     facts-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     *) WHOM="root" ;;
 esac
@@ -212,7 +226,7 @@ boot "$OUT" "$WHOM"
 grep -q "^== end of list" "$OUT/results.txt" || ok=1
 if [ "$ONLY" = rootfirst ]; then
     :
-elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ]; then
+elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ] || [ "$ONLY" = fifth ]; then
     cp "$WORK/root-pass.list" "$WORK/root/run.list"
     boot "$OUT/as-root" root
     grep -q "^== end of list" "$OUT/as-root/results.txt" || ok=1
