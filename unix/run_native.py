@@ -21,6 +21,7 @@ added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second
 password, into OUTDIR/anchor.txt.
 "eighth" runs py/leader_ends.py in the two passes "fourth" has, and on Darwin then darwin/anchor_more.c as "anchor"
 runs darwin/anchor.c, into OUTDIR/anchor_more.txt.
+"tenth" (Darwin) runs darwin/anchor_third.c as "anchor" runs darwin/anchor.c, into OUTDIR/anchor_third.txt.
 "fifth" runs py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux, linux/linuxmore.c, in
 the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
@@ -448,6 +449,30 @@ def anchor_more(runs, out, notes):
         notes.append("no pass of anchor_more as root: sudo asks for a password or is not there")
 
 
+def anchor_third(runs, out, notes):
+    """Darwin: darwin/anchor_third.c (the tenth batch), built with darwin/anchor.c, which it includes, signed and run as
+    anchor is, into OUT/anchor_third.txt."""
+    if os.uname().sysname != "Darwin":
+        notes.append("anchor_third is for Darwin alone")
+        return
+    exe = build(out, HERE / "darwin" / "anchor_third.c", "anchor_third", notes)
+    if not exe:
+        return
+    r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        notes.append(f"codesign of anchor_third failed: {r.stderr.strip()[:300]}")
+    run(out, "anchor_third", f"anchor_third {runs}", [str(exe), str(runs)], 2400)
+    if os.geteuid() == 0:
+        notes.append("anchor_third ran as root alone: this program is root")
+    elif has_sudo():
+        run(out, "anchor_third", f"anchor_third {runs} as root", ["sudo", "-n", str(exe), str(runs)], 2400)
+    else:
+        notes.append("no pass of anchor_third as root: sudo asks for a password or is not there")
+    notes.append("logical CPUs (hw.logicalcpu): " + sh(["/usr/sbin/sysctl", "-n", "hw.logicalcpu"]))
+    notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
+    notes.append("lldb: " + (sh(["/usr/bin/lldb", "--version"]).splitlines() or ["(no answer)"])[0])
+
+
 def anchor(runs, out, notes):
     """Darwin: darwin/anchor.c, the calls a session's anchor makes on macOS, signed ad hoc with the debugger
     entitlement of darwin/debugger.plist; run as this program's user, then as root through sudo where sudo asks for no
@@ -663,6 +688,8 @@ def work(runs, out, only="all"):
         third(runs, out, notes)
     elif only == "anchor":
         anchor(runs, out, notes)
+    elif only == "tenth":
+        anchor_third(runs, out, notes)
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -706,9 +733,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth") + SEVENTH_WORDS:
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst or eighth")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth or tenth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
