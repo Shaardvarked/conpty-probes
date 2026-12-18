@@ -155,14 +155,17 @@ def run(out, outfile, label, cmd, timeout, env=None, own=False):
             f.write(f"##### exit {p.wait(timeout=timeout)}\n")
         except subprocess.TimeoutExpired:
             pids = descendants(p.pid)                  # a probe's own children too; it is not there to end them
-            if wrap[:1] == ["sudo"]:                   # root's processes, sudo's own among them: this program may not signal them itself
-                subprocess.run(["sudo", "-n", "kill", "-9", str(p.pid), *map(str, pids)], capture_output=True)
+            if cmd[:1] == ["sudo"]:                    # root's processes, sudo's own among them: this program may not signal them itself
+                subprocess.run(["sudo", "-n", "kill", "-9", str(p.pid), *map(str, pids)], capture_output=True)    # (the pass's WRAP or the probe's own sudo)
             for pid in pids:
                 try:
                     os.kill(pid, 9)
                 except OSError:
                     pass
-            p.kill()
+            try:
+                p.kill()
+            except OSError:                            # root's sudo, where the sudo above did not end it
+                pass
             try:
                 p.wait(timeout=10)
                 f.write(f"##### timeout after {timeout} s\n")
@@ -467,6 +470,7 @@ def anchor(runs, out, notes):
         notes.append("no pass of anchor as root: sudo asks for a password or is not there")
     notes.append("DevToolsSecurity: " + sh(["/usr/sbin/DevToolsSecurity", "-status"]))
     notes.append(f"sudo without a password: {'yes' if has_sudo() else 'no'}")
+    notes.append("lldb: " + (sh(["/usr/bin/lldb", "--version"]).splitlines() or ["(no answer)"])[0])
 
 
 def sessid(runs, out, notes):
