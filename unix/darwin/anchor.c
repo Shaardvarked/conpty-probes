@@ -34,8 +34,9 @@
  * other-user     (as root) H calls setsid and TIOCSCTTY on the slave and keeps it, then takes the ids of nobody; Q, a
  *                child of O, takes the ids of the user sudo ran for (SUDO_UID; the user "runner" without one) and
  *                asks of H what the anchor would ask.
- * scan-cost      The scan alone, with no pty held: how many processes and descriptors it saw, what it was refused,
- *                and how long it took.
+ * scan-cost      The scan alone, with no pty held: of the processes and vnode descriptors it saw, how many the
+ *                system refused to list or describe (and with which errors), how many lists answered ESRCH, and how
+ *                long it took.
  * sandbox-signal, sandbox-listpids, sandbox-pidinfo, sandbox-pidfdinfo
  *                O runs this program under /usr/bin/sandbox-exec with the profile "(version 1)(allow default)" and
  *                one rule: (deny signal (target children)), (deny process-info-listpids),
@@ -294,7 +295,19 @@ static const char *master_read(int m)
 struct holding {
     int err;          /* the list refused: its errno (or -1 for 0 with no errno) */
     int listed, on_slave, on_tty, refused, vnodes;
+    int refused_errno[4];   /* the errnos of the refused descriptions, the first four kinds */
 };
+
+static void note_errno(struct holding *h, int e)
+{
+    for (int i = 0; i < 4; i++) {
+        if (h->refused_errno[i] == e) return;
+        if (h->refused_errno[i] == 0) {
+            h->refused_errno[i] = e ? e : -1;
+            return;
+        }
+    }
+}
 
 static void ask_holding(pid_t pid, dev_t slave, dev_t tty, struct holding *h)
 {
@@ -321,7 +334,10 @@ static void ask_holding(pid_t pid, dev_t slave, dev_t tty, struct holding *h)
         struct vnode_fdinfo v;
         errno = 0;
         if (proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDVNODEINFO, &v, (int)sizeof v) != (int)sizeof v) {
-            if (errno != EBADF) h->refused++;
+            if (errno != EBADF) {
+                h->refused++;
+                note_errno(h, errno);
+            }
             continue;
         }
         if (!S_ISCHR(v.pvi.vi_stat.vst_mode)) continue;
@@ -860,6 +876,8 @@ static void case_scan_cost(int run)
         return;
     }
     int procs = 0, listed_fds = 0, vnodes = 0, refused_lists = 0, refused_fds = 0, gone = 0;
+    struct holding all;
+    memset(&all, 0, sizeof all);
     for (int i = 0; i < n; i++) {
         if (pids[i] <= 0 || pids[i] == getpid()) continue;
         procs++;
@@ -867,19 +885,28 @@ static void case_scan_cost(int run)
         ask_holding(pids[i], 0, 0, &h);
         if (h.err) {
             if (h.err == ESRCH) gone++;
-            else refused_lists++;
+            else {
+                refused_lists++;
+                note_errno(&all, h.err);
+            }
             continue;
         }
         listed_fds += h.listed;
         vnodes += h.vnodes;
         refused_fds += h.refused;
+        for (int k = 0; k < 4 && h.refused_errno[k]; k++) note_errno(&all, h.refused_errno[k]);
+    }
+    char kinds[96] = "";
+    for (int k = 0; k < 4 && all.refused_errno[k]; k++) {
+        size_t len = strlen(kinds);
+        snprintf(kinds + len, sizeof kinds - len, "%s%s", len ? ", " : "", all.refused_errno[k] < 0 ? "0 bytes and no errno" : ename(all.refused_errno[k]));
     }
     double took = now() - t0;
-    add("processes listed", "%d", procs);
-    add("whose descriptors were refused", "%d", refused_lists);
-    add("gone before they were asked", "%d", gone);
-    add("descriptors listed", "%d", listed_fds);
-    add("vnode descriptors not described", "%d of %d", refused_fds, vnodes);
+    (void)listed_fds;
+    add("processes whose descriptors the system refused to list, of those listed", "%d of %d", refused_lists, procs);
+    add("processes whose list of descriptors answered ESRCH, of those listed", "%d of %d", gone, procs);
+    add("vnode descriptors the system refused to describe, of those listed", "%d of %d", refused_fds, vnodes);
+    add("the errors of those refusals", "%s", kinds[0] ? kinds : "none");
     add("the scan took", "%.3f s", took);
     emit("scan-cost", run);
 }
