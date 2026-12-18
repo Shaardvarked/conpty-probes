@@ -57,14 +57,16 @@
  *                As traceme-ends, without T's PT_TRACE_ME.
  * handoff-kept   L calls setsid and TIOCSCTTY on the slave, ignores SIGTTOU, opens /dev/tty as devtty-only does and
  *                keeps it, forks T into a group of its own and makes it the foreground group, and closes its own
- *                slave descriptor. T writes "tail." on the slave and exits; its close is the slave's last. Then L
+ *                slave descriptor. T writes "tail." on the slave, closes it (its close is the slave's last; the
+ *                wait on the terminal, where there is one, is in that close) and then exits. Then L
  *                asks TIOCOUTQ through /dev/tty and quiets the terminal through it as the anchor does (tcsetattr:
  *                ECHO, ECHONL, ISIG and IEXTEN off in c_lflag, IMAXBEL and IXOFF off in c_iflag), O writes "x\n" on the
  *                master, L asks TIOCOUTQ again, and L exits. O reads the master only after that.
  * handoff-none   The same, but L opens no /dev/tty and asks nothing; it exits after T.
  * shell-bash, shell-sh, shell-zsh, shell-dash, shell-echo
  *                As handoff-none, but T runs /bin/bash, /bin/sh, /bin/zsh or /bin/dash with -c 'printf tail.', or
- *                /bin/echo -n tail., with the slave as its standard input, output and error. */
+ *                /bin/echo -n tail., with the slave as its standard input, output and error; the program exits with
+ *                the slave open, so there its exit makes the slave's last close. */
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/fileport.h>
