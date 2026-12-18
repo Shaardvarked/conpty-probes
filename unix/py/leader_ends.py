@@ -19,14 +19,15 @@ leader-notty-blocked
                     as master_end.py's leader-notty, but L blocks SIGHUP (pthread_sigmask) before its TIOCNOTTY (it
                     does so after D was forked, so D's mask is not changed). 0.3 s after the TIOCNOTTY: D's handlers,
                     ps for L, the signals pending in L (sigpending), the master, and D's write. Then L unblocks
-                    SIGHUP; 0.3 s later, whether L can be reaped (and its wait status) or ps for it. A living L is
-                    then told to exit.
+                    SIGHUP; 0.3 s later, whether L can be reaped (and its wait status), and ps for it where it cannot.
+                    A living L is then told to exit.
 outsider-notty      before L's exit, two children of the top process call TIOCNOTTY on a descriptor of the slave
                     that each opens by its name (O_RDWR, O_NOCTTY, O_NONBLOCK): X leads a session of its own with no
                     controlling terminal; Y leads a session of its own with the slave of a second pty (whose master
-                    the top process keeps) as its controlling terminal, and then opens /dev/tty to see whether that is
-                    still its controlling terminal. Then D's handlers, the master and D's write; then L exits as in
-                    leader-exits.
+                    the top process keeps) as its controlling terminal, and then opens /dev/tty to see whether it
+                    still has a controlling terminal, and gives the device an fstat of that descriptor reports (the
+                    second pty's slave's, /dev/tty's own, or another). Then D's handlers, the master and D's write;
+                    then L exits as in leader-exits.
 hup-exit-first      leader_exit_hup.py's exit-first, unchanged, as the control of hup-term-first.
 hup-term-first      as leader_exit_hup.py's exit-first (its head says it in full: a leader, a foreground group fg
                     with no member whose parent is in the session, a background group bg; each counts SIGHUP and
@@ -78,21 +79,28 @@ def outsider(master, name, own_terminal):
             os.setsid()
             parts = []
             if own_terminal:
-                parts.append(f"its TIOCSCTTY on the second pty's slave: {kit.ok(fcntl.ioctl, s2, termios.TIOCSCTTY, 0)}")
+                parts.append(f"{who}'s TIOCSCTTY on the second pty's slave: {kit.ok(fcntl.ioctl, s2, termios.TIOCSCTTY, 0)}")
             fd = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            parts.append(f"its TIOCNOTTY on the slave: {kit.ok(fcntl.ioctl, fd, termios.TIOCNOTTY)}")
+            parts.append(f"{who}'s TIOCNOTTY on the slave: {kit.ok(fcntl.ioctl, fd, termios.TIOCNOTTY)}")
             os.close(fd)
             if own_terminal:
                 try:
                     t = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-                    st = "the second pty's slave" if os.fstat(t).st_rdev == os.fstat(s2).st_rdev else "opens"
-                    parts.append(f"its open of /dev/tty after it: {st}")
+                    parts.append(f"{who}'s open of /dev/tty after it: opens")
+                    dev = os.fstat(t).st_rdev
+                    if dev == os.fstat(s2).st_rdev:
+                        kind = "the second pty's slave's"
+                    elif dev == os.stat("/dev/tty").st_rdev:
+                        kind = "/dev/tty's own"
+                    else:
+                        kind = "another"
+                    parts.append(f"the device an fstat of that descriptor gives: {kind}")
                     os.close(t)
                 except OSError as e:
-                    parts.append(f"its open of /dev/tty after it: {kit.en(e.errno)}")
+                    parts.append(f"{who}'s open of /dev/tty after it: {kit.en(e.errno)}")
             os.write(w, "\t".join(parts).encode())
         except OSError as e:
-            os.write(w, f"its set-up: {kit.en(e.errno)}".encode())
+            os.write(w, f"{who}'s set-up: {kit.en(e.errno)}".encode())
         finally:
             os._exit(0)
     os.close(w)
@@ -103,7 +111,7 @@ def outsider(master, name, own_terminal):
     kit.reap(pid, 3.0)
     if m2 is not None:
         os.close(m2)
-    return [f"{who}: {p.split(': ', 1)[0]}: {p.split(': ', 1)[1]}" if ": " in p else f"{who}: {p}" for p in got.split("\t")] if got else [f"{who}: no answer"]
+    return got.split("\t") if got else [f"{who}'s answer: none came"]
 
 
 def leader_end(variant):
@@ -159,8 +167,10 @@ def leader_end(variant):
         if got[0]:
             lgone = kit.status(got[1])
             items.append(f"L 0.3 s after it unblocked SIGHUP: reaped, {lgone}")
+            items.append("ps for L then: not asked (reaped)")
         else:
-            items.append(f"L 0.3 s after it unblocked SIGHUP: cannot be reaped yet, ps {kit.ps_state(lpid)}")
+            items.append("L 0.3 s after it unblocked SIGHUP: cannot be reaped yet")
+            items.append(f"ps for L then: {kit.ps_state(lpid)}")
         items.append(f"handlers that ran in D from L's unblocking to 0.3 s after it: {sig_d.take()}")
     if variant == "outsider":
         items += outsider(master, name, False)
