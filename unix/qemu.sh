@@ -19,6 +19,10 @@
 # directories, ahead of the runner's (mainline builds only).
 # "rootfirst": as "fourth", but the boot as root comes first. "user2": as fourth's first boot, each probe run as
 # probeuser (uid 4242, in the guest's /etc/passwd) where fourth runs it as nobody; refuse.py is given that user.
+# "seventh": booted twice as "fourth" is: py/master_modes.py, py/tiocsig_more.py, py/master_end.py, py/killpg.py,
+# py/exit_waits_reader.py, c/threads.c, c/spawn.c, c/ptyfacts.c and linux/linuxmore.c as nobody, and py/refuse.py as
+# root; then the same but refuse.py, as root. "seventh-rootfirst" and "seventh-user2" are to "seventh" what
+# "rootfirst" and "user2" are to "fourth", without refuse.py.
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
@@ -166,7 +170,7 @@ FIRST="leader_exit_hup leader_exit_stopped last_close holder_calls exit_waits_ou
 SECOND="refuse tty_master master_end"
 AS="/usr/bin/python3 -I /probes/py/asuser.py 65534 65534 --"      # nobody, in the guest's /etc/passwd
 OTHER_UID=65534                                                   # the other user refuse.py is given
-if [ "$ONLY" = user2 ]; then                                       # a user made for this run, in the guest's /etc/passwd
+if [ "$ONLY" = user2 ] || [ "$ONLY" = seventh-user2 ]; then      # a user made for this run, in the guest's /etc/passwd
     AS="/usr/bin/python3 -I /probes/py/asuser.py 4242 4242 --"
     OTHER_UID=4242
 fi
@@ -253,6 +257,24 @@ elif [ "$ONLY" = fifth ]; then
         echo "@300 spawn_any $RUNS -- /probes/spawn_any $RUNS"
         c_lines linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
     } > "$WORK/root-pass.list"
+elif [ "$ONLY" = seventh ] || [ "$ONLY" = seventh-rootfirst ] || [ "$ONLY" = seventh-user2 ]; then
+    seventh_list() {      # [user]: one pass of the seventh batch
+        u=${1:-}
+        python_lines 600 $u master_modes tiocsig_more
+        python_lines 900 $u master_end
+        python_lines 600 $u killpg exit_waits_reader
+        pre=""
+        if [ "$u" = user ]; then pre="$AS "; fi
+        echo "@300 threads $RUNS -- $pre/probes/threads $RUNS"
+        echo "@300 spawn_any $RUNS -- $pre/probes/spawn_any $RUNS"
+        echo "@120 ptyfacts $RUNS -- $pre/probes/ptyfacts $RUNS"
+        c_lines $u linuxmore epoll-pidfd epoll-master epoll-slave connector pidfd-thread leader-thread-exits seize vhangup
+    }
+    {
+        seventh_list user
+        if [ "$ONLY" = seventh ]; then python_lines 300 refuse; fi
+    } > "$WORK/root/run.list"
+    seventh_list > "$WORK/root-pass.list"
 elif [ "$ONLY" = threadcheck ]; then
     {
         echo "@60 threadcheck 1 -- /probes/threadcheck static"
@@ -323,15 +345,15 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
     fi
 }
 case $ONLY in
-    user2) WHOM="probeuser, a user made for this run (uid 4242, gid 4242, no supplementary groups), but refuse.py, which runs as root" ;;
-    fourth|python-user|ending|rootfirst|fifth) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    user2|seventh-user2) WHOM="probeuser, a user made for this run (uid 4242, gid 4242, no supplementary groups), but refuse.py, which runs as root" ;;
+    fourth|python-user|ending|rootfirst|fifth|seventh|seventh-rootfirst) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
     facts-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     *) WHOM="root" ;;
 esac
 mkdir -p "$OUT/as-root"
 cp "$OUT/kernel.txt" "$OUT/as-root/kernel.txt"            # the kernel and the builds are the same in both passes
 ok=0
-if [ "$ONLY" = rootfirst ]; then        # the pass as root first, then the pass as nobody
+if [ "$ONLY" = rootfirst ] || [ "$ONLY" = seventh-rootfirst ]; then        # the pass as root first, then the pass as nobody
     cp "$WORK/root/run.list" "$WORK/user-pass.list"
     cp "$WORK/root-pass.list" "$WORK/root/run.list"
     echo "this boot ran first, before the boot of the pass as nobody" >> "$OUT/as-root/kernel.txt"
@@ -342,9 +364,9 @@ if [ "$ONLY" = rootfirst ]; then        # the pass as root first, then the pass 
 fi
 boot "$OUT" "$WHOM"
 grep -q "^== end of list" "$OUT/results.txt" || ok=1
-if [ "$ONLY" = rootfirst ]; then
+if [ "$ONLY" = rootfirst ] || [ "$ONLY" = seventh-rootfirst ]; then
     :
-elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ] || [ "$ONLY" = fifth ]; then
+elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ] || [ "$ONLY" = fifth ] || [ "$ONLY" = seventh ]; then
     cp "$WORK/root-pass.list" "$WORK/root/run.list"
     boot "$OUT/as-root" root
     grep -q "^== end of list" "$OUT/as-root/results.txt" || ok=1

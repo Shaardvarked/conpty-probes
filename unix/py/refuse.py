@@ -38,10 +38,12 @@ same-user-winch     the same, but the copy is not set-user-id (the control). The
 other-user          as same-user-no-exec, but A takes OTHER's ids (another user id, 4343, that is neither root nor UID
                     and need have no account): a caller that is not root asks about another user that is not root.
 setreuid-real       as root-same-session, but A, root, calls setreuid(UID, -1) and does not exec: its real user id
-                    becomes UID's, its effective one stays root's. A's ids are given as A read them.
+                    becomes UID's, its effective one stays root's. A's ids are given as A read them (its saved
+                    user id from getresuid, or, where the interpreter has none, as ps gives it: svuid).
 setreuid-effective  the same with setreuid(-1, UID): A's effective user id becomes UID's.
 setgid-child        as setid-child, but the copy is set-group-id, group 0 (owner root, mode 2755); T's group ids are
-                    given too.
+                    given too. T's ids come from ps, one call an id (the effective group id from its gid keyword, or
+                    egid where ps has no gid).
 setuid-other-child  as setid-child, but the copy is set-user-id to OTHER (owner OTHER, mode 4755).
 setid-winch-slave   as setid-winch, but P keeps a descriptor of the slave and sets the window size on it, not on the
                     master.
@@ -152,13 +154,28 @@ def serve(a, ask, answer):
         os.write(answer, (calls[c.decode()]() + "\n").encode())
 
 
+def ps_ids(pid, keys):
+    """{key: number} as ps gives them for pid, one ps call a key (a key this system's ps does not know gives no
+    number, and the others are not lost with it)."""
+    out = {}
+    for k in keys:
+        r = subprocess.run(["ps", "-o", f"{k}=", "-p", str(pid)], capture_output=True, text=True)
+        v = r.stdout.strip()
+        if r.returncode == 0 and v.isdigit():
+            out[k] = int(v)
+    return out
+
+
 def resuid():
-    """This process's real, effective and saved user ids as words; the saved one where the system gives it."""
+    """This process's real, effective and saved user ids as words. The saved one from getresuid where the interpreter
+    has it, else from ps (its svuid), else not given."""
     name = {UID: "UID's", 0: "root's", OTHER: "OTHER's"}
     if hasattr(os, "getresuid"):
         r, e, s = os.getresuid()
         return f"real {name.get(r, r)}, effective {name.get(e, e)}, saved {name.get(s, s)}"
-    return f"real {name.get(os.getuid(), os.getuid())}, effective {name.get(os.geteuid(), os.geteuid())}"
+    sv = ps_ids(os.getpid(), ["svuid"]).get("svuid")
+    saved = f"saved {name.get(sv, sv)} (as ps gives it)" if sv is not None else "saved not given (no getresuid, and ps gave no svuid)"
+    return f"real {name.get(os.getuid(), os.getuid())}, effective {name.get(os.geteuid(), os.geteuid())}, {saved}"
 
 
 def case(a_root, own_session, exec_after=False, change=None):
@@ -254,16 +271,19 @@ def case(a_root, own_session, exec_after=False, change=None):
 
 
 def ids_of(pid, groups=False):
-    """T's real and effective user ids (and group ids), as ps gives them, in words."""
-    cols = ["ruid=", "uid="] + (["rgid=", "gid="] if groups else [])
-    r = subprocess.run(["ps", *[x for c in cols for x in ("-o", c)], "-p", str(pid)], capture_output=True, text=True).stdout.split()
-    if len(r) != len(cols) or not all(x.isdigit() for x in r):
-        return f"ps gave {' '.join(r) or 'nothing'}"
+    """T's real and effective user ids (and group ids), as ps gives them, in words; one ps call an id, so that an id
+    this system's ps has no keyword for is named as such (the effective group id: gid, else egid, else svgid is not
+    taken for it)."""
+    got = ps_ids(pid, ["ruid", "uid"] + (["rgid", "gid", "egid"] if groups else []))
     name = {UID: "UID's", 0: "root's", OTHER: "OTHER's"}
-    text = f"real {name.get(int(r[0]), r[0])}, effective {name.get(int(r[1]), r[1])}"
+
+    def say(k, names):
+        return names.get(got[k], got[k]) if k in got else f"not given (ps has no {k} here)"
+    text = f"real {say('ruid', name)}, effective {say('uid', name)}"
     if groups:
         gname = {GID: "UID's group", 0: "group 0", OTHER: "OTHER's group"}
-        text += f"; group ids: real {gname.get(int(r[2]), r[2])}, effective {gname.get(int(r[3]), r[3])}"
+        eff = say("gid", gname) if "gid" in got else say("egid", gname)
+        text += f", group ids real {say('rgid', gname)}, effective {eff}"
     return text
 
 
@@ -338,7 +358,7 @@ def watcher(argv, groups=False):
     if r != "ok":
         out.append(f"P's SIGKILL to T: {call(os.kill, t, signal.SIGKILL)}")
     end = time.monotonic() + 3
-    while kit.ps_state(t) not in ("gone", "Z") and time.monotonic() < end:
+    while kit.ps_state(t) != "gone" and not kit.ps_state(t).startswith("Z") and time.monotonic() < end:
         time.sleep(0.02)
     if LINUX:
         for when in ("before", "after"):
@@ -431,11 +451,11 @@ def winch_watch(exe, mode="master", plain=None):
 
     def count():
         text = ask(cmd_w, ans_r, "T")
-        return text if mode != "member" else f"{text}; U's: {ask(ucmd_w, uans_r, 'U')}"
+        return text if mode != "member" else f"{text}, U's {ask(ucmd_w, uans_r, 'U')}"
     if mode == "member":
         u_ready = line_from(uans_r, 5.0).split()
         uname = {str(UID): "UID's", "0": "root's"}
-        out.append(f"U's exec: {'done; its ids: real ' + uname.get(u_ready[1], u_ready[1]) + ', effective ' + uname.get(u_ready[2], u_ready[2]) if u_ready[:1] == ['ready'] and len(u_ready) == 3 else 'no word from U within 5 s'}")
+        out.append(f"U's exec: {'done, its ids real ' + uname.get(u_ready[1], u_ready[1]) + ', effective ' + uname.get(u_ready[2], u_ready[2]) if u_ready[:1] == ['ready'] and len(u_ready) == 3 else 'no word from U within 5 s'}")
     ready = line_from(ans_r, 5.0).split()
     if ready[:1] != ["ready"] or len(ready) != 3:
         out.append(f"T's exec: {'T gave ' + ' '.join(ready) if ready else 'no word from T within 5 s'}")
@@ -528,7 +548,7 @@ def winch_case(setid, mode="master"):
                 kit._wait(p, 2.0)
             lines = text.decode().split("\n")
             tpid = int(lines[0][2:]) if lines and lines[0].startswith("T ") and lines[0][2:].isdigit() else None
-            if tpid and kit.ps_state(tpid) not in ("gone", "Z"):
+            if tpid and kit.ps_state(tpid) != "gone" and not kit.ps_state(tpid).startswith("Z"):
                 try:
                     os.kill(tpid, signal.SIGKILL)     # left by a P that did not end it: its number is still T's while it is not reaped
                 except OSError:

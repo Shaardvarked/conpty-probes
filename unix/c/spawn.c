@@ -8,8 +8,12 @@
  * descriptor 0 before it opens /dev/tty. The runner starts this program in a session that has no controlling
  * terminal, with /dev/null as descriptor 0.
  *
- * Where posix_spawn fails, the line says whether the call set the caller's pid variable (it held 0 before), what
- * waitpid(-1, WNOHANG) says right after the call, and, on Linux, whether /proc then lists a child of the caller.
+ * Where posix_spawn fails, the line says whether the call set the caller's pid variable (it held 0 before), whether
+ * the system then lists a child of the caller (Linux: /proc; Darwin: proc_listchildpids), what waitpid(-1, WNOHANG)
+ * says right after that, and then what waitpid(-1, WNOHANG), asked every 0.1 ms for 0.2 s at most, gives first that
+ * is not "none has exited": a child (its status, and how long after the call) or ECHILD. Every case's child before
+ * it has been waited for, so a child here is the failed call's own. An error of posix_spawnattr_setflags is given
+ * as such, not as posix_spawn's.
  *
  * setsid-open         POSIX_SPAWN_SETSID, and a file action that opens a pseudo-terminal's slave as descriptor 0
  * setsid-open-noctty  the same, the open with O_NOCTTY
@@ -39,7 +43,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 extern char **environ;
 static char self[4096];
@@ -126,6 +134,11 @@ static const char *listed_child(void)
     }
     closedir(d);
     return found ? "yes" : "no";
+#elif defined(__APPLE__)
+    pid_t kids[256];
+    int n = proc_listchildpids(getpid(), kids, (int)sizeof kids);
+    if (n < 0) return "not looked at (proc_listchildpids failed)";
+    return n > 0 ? "yes" : "no";
 #else
     return "not looked at here";
 #endif
@@ -186,21 +199,48 @@ static void one(const char *name, int run, int what)
         posix_spawnattr_setpgroup(&attr, 0);
     }
     err = posix_spawnattr_setflags(&attr, flags);
-    if (err == 0) err = posix_spawn(&pid, (what & 64) ? "/nonexistent/spawn-probe" : self, &acts, &attr, argv, environ);
+    if (err != 0) {
+        printf("%s run %d: posix_spawnattr_setflags: %s\n", name, run, en(err));
+        goto out;
+    }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    err = posix_spawn(&pid, (what & 64) ? "/nonexistent/spawn-probe" : self, &acts, &attr, argv, environ);
     close(report[1]);
     report[1] = -1;
     if (err == 0) {
         ssize_t n = read(report[0], text, sizeof text - 1);
         if (n > 0 && text[n - 1] == '\n') text[n - 1] = 0;
         waitpid(pid, &status, 0);
-        printf("%s run %d: posix_spawn: ok; %s; the child's end: %s %d\n", name, run, text[0] ? text : "the child reported nothing",
+        printf("%s run %d: posix_spawn: ok; %s; the child's end: %s %d\n", name, run, text[0] ? text : "the child's report: nothing",
                WIFEXITED(status) ? "exited" : "killed by signal", WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
     } else {
+        char listed[96];
+        snprintf(listed, sizeof listed, "%s", listed_child());
         int st, r = waitpid(-1, &st, WNOHANG), e = errno;
-        printf("%s run %d: posix_spawn: %s; the call set the caller's pid variable: %s; waitpid for any child right after: %s; "
-               "the system listed a child of the caller then: %s\n",
-               name, run, en(err), pid != 0 ? "yes" : "no", r < 0 ? en(e) : r == 0 ? "there are children, none of them has exited" : "it returned a child",
-               listed_child());
+        char later[160] = "", first[96];
+        if (r == 0) {                                     /* a child that has not exited: wait for it a little */
+            snprintf(later, sizeof later, "none within 0.2 s");
+            for (int i = 0; i < 2000; i++) {
+                usleep(100);
+                int st2;
+                pid_t w = waitpid(-1, &st2, WNOHANG);
+                if (w == 0) continue;
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+                if (w < 0) snprintf(later, sizeof later, "%s, %.1f ms after the call", en(errno), ms);
+                else snprintf(later, sizeof later, "a child, %s %d, %.1f ms after the call%s",
+                              WIFEXITED(st2) ? "exited" : "killed by signal", WIFEXITED(st2) ? WEXITSTATUS(st2) : WTERMSIG(st2), ms,
+                              pid != 0 && w == pid ? ", the number the call set" : "");
+                break;
+            }
+        }
+        if (r > 0) snprintf(first, sizeof first, "it returned a child, %s %d", WIFEXITED(st) ? "exited" : "killed by signal",
+                            WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+        printf("%s run %d: posix_spawn: %s; the call set the caller's pid variable: %s; the system listed a child of the caller then: %s; "
+               "waitpid for any child right after: %s%s%s\n",
+               name, run, en(err), pid != 0 ? "yes" : "no", listed,
+               r < 0 ? en(e) : r == 0 ? "there are children, none of them has exited" : first, later[0] ? "; what waitpid gave first after that: " : "", later);
         for (int i = 0; i < 2000 && waitpid(-1, &st, WNOHANG) >= 0; i++)      /* until there is none (at most 0.2 s) */
             usleep(100);
     }
@@ -222,7 +262,7 @@ static void tcsetpgrp_case(int run)
     pid_t h = fork();
     if (h == 0) {
         close(out[0]);
-        int master = posix_openpt(O_RDWR | O_NOCTTY), report[2], status = 0;
+        int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), report[2], status = 0;
         char text[1024] = "", slave[256];
         grantpt(master);
         unlockpt(master);

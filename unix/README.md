@@ -43,11 +43,15 @@ of process numbers. They print what happened; they judge nothing.
   `kernel.pid_max` lowered to 32768 for the run; `yama` (Linux) runs `linux/pidfdtrace.c` under each Yama
   `ptrace_scope`, 0 to 3, into `OUTDIR/yama-N`; `facts-sdk` (Darwin) builds `c/ptyfacts.c` with each Xcode's macOS SDK,
   into `OUTDIR/sdk-VERSION`; `fifth` runs `py/master_modes.py`, `c/threads.c` and (Linux) `linux/linuxmore.c` in the
-  two passes `fourth` has. `system.txt` says whom the probes ran as.
+  two passes `fourth` has. `seventh` runs the sixth batch's probes as revised after its review (`py/master_modes.py`,
+  `py/tiocsig_more.py`, `py/master_end.py`, `py/killpg.py`, `py/exit_waits_reader.py`, `c/threads.c`, `c/spawn.c`,
+  `c/ptyfacts.c`, and on Linux `linux/linuxmore.c`) in those two passes, with `refuse.py` alone as root between them
+  as `ending` has it; `seventh-rootfirst` and `seventh-user2` are to `seventh` what `rootfirst` and `user2` are to
+  `fourth`, without `refuse.py`. `system.txt` says whom the probes ran as.
 - `qemu.sh VERSION RUNS OUTDIR [WHAT]` boots a mainline kernel build in QEMU, of the machine's own architecture
   (x86_64, or aarch64 on an arm64 runner), and runs the Linux probes in it; 4.x builds are taken too; with
-  `fourth` and `ending` it boots the kernel twice, for the two passes; `facts-user` runs `c/ptyfacts.c` alone, as
-  nobody.
+  `fourth`, `ending`, `fifth` and `seventh` it boots the kernel twice, for the two passes; `facts-user` runs
+  `c/ptyfacts.c` alone, as nobody; `threadcheck` runs `c/threadcheck.c`, built static and dynamic.
 
 The workflow `unix-probes` runs `run_native.py` on GitHub's runners and `qemu.sh` once for each kernel build asked for
 (x86_64 on `qemu_runner`, aarch64 on ubuntu-24.04-arm), and `run_native.py` in the BSD guests (x86_64 or aarch64),

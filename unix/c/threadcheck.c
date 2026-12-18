@@ -2,8 +2,11 @@
  * child; the parent prints what the child printed and how it ended. Steps: "clone3" and "rseq" (what the bare system
  * calls give), "thread" (pthread_create, then pthread_join), "thread-norseq" (the same, re-run by exec with
  * GLIBC_TUNABLES=glibc.pthread.rseq=0, so the C library does not register rseq for its threads), "thread-noclone3" (the
- * same, with a seccomp filter that answers clone3 with ENOSYS, so the C library starts the thread with clone). A fault prints the
- * signal, its address and the program counter; the build's symbol table (nm -n) is saved beside the results. */
+ * same, with a seccomp filter that answers clone3 with ENOSYS, so the C library starts the thread with clone; the filter
+ * checks the call's architecture first). A fault prints the signal, its code, its address, the program counter and, on
+ * aarch64, the thread pointer register (tpidr_el0), formatted by hand and written with the bare write system call (no
+ * C library call that could touch the faulting thread's thread-local storage); the build's symbol table (nm -n) is
+ * saved beside the results. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -11,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
@@ -34,18 +38,45 @@
 
 static void out(const char *s) { ssize_t r = write(1, s, strlen(s)); (void)r; }
 
+/* a number in hexadecimal into p, no C library call; gives the end */
+static char *hexto(char *p, unsigned long v)
+{
+	char t[20];
+	int n = 0;
+	do { t[n++] = "0123456789abcdef"[v & 15]; v >>= 4; } while (v);
+	*p++ = '0'; *p++ = 'x';
+	while (n) *p++ = t[--n];
+	return p;
+}
+
+static char *textto(char *p, const char *s) { while (*s) *p++ = *s++; return p; }
+
 static void on_fault(int sig, siginfo_t *si, void *ctx)
 {
-	char b[200];
-	unsigned long pc = 0;
+	char b[200], *p = b;
+	unsigned long pc = 0, tp = 0;
 #ifdef __aarch64__
 	pc = ((ucontext_t *)ctx)->uc_mcontext.pc;
+	__asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
 #elif defined(__x86_64__)
 	pc = ((ucontext_t *)ctx)->uc_mcontext.gregs[REG_RIP];
 #endif
-	snprintf(b, sizeof b, "fault: signal %d, code %d, address %#lx, pc %#lx; ", sig, si->si_code, (unsigned long)si->si_addr, pc);
-	out(b);
-	_exit(99);
+	(void)tp;
+	p = textto(p, "fault: signal ");
+	p = hexto(p, (unsigned long)sig);
+	p = textto(p, ", code ");
+	p = hexto(p, (unsigned long)(long)si->si_code);
+	p = textto(p, ", address ");
+	p = hexto(p, (unsigned long)si->si_addr);
+	p = textto(p, ", pc ");
+	p = hexto(p, pc);
+#ifdef __aarch64__
+	p = textto(p, ", tpidr_el0 ");
+	p = hexto(p, tp);
+#endif
+	p = textto(p, "; ");
+	syscall(SYS_write, 1, b, (size_t)(p - b));
+	syscall(SYS_exit_group, 99);
 }
 
 static void *body(void *a) { (void)a; out("the thread ran; "); return NULL; }
@@ -83,7 +114,15 @@ static void bare(long nr, const char *what)
 
 static void refuse_clone3(void)
 {
+#ifdef __aarch64__
+#define THIS_ARCH AUDIT_ARCH_AARCH64
+#else
+#define THIS_ARCH AUDIT_ARCH_X86_64
+#endif
 	struct sock_filter f[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, THIS_ARCH, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_clone3, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),

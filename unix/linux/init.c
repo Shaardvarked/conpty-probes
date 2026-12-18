@@ -13,6 +13,7 @@
  * is printed where the exit status would be. One more child of PID 1 leads a
  * session of its own and only waits, until a time limit's kill ends it. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -33,6 +34,20 @@ static double now(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+/* SIGKILL to every process /proc lists but process 1, the caller and keep */
+static void kill_all_but(pid_t keep)
+{
+	DIR *d = opendir("/proc");
+	if (!d) { kill(-1, SIGKILL); return; }
+	for (struct dirent *e; (e = readdir(d));) {
+		char *end;
+		long pid = strtol(e->d_name, &end, 10);
+		if (*end || pid <= 1 || pid == (long)getpid() || pid == (long)keep) continue;
+		kill((pid_t)pid, SIGKILL);
+	}
+	closedir(d);
 }
 
 int main(void)
@@ -118,8 +133,8 @@ int main(void)
 			for (;;) {
 				pid_t w = waitpid(p, &st, limit ? WNOHANG : 0);
 				if (w == p || (w < 0 && errno != EINTR)) break;
-				if (limit && now() - t0 > limit) {     /* kill(-1) spares PID 1 and the caller */
-					kill(-1, SIGKILL);
+				if (limit && now() - t0 > limit) {     /* every process but PID 1, this one and idle (killpg.py's refusing case needs it) */
+					kill_all_but(idle);
 					while (waitpid(p, &st, 0) < 0 && errno == EINTR) ;
 					late = 1;
 					break;

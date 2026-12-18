@@ -16,9 +16,13 @@ refusing   kill(group, 0) at a group of root's processes, made by a process that
 
 mixed      (root; where the probe is not root, the case alone is run again through "sudo -n", where sudo asks
            for no password, and its items are given with a first item saying so) G, a child of the top process, leads a group and keeps root's ids; H, G's child in that group,
-           takes nobody's ids; both count SIGCONT and SIGUSR1. Then kill at the group with signal 0, SIGCONT and
-           SIGUSR1, made by a helper that becomes nobody in the top process's session (G's session), and then by
-           one that first calls setsid (another session) and becomes nobody; after each, what G and H counted.
+           takes nobody's ids and does not exec, so on the BSDs the kernel still marks it as a process whose ids
+           changed (issetugid() gives 1, where the C library has it); both count SIGCONT and SIGUSR1. Then kill
+           at the group with signal 0, SIGCONT and SIGUSR1, made by a helper that becomes nobody in the top
+           process's session (G's session), and then by one that first calls setsid (another session) and becomes
+           nobody; after each, what G and H counted.
+mixed-exec as mixed, but H execs the interpreter after it takes nobody's ids (a program that counts SIGCONT and
+           SIGUSR1 as H did), as a program started by a process that changed its ids would be.
 
 In refusing, where the probe runs as root, the probe's own kill(group, 0) at that group is given too.
 Each call is made through the interpreter's os.kill (libc's kill). On Darwin, where libc's kill sets the system
@@ -143,15 +147,40 @@ def become_nobody():
     os.setuid(nobody.pw_uid)
 
 
-def mixed():
+def issetugid():
+    """libc's issetugid() as text, or that this system's C library has none."""
+    f = getattr(kit.LIBC, "issetugid", None) if kit.LIBC is not None else None
+    return str(f()) if f is not None else "not in this system's C library"
+
+
+# H's program in mixed-exec: counts SIGCONT and SIGUSR1 through the wakeup descriptor it was given, then says it is ready
+COUNTER = """import os, signal, sys, time
+w, ready = int(sys.argv[1]), int(sys.argv[2])
+for s in (signal.SIGCONT, signal.SIGUSR1):
+    signal.signal(s, lambda n, f: None)
+signal.set_wakeup_fd(w, warn_on_full_buffer=False)
+try:
+    import ctypes
+    u = str(ctypes.CDLL(None).issetugid())
+except (ImportError, OSError, AttributeError):
+    u = "not in this system's C library"
+os.write(ready, (str(os.getpid()) + "\\t" + u + "\\n").encode())
+os.close(ready)
+while True:
+    time.sleep(1)
+"""
+
+
+def mixed(exec_h=False):
     if os.geteuid() != 0:
         try:
-            r = subprocess.run(["sudo", "-n", sys.executable, "-I", os.path.abspath(__file__), "--mixed-only"], capture_output=True, text=True, timeout=60)
+            r = subprocess.run(["sudo", "-n", sys.executable, "-I", os.path.abspath(__file__), "--mixed-exec-only" if exec_h else "--mixed-only"],
+                               capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             r = None
         if r is None or r.returncode != 0 or not r.stdout.strip():
             return ["not run here: the probe is not root, and sudo asks for a password or is not there"]
-        return ["the case ran through sudo, as root"] + r.stdout.strip().split("; ")
+        return ["run through sudo, as root: yes"] + r.stdout.strip().split("; ")
     nobody = pwd.getpwnam("nobody")
     sig = {"G": kit.Signals(), "H": kit.Signals()}
     ready_r, ready_w = os.pipe()
@@ -164,8 +193,12 @@ def mixed():
                 os.setgroups([])
                 os.setgid(nobody.pw_gid)
                 os.setuid(nobody.pw_uid)
+                if exec_h:
+                    os.set_inheritable(sig["H"].w, True)
+                    os.set_inheritable(ready_w, True)
+                    os.execv(sys.executable, [sys.executable, "-I", "-c", COUNTER, str(sig["H"].w), str(ready_w)])
                 sig["H"].watch(signal.SIGCONT, signal.SIGUSR1)
-                os.write(ready_w, f"{os.getpid()}\n".encode())
+                os.write(ready_w, f"{os.getpid()}\t{issetugid()}\n".encode())
                 while True:
                     time.sleep(1)
             sig["G"].watch(signal.SIGCONT, signal.SIGUSR1)
@@ -174,17 +207,18 @@ def mixed():
         finally:
             os._exit(0)
     os.close(ready_w)
-    line = os.read(ready_r, 32).decode().strip() if select_ready(ready_r) else ""
+    line = os.read(ready_r, 200).decode().strip() if select_ready(ready_r, 10.0) else ""
     os.close(ready_r)
-    if not line.isdigit():
+    if "\t" not in line or not line.split("\t")[0].isdigit():
         kit.end_all([g])
         kit.reap(g, 2.0)
         return ["G and H did not get ready"]
-    h = int(line)
+    h, ugid = int(line.split("\t")[0]), line.split("\t", 1)[1]
     kit.pause(0.2)
     for s in sig.values():
         s.take()
-    out = []
+    when = "after its exec" if exec_h else "after it took nobody's ids, no exec"
+    out = [f"H's issetugid() {when}: {ugid}"]
     for where, new_session in (("in G's session", False), ("in another session", True)):
         for sname, s in (("signal 0", 0), ("SIGCONT", signal.SIGCONT), ("SIGUSR1", signal.SIGUSR1)):
             def call(s=s, new_session=new_session):
@@ -208,7 +242,7 @@ def select_ready(fd, timeout=5.0):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--mixed-only"]:
-        print("; ".join(mixed()))
+    if sys.argv[1:] in (["--mixed-only"], ["--mixed-exec-only"]):
+        print("; ".join(mixed(sys.argv[1] == "--mixed-exec-only")))
         sys.exit(0)
-    kit.main("killpg", [("absent", absent), ("zombie", zombie), ("refusing", refusing), ("mixed", mixed)])
+    kit.main("killpg", [("absent", absent), ("zombie", zombie), ("refusing", refusing), ("mixed", mixed), ("mixed-exec", lambda: mixed(True))])

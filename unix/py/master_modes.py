@@ -6,22 +6,31 @@
 Each case opens a pty of its own with openpty; the top process holds both ends, the master non-blocking, the slave
 non-blocking where a case reads or writes it, and is in no session with the terminal. A "read" of the master is one
 read of up to 64 bytes, given as its length and, in packet mode, its first byte by the names of the bits it holds;
-"poll" is poll with a zero timeout for POLLIN and POLLPRI. Requests a system does not have are tried with the number
-other systems give them, and the answer (ENOTTY, EINVAL) is what is printed. Numbers not in Python's termios module:
-Darwin and the BSDs: TIOCSTOP _IO('t', 111), TIOCSTART _IO('t', 110), TIOCREMOTE _IOW('t', 105, int), TIOCUCNTL
-_IOW('t', 102, int), UIOCCMD(n) _IO('u', n); Linux: TIOCGPTPEER _IO('T', 0x41), TIOCGPKT _IOR('T', 0x38, int),
-TIOCGEXCL _IOR('T', 0x40, int), and TIOCPKT_IOCTL 0x40 everywhere; EXTPROC, where the module lacks it, 0200000 on
-Linux and 0x800 elsewhere.
+"poll" is poll with a zero timeout for POLLIN and POLLPRI. A request of one family that the other has no number for
+is not made: TIOCSTOP, TIOCSTART, TIOCREMOTE, TIOCUCNTL, UIOCCMD and TIOCEXT on Linux, TIOCGPTPEER, TIOCGPKT and
+TIOCGEXCL on Darwin and the BSDs; such an item says "not defined here". On Darwin and the BSDs every request of
+their family is made, with that family's number, also where the system's own headers no longer define it (TIOCREMOTE
+on Darwin and FreeBSD, TIOCSTI on OpenBSD), and the system's answer is printed. Numbers not in Python's termios
+module: Darwin and the BSDs: TIOCSTOP _IO('t', 111), TIOCSTART _IO('t', 110), TIOCREMOTE _IOW('t', 105, int),
+TIOCUCNTL _IOW('t', 102, int), UIOCCMD(n) _IO('u', n), TIOCEXT _IOW('t', 96, int), TIOCSTI _IOW('t', 114, char)
+where the module lacks it; Linux: TIOCGPTPEER _IO('T', 0x41), TIOCGPKT _IOR('T', 0x38, int), TIOCGEXCL
+_IOR('T', 0x40, int), and TIOCPKT_IOCTL 0x40 everywhere; EXTPROC, where the module lacks it, 0200000 on Linux and
+0x800 elsewhere. "the slave goes raw" is tcsetattr on the slave with ICANON and ECHO cleared, so that a byte that
+reaches the slave's input can be read at once and is not echoed back to the master.
 
 pkt-data      TIOCPKT on; the slave writes "abc"; poll and read of the master; TIOCGPKT where there is one.
-pkt-flush     TIOCPKT on; the slave writes "abc", unread, then tcflush(TCOFLUSH) on the slave: poll and read of the
-              master; the master writes "xyz", unread, then tcflush(TCIFLUSH) on the slave: the same; then
-              tcflush(TCIOFLUSH) on the slave: the same.
+pkt-flush     TIOCPKT on; the slave goes raw; the slave writes "abc", unread, then tcflush(TCOFLUSH) on the slave:
+              poll and read of the master; the master writes "xyz", unread, then tcflush(TCIFLUSH) on the slave:
+              the same, and a read of the slave (EAGAIN where the flush took "xyz"); then tcflush(TCIOFLUSH) on
+              the slave: the same.
 pkt-flow      TIOCPKT on; tcflow(TCOOFF) on the slave: poll and read; the slave writes "abc": its answer; poll and
               read; tcflow(TCOON) on the slave: poll and two reads.
 pkt-ixon      TIOCPKT on; the slave clears IXON: poll and read; sets it again: poll and read; then sets VSTOP to ^X:
               poll and read; then VSTOP back to ^S: poll and read.
-pkt-extproc   TIOCPKT on; the slave sets EXTPROC in its local modes: poll and read; then sets ECHO off: poll and read.
+pkt-extproc   TIOCPKT on; the slave sets EXTPROC in its local modes with tcsetattr, and whether tcgetattr then
+              gives it set: poll and read; then the slave clears ECHO: the same. Then TIOCEXT on the master with 1
+              (Darwin and the BSDs): whether EXTPROC is then set, poll and read; then the slave sets ECHO again:
+              poll and read.
 pkt-hangup    TIOCPKT on; the slave writes "abc", unread, and closes its only descriptor: poll and three reads.
 remote        TIOCREMOTE on the master (the slave in canonical mode); the master writes "ab" with no newline: the
               slave's read; the master writes nothing (a write of 0 bytes): the slave's read; the master writes
@@ -33,11 +42,19 @@ excl          TIOCEXCL on the slave; TIOCGEXCL; an open of the slave by its name
 stop-start    TIOCSTOP on the master; the slave writes "abc": its answer; read of the master; TIOCSTART on the
               master; read of the master; then tcflow(TCOOFF) on the master, the slave writes "def", read of the
               master, tcflow(TCOON) on the master, read of the master.
-queues        the slave writes 5 bytes: FIONREAD on the master, TIOCOUTQ on the slave; the master writes "seven!!"
-              (no newline): FIONREAD on the slave, TIOCOUTQ on the master; the master writes a newline: FIONREAD on
-              the slave.
+queues        the slave writes 5 bytes: FIONREAD on the master, TIOCOUTQ on the slave; the master reads them, and
+              the two again. The slave clears ECHO; the master writes "seven!!" (no newline): FIONREAD on the
+              slave, TIOCOUTQ on the master, TIOCOUTQ on the slave; the master writes a newline: FIONREAD on the
+              slave.
+queues-echo   ECHO as the terminal was made (set): the master writes "seven!!" (no newline), nothing else written
+              before: TIOCOUTQ on the slave (the echo the master has not read), FIONREAD on the master, TIOCOUTQ
+              on the master, FIONREAD on the slave; the master's read; TIOCOUTQ on the slave after it.
 gptpeer       TIOCGPTPEER on the master with O_RDWR|O_NOCTTY: the descriptor's name and the slave's.
-sti           TIOCSTI of the byte "q" on the slave and on the master (no controlling terminal); a read of the slave.
+sti           (Linux: dev.tty.legacy_tiocsti first) the slave goes raw; TIOCSTI of the byte "q" on the slave
+              and on the master, the top process having no controlling terminal; a read of the slave after each,
+              and of the master at the end.
+sti-ctty      C, the top process's child, leads a session with the slave as its controlling terminal; the slave
+              goes raw; C's TIOCSTI of "q" on its slave descriptor, and C's read of the slave then.
 """
 import fcntl
 import os
@@ -66,6 +83,8 @@ TIOCSTART = None if LINUX else _io("t", 110)
 TIOCREMOTE = None if LINUX else _iow_int("t", 105)
 TIOCUCNTL = None if LINUX else _iow_int("t", 102)
 UIOCCMD5 = None if LINUX else _io("u", 5)
+TIOCEXT = None if LINUX else _iow_int("t", 96)
+TIOCSTI = getattr(termios, "TIOCSTI", None) or (None if LINUX else 0x80000000 | (1 << 16) | (ord("t") << 8) | 114)
 TIOCGPTPEER = 0x5441 if LINUX else None
 TIOCGPKT = 0x80045438 if LINUX else None
 TIOCGEXCL = 0x80045440 if LINUX else None
@@ -154,6 +173,20 @@ def setattr_(slave, change):
         return kit.en(e.args[0])
 
 
+def raw(slave):
+    """tcsetattr on the slave with ICANON and ECHO cleared."""
+    def change(a):
+        a[3] &= ~(termios.ICANON | termios.ECHO)
+    return setattr_(slave, change)
+
+
+def extproc_now(slave, ext):
+    try:
+        return "set" if termios.tcgetattr(slave)[3] & ext else "clear"
+    except termios.error as e:
+        return kit.en(e.args[0])
+
+
 def with_pty(f):
     def run():
         master, slave = pty()
@@ -184,7 +217,7 @@ def pkt_data(master, slave, held):
 
 @with_pty
 def pkt_flush(master, slave, held):
-    items = [pkt_on(master), f"the slave's write of \"abc\": {write(slave, b'abc')}"]
+    items = [pkt_on(master), f"the slave goes raw: {raw(slave)}", f"the slave's write of \"abc\": {write(slave, b'abc')}"]
     kit.pause(0.1)
     items.append(f"tcflush(TCOFLUSH) on the slave: {kit.ok(termios.tcflush, slave, termios.TCOFLUSH)}")
     items += look(master, "after it", 2)
@@ -239,12 +272,22 @@ def pkt_extproc(master, slave, held):
     def on(a):
         a[3] |= ext
 
-    def echo_off(a):
-        a[3] &= ~termios.ECHO
-    items.append(f"the slave sets EXTPROC: {setattr_(slave, on)}")
+    def echo(set_it):
+        def change(a):
+            a[3] = a[3] | termios.ECHO if set_it else a[3] & ~termios.ECHO
+        return change
+    items.append(f"the slave sets EXTPROC with tcsetattr: {setattr_(slave, on)}")
+    items.append(f"EXTPROC then, as tcgetattr on the slave gives it: {extproc_now(slave, ext)}")
     items += look(master, "after it")
-    items.append(f"the slave clears ECHO, EXTPROC set: {setattr_(slave, echo_off)}")
+    items.append(f"the slave clears ECHO: {setattr_(slave, echo(False))}")
+    items.append(f"EXTPROC then: {extproc_now(slave, ext)}")
     items += look(master, "after it")
+    items.append(f"TIOCEXT on the master with 1: {call(master, TIOCEXT, 1)}")
+    if TIOCEXT is not None:
+        items.append(f"EXTPROC after TIOCEXT: {extproc_now(slave, ext)}")
+        items += look(master, "after TIOCEXT")
+        items.append(f"the slave sets ECHO again: {setattr_(slave, echo(True))}")
+        items += look(master, "after it")
     return items
 
 
@@ -322,13 +365,34 @@ def queues(master, slave, held):
     items = [f"the slave's write of 5 bytes: {write(slave, b'12345')}"]
     kit.pause(0.1)
     items += [f"FIONREAD on the master: {get_int(master, termios.FIONREAD)}", f"TIOCOUTQ on the slave: {get_int(slave, termios.TIOCOUTQ)}"]
+    items.append(f"the master's read then: {read_plain(master)}")
+    kit.pause(0.1)
+    items += [f"FIONREAD on the master after that read: {get_int(master, termios.FIONREAD)}",
+              f"TIOCOUTQ on the slave after that read: {get_int(slave, termios.TIOCOUTQ)}"]
+
+    def echo_off(a):
+        a[3] &= ~termios.ECHO
+    items.append(f"the slave clears ECHO: {setattr_(slave, echo_off)}")
     items.append(f"the master's write of \"seven!!\": {write(master, b'seven!!')}")
     kit.pause(0.1)
-    items += [f"FIONREAD on the slave: {get_int(slave, termios.FIONREAD)}", f"TIOCOUTQ on the master: {get_int(master, termios.TIOCOUTQ)}"]
+    items += [f"FIONREAD on the slave: {get_int(slave, termios.FIONREAD)}", f"TIOCOUTQ on the master: {get_int(master, termios.TIOCOUTQ)}",
+              f"TIOCOUTQ on the slave then: {get_int(slave, termios.TIOCOUTQ)}"]
     nl = write(master, b"\n")
     items.append(f"the master's write of a newline: {nl}")
     kit.pause(0.1)
     items.append(f"FIONREAD on the slave then: {get_int(slave, termios.FIONREAD)}")
+    return items
+
+
+@with_pty
+def queues_echo(master, slave, held):
+    items = [f"the master's write of \"seven!!\", ECHO set: {write(master, b'seven!!')}"]
+    kit.pause(0.1)
+    items += [f"TIOCOUTQ on the slave: {get_int(slave, termios.TIOCOUTQ)}", f"FIONREAD on the master: {get_int(master, termios.FIONREAD)}",
+              f"TIOCOUTQ on the master: {get_int(master, termios.TIOCOUTQ)}", f"FIONREAD on the slave: {get_int(slave, termios.FIONREAD)}"]
+    items.append(f"the master's read then: {read_plain(master)}")
+    kit.pause(0.1)
+    items.append(f"TIOCOUTQ on the slave after that read: {get_int(slave, termios.TIOCOUTQ)}")
     return items
 
 
@@ -346,21 +410,46 @@ def gptpeer(master, slave, held):
             f"its flags: {kit.flags_text(kit.raw_fcntl(fd, fcntl.F_GETFL))}"]
 
 
+def legacy_tiocsti():
+    p = "/proc/sys/dev/tty/legacy_tiocsti"
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError as e:
+        return kit.en(e.errno)
+
+
 @with_pty
 def sti(master, slave, held):
-    items = [f"TIOCSTI of \"q\" on the slave: {call(slave, termios.TIOCSTI, b'q')}"]
+    items = [f"dev.tty.legacy_tiocsti: {legacy_tiocsti()}"] if LINUX else []
+    items.append(f"the slave goes raw: {raw(slave)}")
+    items.append(f"TIOCSTI of \"q\" on the slave: {call(slave, TIOCSTI, b'q')}")
     kit.pause(0.1)
     items.append(f"the slave's read then: {read_plain(slave)}")
-    items.append(f"TIOCSTI of \"q\" on the master: {call(master, termios.TIOCSTI, b'q')}")
+    items.append(f"TIOCSTI of \"q\" on the master: {call(master, TIOCSTI, b'q')}")
     kit.pause(0.1)
     items.append(f"the slave's read then: {read_plain(slave)}")
     items.append(f"the master's read then: {read_plain(master)}")
     return items
 
 
+@with_pty
+def sti_ctty(master, slave, held):
+    def c_side():
+        os.close(master)
+        kit.take_terminal(slave)
+        r = raw(slave)
+        sent = call(slave, TIOCSTI, b"q")
+        kit.pause(0.1)
+        return "; ".join([f"C's slave goes raw: {r}", f"C's TIOCSTI of \"q\" on its slave descriptor: {sent}", f"C's read of the slave then: {read_plain(slave)}"])
+    text = kit.in_a_child(c_side, 10.0)
+    items = [f"dev.tty.legacy_tiocsti: {legacy_tiocsti()}"] if LINUX else []
+    return items + (text.split("; ") if text else ["C gave no answer within 10 s"])
+
+
 CASES = [("pkt-data", pkt_data), ("pkt-flush", pkt_flush), ("pkt-flow", pkt_flow), ("pkt-ixon", pkt_ixon), ("pkt-extproc", pkt_extproc),
          ("pkt-hangup", pkt_hangup), ("remote", remote), ("ucntl", ucntl), ("excl", excl), ("stop-start", stop_start), ("queues", queues),
-         ("gptpeer", gptpeer), ("sti", sti)]
+         ("queues-echo", queues_echo), ("gptpeer", gptpeer), ("sti", sti), ("sti-ctty", sti_ctty)]
 
 if __name__ == "__main__":
     kit.main("master_modes", CASES)

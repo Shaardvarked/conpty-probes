@@ -18,7 +18,11 @@
  *                     instance. epoll_wait (zero timeout) before anything; after O writes "xyz" and a newline on the
  *                     master; a read of the slave; after O closes the master, epoll_wait for up to 0.5 s, a read
  *                     and a 1-byte write on the slave.
- * connector           O opens a NETLINK_CONNECTOR socket, joins CN_IDX_PROC and sends PROC_CN_MCAST_LISTEN; then C,
+ * connector           first, where O stands: its PID namespace as /proc/self/ns/pid names it (pid:[4026531836] is the
+ *                     first, the one namespace whose listen requests the process connector takes) and whether
+ *                     /proc/self/net/connector is there (it is made in the first network namespace alone, where the
+ *                     connector's kernel socket is, and where the kernel has the connector).
+ *                     O opens a NETLINK_CONNECTOR socket, joins CN_IDX_PROC and sends PROC_CN_MCAST_LISTEN; then C,
  *                     O's child, calls setsid and _exit(3). The answers of socket, bind and send; the
  *                     acknowledgement's error number; and, in the order they came within 1 s, the events whose
  *                     process is C: fork (and whether its parent is O), sid, exit (its exit_code and exit_signal).
@@ -31,8 +35,8 @@
  *                     pidfds, waitid on C's pidfd with WEXITED, WNOHANG and WNOWAIT, and kill(C, 0). T then ends,
  *                     the process's last thread: 0.2 s later the polls, and waitid on the pidfd with WEXITED and
  *                     WNOHANG.
- * seize               C, O's child, lets any process trace it (prctl PR_SET_PTRACER, PR_SET_PTRACER_ANY) and
- *                     counts SIGUSR2. D, another child of O, calls PTRACE_SEIZE on C. At each step: C as /proc shows
+ * seize               C, O's child, lets any process trace it (prctl PR_SET_PTRACER, PR_SET_PTRACER_ANY). D,
+ *                     another child of O, calls PTRACE_SEIZE on C. At each step: C as /proc shows
  *                     it, the poll of C's pidfd, and O's waitid on C's number with WSTOPPED, WCONTINUED, WEXITED,
  *                     WNOHANG and WNOWAIT, which reaps nothing. Steps: after the seize; D's PTRACE_INTERRUPT and
  *                     D's wait for C (its status, and the ptrace event in it); D's PTRACE_CONT; O's SIGSTOP to C,
@@ -250,8 +254,20 @@ static void epoll_slave(void)
 
 /* ---- the process connector */
 
+/* what /proc/self/ns/pid names: pid:[4026531836] is the first PID namespace (its inode number is fixed, 0xEFFFFFFC) */
+static const char *pid_ns(void)
+{
+	static char out[96];
+	ssize_t n = readlink("/proc/self/ns/pid", out, sizeof out - 1);
+	if (n < 0) return en(errno);
+	out[n] = 0;
+	return out;
+}
+
 static void connector(void)
 {
+	item("O's PID namespace, as /proc/self/ns/pid names it (the first namespace's is pid:[4026531836]): %s", pid_ns());
+	item("/proc/self/net/connector: %s", access("/proc/self/net/connector", F_OK) == 0 ? "there" : en(errno));
 	int sk = socket(PF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_CONNECTOR);
 	item("socket(PF_NETLINK, NETLINK_CONNECTOR): %s", sk < 0 ? en(errno) : "opens");
 	if (sk < 0) return;
@@ -425,7 +441,6 @@ static void seize(void)
 	if (c == 0) {
 		role = "C";
 		close(rep_r);
-		set_handler(SIGUSR2, h_usr2);
 		prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
 		rec("ready");
 		idle();
@@ -455,7 +470,7 @@ static void seize(void)
 	track(d);
 	int pfd = pidfd_open_(c, 0);
 	const int look = WSTOPPED | WCONTINUED | WEXITED | WNOHANG | WNOWAIT;
-#define STEP(letter, what) do { long t_ = now_us(); char k_ = letter; ssize_t r_ = write(d_cmd[1], &k_, 1); (void)r_; \
+#define STEP(letter, what) do { long t_ = now_us() + 1; char k_ = letter;     /* D's answer comes after O's write: later than t_ */ ssize_t r_ = write(d_cmd[1], &k_, 1); (void)r_; \
 	item("%s: %s", what, or_none(said("D", "did ", t_, 3000))); } while (0)
 #define LOOK(when) do { msleep(100); item("C %s, as /proc shows it: %s", when, proc_text(c)); \
 	if (pfd >= 0) item("poll of C's pidfd %s: %s", when, poll_in(pfd)); \
@@ -509,6 +524,7 @@ static void vhangup_case(void)
 		role = "L";
 		close(m);
 		close(rep_r);
+		close(mcmd[1]);                     /* O's alone: its close ends M */
 		set_handler(SIGHUP, h_hup);
 		set_handler(SIGCONT, h_cont);
 		setsid();
@@ -524,8 +540,12 @@ static void vhangup_case(void)
 				if (r != 1) _exit(0);
 				char c = 'm';
 				ssize_t w = write(s, &c, 1);
+				int we = errno;
 				int t = open("/dev/tty", O_RDWR | O_NOCTTY | O_NONBLOCK);
-				recf("did write %s, /dev/tty %s", w < 0 ? en(errno) : "writes 1", t < 0 ? en(errno) : "opens");
+				int te = errno;
+				char wt[32];
+				snprintf(wt, sizeof wt, "%s", w < 0 ? en(we) : "writes 1");
+				recf("did write %s, /dev/tty %s", wt, t < 0 ? en(te) : "opens");
 				if (t >= 0) close(t);
 			}
 		}
@@ -557,7 +577,9 @@ static void vhangup_case(void)
 	{ ssize_t r = write(mcmd[1], "w", 1); (void)r; }
 	item("M's 1-byte write on the slave then, and its open of /dev/tty: %s", or_none(said("M", "did ", t3, 3000)));
 	pid_t g = tcgetpgrp(m);
-	item("tcgetpgrp on the master then: %s", g < 0 ? en(errno) : g == l ? "L's group" : "another group");
+	char gt[48];
+	snprintf(gt, sizeof gt, "the number %ld", (long)g);
+	item("tcgetpgrp on the master then: %s", g < 0 ? en(errno) : g == l ? "L's group" : gt);
 	close(mcmd[1]);
 	close(m);
 }

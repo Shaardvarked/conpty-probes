@@ -12,7 +12,9 @@
  *          flag words in hexadecimal and the names of the flags that are set, the control characters, the speeds)
  *          and its window size; whether tcgetattr on the master gives the same settings and speeds. The speeds,
  *          and the speed bits of c_cflag, are what the C library makes of the kernel's; Linux's C libraries differ
- *          there.
+ *          there. Where the headers define CBAUD and CIBAUD (Linux), c_cflag's two speed fields as numbers too.
+ * A "read" of the slave or of the master in erase and utf8 reads on until a newline has come, or until 100 ms pass
+ * with nothing more (a line can reach the master in two pieces).
  * erase    the terminal as it is made (canonical mode, ECHO set): the top process writes five bytes to the master,
  *          the two bytes of the letter e with an acute accent in UTF-8 (c3 a9), the terminal's erase character, the
  *          letter x and a newline; what the slave then reads, and what the master reads back as the echo, in
@@ -26,8 +28,9 @@
  *          the word-erase character (VWERASE) and "x"; two multibyte characters and "x", then the line-kill
  *          character (VKILL) and "y".
  * open     openpty (from libutil where the system keeps it there): its answer, the names of its two ends with
- *          digits written as N, and their close-on-exec flags; then an open of /dev/ptmx by path (O_RDWR,
- *          O_NOCTTY) and, on OpenBSD, of /dev/ptm: the answer, ttyname of what opened, and ptsname of it.
+ *          digits written as N, and their close-on-exec flags; whether /dev/ptmx is a symbolic link, and to what;
+ *          then an open of /dev/ptmx by path (O_RDWR, O_NOCTTY) and, on OpenBSD, of /dev/ptm: the answer, ttyname
+ *          of what opened, and ptsname of it.
  *
  * The process is not a session leader and opens the slave with O_NOCTTY. It reads the master empty and closes the
  * master before the slave. */
@@ -304,16 +307,24 @@ static const char *hex(const unsigned char *b, ssize_t n)
 	return p;
 }
 
-/* what one descriptor gives within ms milliseconds: its bytes in hexadecimal */
+/* what one descriptor gives within ms milliseconds: its bytes in hexadecimal. It reads on until a newline has come,
+ * or until 100 ms pass with nothing more, so that a line that comes in two pieces is read whole. */
 static const char *take(int fd, int ms)
 {
 	unsigned char b[64];
+	ssize_t have = 0;
 	struct pollfd p = { fd, POLLIN, 0 };
 	if (poll(&p, 1, ms) <= 0) return "nothing within the wait";
-	ssize_t n = read(fd, b, sizeof b);
-	if (n < 0) return en(errno);
-	if (n == 0) return "end of file";
-	return hex(b, n);
+	for (;;) {
+		ssize_t n = read(fd, b + have, sizeof b - (size_t)have);
+		if (n < 0 && !have) return en(errno);
+		if (n == 0 && !have) return "end of file";
+		if (n <= 0) break;
+		have += n;
+		if (memchr(b, '\n', (size_t)have) || have == (ssize_t)sizeof b) break;
+		if (poll(&p, 1, 100) <= 0) break;
+	}
+	return hex(b, have);
 }
 
 static void erase_once(int m, int s, const char *when)
@@ -335,10 +346,8 @@ static void send_seq(int m, int s, const char *when, const char *what, const uns
 	buf[n] = '\n';
 	ssize_t w = write(m, buf, n + 1);
 	if (w != (ssize_t)(n + 1)) { item("%s, %s: the write gave %s", when, what, w < 0 ? en(errno) : "a short write"); return; }
-	const char *sr = take(s, 1000);
-	char keep[200];
-	snprintf(keep, sizeof keep, "%s", sr);
-	item("%s, %s: the slave reads %s; the master reads back %s", when, what, keep, take(m, 500));
+	item("%s, %s, what the slave reads: %s", when, what, take(s, 1000));
+	item("%s, %s, what the master reads back: %s", when, what, take(m, 500));
 }
 
 static void utf8_once(int m, int s, const char *when)
@@ -376,6 +385,13 @@ static void opens(int run)
 		item("the close-on-exec flags of its master and slave: %s and %s", cloexec(am), cloexec(as));
 		close(as);
 		close(am);
+	}
+	{
+		char target[256];
+		ssize_t n = readlink("/dev/ptmx", target, sizeof target - 1);
+		int le = errno;
+		if (n >= 0) target[n] = 0;
+		item("/dev/ptmx as a link: %s%s", n >= 0 ? "a link to " : le == EINVAL ? "not a link" : en(le), n >= 0 ? target : "");
 	}
 	const char *paths[] = { "/dev/ptmx",
 #ifdef __OpenBSD__
@@ -457,6 +473,10 @@ static void pair(int run)
 		item("VDSUSP: not defined");
 #endif
 		item("cfgetispeed and cfgetospeed, as numbers: %lu and %lu", (unsigned long)cfgetispeed(&t), (unsigned long)cfgetospeed(&t));
+#if defined(CBAUD) && defined(CIBAUD)
+		item("c_cflag's output speed bits (CBAUD) and input speed bits (CIBAUD, shifted down), as numbers: %lu and %lu",
+		     (unsigned long)(t.c_cflag & CBAUD), (unsigned long)((t.c_cflag & CIBAUD) / ((CIBAUD) & -(CIBAUD)) ));
+#endif
 		item("B38400 as a number: %lu", (unsigned long)B38400);
 	}
 	if (tcgetattr(m, &tm) != 0) item("tcgetattr on the master: %s", en(errno));
@@ -492,6 +512,7 @@ static void pair(int run)
 		struct termios u = t;
 		if (was) u.c_iflag &= ~(tcflag_t)IUTF8; else u.c_iflag |= IUTF8;
 		item("tcsetattr that %s IUTF8: %s", was ? "clears" : "sets", tcsetattr(s, TCSANOW, &u) == 0 ? "0" : en(errno));
+		if (tcgetattr(s, &u) == 0) item("IUTF8 after it: %s", (u.c_iflag & IUTF8) ? "set" : "clear");
 		utf8_once(m, s, was ? "with IUTF8 cleared" : "with IUTF8 set");
 	}
 #else

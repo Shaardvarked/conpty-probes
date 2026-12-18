@@ -20,9 +20,13 @@
  *                      0.3 s before, while F is stopped, and after O's SIGCONT to F's group (F sets SIGTSTP and
  *                      SIGCONT to their default actions first); ps for F while it is
  *                      stopped; what L's waitpid for F with WUNTRACED and WCONTINUED gave.
- *   signal-main-blocks F as in stopped-threads, with a handler for SIGINT that records which thread ran it; F's main
- *                      thread blocks SIGINT, W1 does not. TIOCSIG SIGINT; 0.3 s later the thread that ran it.
+ *   signal-main-blocks F as in stopped-threads, with a handler for SIGINT that records which thread ran it (main, W1
+ *                      or W2, by a tag each thread sets for itself as it starts); F's main thread blocks SIGINT,
+ *                      W1 and W2 do not. TIOCSIG SIGINT; 0.3 s later the thread that ran it.
  *   signal-none-block  the same, no thread blocking SIGINT.
+ * In stopped-threads and the signal cases F tells O it is ready once its handler, its threads and its mask are set,
+ * and O waits for that. In leader-main-exits on Darwin, libproc's record of L is given too (proc_pidinfo:
+ * PROC_PIDTBSDINFO's pbi_status, PROC_PIDTASKINFO's pti_threadnum). A pthread_create that fails is given as a result.
  * A "read" of the master is one read of up to 64 bytes; "poll" is poll with a zero timeout for POLLIN.
  * usage: threads [RUNS] [case ...] */
 #if defined(__linux__)
@@ -45,6 +49,10 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/proc_info.h>
+#endif
 
 #ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS MAP_ANON
@@ -281,6 +289,28 @@ static int tiocsig(int m, int sig)
 #endif
 }
 
+#ifdef __APPLE__
+/* libproc's record of a process: its status as PROC_PIDTBSDINFO gives it, and its threads as PROC_PIDTASKINFO counts them */
+static const char *libproc_text(pid_t pid)
+{
+	static char buf[200];
+	static const char *names[] = { "0", "SIDL", "SRUN", "SSLEEP", "SSTOP", "SZOMB" };
+	struct proc_bsdinfo bi;
+	struct proc_taskinfo ti;
+	int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi);
+	int e = errno;
+	char a[80], b[80];
+	if (n == (int)sizeof bi) snprintf(a, sizeof a, "pbi_status %s", bi.pbi_status < 6 ? names[bi.pbi_status] : "out of range");
+	else snprintf(a, sizeof a, "PROC_PIDTBSDINFO gave %d bytes (%s)", n, n <= 0 ? en(e) : "short");
+	n = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti);
+	e = errno;
+	if (n == (int)sizeof ti) snprintf(b, sizeof b, "pti_threadnum %d", ti.pti_threadnum);
+	else snprintf(b, sizeof b, "PROC_PIDTASKINFO gave %d bytes (%s)", n, n <= 0 ? en(e) : "short");
+	snprintf(buf, sizeof buf, "%s, %s", a, b);
+	return buf;
+}
+#endif
+
 /* ---- leader-main-exits */
 
 static int go_t[2];
@@ -315,7 +345,13 @@ static void leader_main_exits(int m, const char *name)
 		}
 		(void)s;
 		pthread_t t;
-		pthread_create(&t, NULL, t_waits, NULL);
+		int e = pthread_create(&t, NULL, t_waits, NULL);
+		if (e) {
+			char b[64];
+			snprintf(b, sizeof b, "L ready, but pthread_create gave %s\n", en(e));
+			say(b);
+			_exit(1);
+		}
 		say("L ready\n");
 		pthread_exit(NULL);
 	}
@@ -329,8 +365,18 @@ static void leader_main_exits(int m, const char *name)
 		return;
 	}
 	pid_t d = (pid_t)atol(dpid);
+	if (got[0]) {                             /* pthread_create failed: L said so and exited */
+		item("L's thread: %s", got + 2);
+		item("L's wait status: %s", reap(l, 3000));
+		close(go_t[1]);
+		kill(d, SIGKILL);
+		return;
+	}
 	msleep(300);
 	item("ps for L 0.3 s after its main thread's pthread_exit: %s", ps_state(l));
+#ifdef __APPLE__
+	item("libproc's record of L then: %s", libproc_text(l));
+#endif
 	int st;
 	pid_t w = waitpid(l, &st, WNOHANG);
 	item("waitpid(L, WNOHANG) then: %s", w == 0 ? "nothing to report" : w < 0 ? en(errno) : status_text(st));
@@ -407,11 +453,12 @@ static void readers_hangup(int *mp, const char *name)
 /* ---- stopped-threads, signal-* */
 
 static volatile long *counts;           /* shared with O: F's main thread, W1, W2 */
-static pthread_t main_thread;
+static __thread int tag;                /* each thread's own: 0 main, 1 W1, 2 W2 */
 
 static void *counter(void *a)
 {
 	long i = (long)a;
+	tag = (int)i;
 	for (;;) {
 		counts[i]++;
 		msleep(1);
@@ -422,7 +469,7 @@ static void *counter(void *a)
 static void on_int(int n)
 {
 	(void)n;
-	say(pthread_equal(pthread_self(), main_thread) ? "SIGINT ran in the main thread\n" : "SIGINT ran in W1\n");
+	say(tag == 1 ? "SIGINT ran in W1\n" : tag == 2 ? "SIGINT ran in W2\n" : "SIGINT ran in the main thread\n");
 }
 
 /* L leads the session; F, its child, leads a group of its own, the foreground group. mode 0: counters; 1: main
@@ -438,7 +485,7 @@ static pid_t start_f(int m, const char *name, int mode, pid_t *fp)
 			setpgid(0, 0);
 			signal(SIGTSTP, SIG_DFL);           /* whatever the harness's own disposition was */
 			signal(SIGCONT, SIG_DFL);
-			main_thread = pthread_self();
+			tag = 0;
 			if (mode) {
 				struct sigaction sa;
 				memset(&sa, 0, sizeof sa);
@@ -446,14 +493,18 @@ static pid_t start_f(int m, const char *name, int mode, pid_t *fp)
 				sigaction(SIGINT, &sa, NULL);
 			}
 			pthread_t w1, w2;
-			pthread_create(&w1, NULL, counter, (void *)1L);
-			pthread_create(&w2, NULL, counter, (void *)2L);
+			int e1 = pthread_create(&w1, NULL, counter, (void *)1L);
+			int e2 = pthread_create(&w2, NULL, counter, (void *)2L);
 			if (mode == 1) {
 				sigset_t set;
 				sigemptyset(&set);
 				sigaddset(&set, SIGINT);
 				pthread_sigmask(SIG_BLOCK, &set, NULL);
 			}
+			char rb[96];
+			if (e1 || e2) snprintf(rb, sizeof rb, "ready F, but pthread_create gave %s and %s\n", e1 ? en(e1) : "0", e2 ? en(e2) : "0");
+			else snprintf(rb, sizeof rb, "ready F\n");
+			say(rb);
 			for (;;) {
 				counts[0]++;
 				msleep(1);
@@ -478,9 +529,11 @@ static pid_t start_f(int m, const char *name, int mode, pid_t *fp)
 			if (WIFEXITED(st) || WIFSIGNALED(st)) _exit(0);
 		}
 	}
-	char got[64];
+	char got[64], ready[96];
 	if (!wait_for("F ", got, sizeof got, 5000)) return -l;
 	*fp = (pid_t)atol(got);
+	if (!wait_for("ready F", ready, sizeof ready, 5000)) { item("F did not say it was ready"); return -l; }
+	if (ready[0]) item("F's threads: %s", ready + 2);
 	return l;
 }
 

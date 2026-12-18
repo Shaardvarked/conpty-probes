@@ -151,8 +151,8 @@ def run(out, outfile, label, cmd, timeout, env=None, own=False):
             f.write(f"##### exit {p.wait(timeout=timeout)}\n")
         except subprocess.TimeoutExpired:
             pids = descendants(p.pid)                  # a probe's own children too; it is not there to end them
-            if wrap[:1] == ["sudo"]:                   # root's processes: this program may not signal them itself
-                subprocess.run(["sudo", "-n", "kill", "-9", *map(str, pids)], capture_output=True)
+            if wrap[:1] == ["sudo"]:                   # root's processes, sudo's own among them: this program may not signal them itself
+                subprocess.run(["sudo", "-n", "kill", "-9", str(p.pid), *map(str, pids)], capture_output=True)
             for pid in pids:
                 try:
                     os.kill(pid, 9)
@@ -166,7 +166,9 @@ def run(out, outfile, label, cmd, timeout, env=None, own=False):
                 f.write(f"##### timeout after {timeout} s, and SIGKILL did not end it\n")
 
 
-FOLLOWUP = {"tty_master": ("queues-other-ways",)}     # the cases added after the last whole run; and spawn_fail with the word threads
+FOLLOWUP = {"tty_master": ("queues-other-ways",)}
+SEVENTH_WORDS = ("seventh", "seventh-user2", "seventh-rootfirst")   # seventh: the user's pass, refuse alone as root, the root's pass; -user2 and
+                                                                    # -rootfirst: as user2 and rootfirst are to fourth (no refuse)     # the cases added after the last whole run; and spawn_fail with the word threads
 
 
 def second(runs, out, notes, py, refuse=True):
@@ -272,9 +274,11 @@ def as_user(out, other=None):
     place = Path(tempfile.mkdtemp(prefix="probes-", dir="/tmp"))
     shutil.copytree(HERE / "py", place / "py", ignore=shutil.ignore_patterns("__pycache__"))
     (place / "bin").mkdir()
-    for d in (place, place / "py", place / "bin"):
+    (place / "c").mkdir()
+    shutil.copy2(HERE / "c" / "winch.c", place / "c" / "winch.c")      # refuse.py's *-winch cases build it
+    for d in (place, place / "py", place / "bin", place / "c"):
         d.chmod(0o755)
-    for f in (place / "py").iterdir():
+    for f in [*(place / "py").iterdir(), place / "c" / "winch.c"]:
         f.chmod(0o644)
     PYDIR, BINDIR = place / "py", place / "bin"
     WRAP = ([] if os.geteuid() == 0 else ["sudo", "-n"]) + [sys.executable, "-I", str(PYDIR / "asuser.py"), str(uid), str(gid), "--"]
@@ -350,6 +354,31 @@ def fifth_pass(runs, out, notes, py):
     exe = build(out, HERE / "c" / "threads.c", "threads", notes, first=("-pthread",))
     if exe:
         run(out, "threads", f"threads {runs}", [str(exe), str(runs)], 300)
+    if os.uname().sysname == "Linux":
+        exe = build(out, HERE / "linux" / "linuxmore.c", "linuxmore", notes, first=("-pthread",))
+        for case in LINUXMORE if exe else []:
+            for n in range(1, runs + 1):
+                run(out, "linuxmore", f"linuxmore {case} {n}", [str(exe), case, str(n)], 120)
+
+
+SEVENTH_PY = [("master_modes", 600), ("tiocsig_more", 600), ("master_end", 900), ("killpg", 600), ("exit_waits_reader", 600)]
+
+
+def seventh_pass(runs, out, notes, py):
+    """One pass of the seventh batch (the sixth batch's probes as revised after its review): py/master_modes.py,
+    py/tiocsig_more.py, py/master_end.py, py/killpg.py, py/exit_waits_reader.py, c/spawn.c, c/threads.c, c/ptyfacts.c
+    and, on Linux, linux/linuxmore.c."""
+    for name, limit in SEVENTH_PY:
+        run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), limit)
+    exe = build(out, HERE / "c" / "spawn.c", "spawn_any", notes)
+    if exe:
+        run(out, "spawn_any", f"spawn_any {runs}", [str(exe), str(runs)], 300)
+    exe = build(out, HERE / "c" / "threads.c", "threads", notes, first=("-pthread",))
+    if exe:
+        run(out, "threads", f"threads {runs}", [str(exe), str(runs)], 300)
+    exe = build(out, HERE / "c" / "ptyfacts.c", "ptyfacts", notes, first=("-lutil",))
+    if exe:
+        run(out, "ptyfacts", f"ptyfacts {runs}", [str(exe), str(runs)], 120)
     if os.uname().sysname == "Linux":
         exe = build(out, HERE / "linux" / "linuxmore.c", "linuxmore", notes, first=("-pthread",))
         for case in LINUXMORE if exe else []:
@@ -512,6 +541,8 @@ def work(runs, out, only="all"):
             run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
         elif only == "fifth":
             fifth_pass(runs, second_out, root_notes, py)
+        elif only in SEVENTH_WORDS:
+            seventh_pass(runs, second_out, root_notes, py)
         else:
             fourth_pass(runs, second_out, root_notes, py, False)
         (second_out / "notes.txt").write_text("\n".join(dict.fromkeys(root_notes)) + ("\n" if root_notes else ""))
@@ -520,12 +551,12 @@ def work(runs, out, only="all"):
         (second_out / "bin").rmdir()
 
     global OTHER
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth"):
-        if only == "rootfirst":
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth") + SEVENTH_WORDS:
+        if only in ("rootfirst", "seventh-rootfirst"):
             root_pass(True)
             notes.append("the pass as root ran first (out/as-root), then the pass as a user that is not root")
         other = None
-        if only == "user2":
+        if only in ("user2", "seventh-user2"):
             other = make_user(notes)
             OTHER = other[0]
         whom, place = as_user(out, other)
@@ -539,6 +570,8 @@ def work(runs, out, only="all"):
             fourth_pass(runs, out, notes, py, True)
         elif only == "fifth":
             fifth_pass(runs, out, notes, py)
+        elif only in SEVENTH_WORDS:
+            seventh_pass(runs, out, notes, py)
         elif only == "ending":
             run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
         else:
@@ -546,16 +579,16 @@ def work(runs, out, only="all"):
                 run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
         if place:
             shutil.rmtree(place, ignore_errors=True)
-        if only == "ending":
+        if only in ("ending", "seventh"):
             refuse_alone(runs, out, notes)
-        if only in ("fourth", "ending", "fifth"):
+        if only in ("fourth", "ending", "fifth", "seventh"):
             root_pass(False)
         PYDIR_RESET()
     elif only == "refuse":
         system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth"):
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth") + SEVENTH_WORDS:
         pass
     elif only == "pidmax":
         pidmax(out, notes)
@@ -615,9 +648,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth"):
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk or fifth")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, seventh, seventh-user2 or seventh-rootfirst")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
