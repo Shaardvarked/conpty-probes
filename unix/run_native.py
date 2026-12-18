@@ -19,6 +19,8 @@ added to py/tty_master.py (FOLLOWUP) and py/kq_signal.py (exec) after the second
 
 "anchor" (Darwin) runs darwin/anchor.c, as this program's user and then as root through sudo where sudo asks for no
 password, into OUTDIR/anchor.txt.
+"eighth" runs py/leader_ends.py in the two passes "fourth" has, and on Darwin then darwin/anchor_more.c as "anchor"
+runs darwin/anchor.c, into OUTDIR/anchor_more.txt.
 "fifth" runs py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux, linux/linuxmore.c, in
 the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
@@ -425,6 +427,24 @@ def third(runs, out, notes):
     notes.append(f"sudo without a password: {'yes' if sudo else 'no'}")
 
 
+def anchor_more(runs, out, notes):
+    """Darwin: darwin/anchor_more.c (the eighth batch), built with darwin/anchor.c, which it includes, signed and run as
+    anchor is, into OUT/anchor_more.txt."""
+    exe = build(out, HERE / "darwin" / "anchor_more.c", "anchor_more", notes)
+    if not exe:
+        return
+    r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        notes.append(f"codesign of anchor_more failed: {r.stderr.strip()[:300]}")
+    run(out, "anchor_more", f"anchor_more {runs}", [str(exe), str(runs)], 1800)
+    if os.geteuid() == 0:
+        notes.append("anchor_more ran as root alone: this program is root")
+    elif has_sudo():
+        run(out, "anchor_more", f"anchor_more {runs} as root", ["sudo", "-n", str(exe), str(runs)], 1800)
+    else:
+        notes.append("no pass of anchor_more as root: sudo asks for a password or is not there")
+
+
 def anchor(runs, out, notes):
     """Darwin: darwin/anchor.c, the calls a session's anchor makes on macOS, signed ad hoc with the debugger
     entitlement of darwin/debugger.plist; run as this program's user, then as root through sudo where sudo asks for no
@@ -565,6 +585,8 @@ def work(runs, out, only="all"):
         root_notes = ["the pass as root ran first, before the pass as a user that is not root"] if first else []
         if only == "ending":
             run(second_out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        elif only == "eighth":
+            run(second_out, "leader_ends", f"leader_ends {runs}", py("leader_ends.py", str(runs)), 900)
         elif only == "fifth":
             fifth_pass(runs, second_out, root_notes, py)
         elif only in SEVENTH_WORDS:
@@ -577,7 +599,7 @@ def work(runs, out, only="all"):
         (second_out / "bin").rmdir()
 
     global OTHER
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth") + SEVENTH_WORDS:
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth", "eighth") + SEVENTH_WORDS:
         if only in ("rootfirst", "seventh-rootfirst"):
             root_pass(True)
             notes.append("the pass as root ran first (out/as-root), then the pass as a user that is not root")
@@ -600,6 +622,8 @@ def work(runs, out, only="all"):
             seventh_pass(runs, out, notes, py)
         elif only == "ending":
             run(out, "master_end", f"master_end {runs}", py("master_end.py", str(runs)), 900)
+        elif only == "eighth":
+            run(out, "leader_ends", f"leader_ends {runs}", py("leader_ends.py", str(runs)), 900)
         else:
             for name in FIRST:
                 run(out, name, f"{name} {runs}", py(f"{name}.py", str(runs)), 1500)
@@ -607,14 +631,16 @@ def work(runs, out, only="all"):
             shutil.rmtree(place, ignore_errors=True)
         if only in ("ending", "seventh"):
             refuse_alone(runs, out, notes)
-        if only in ("fourth", "ending", "fifth", "seventh"):
+        if only in ("fourth", "ending", "fifth", "seventh", "eighth"):
             root_pass(False)
         PYDIR_RESET()
+        if only == "eighth" and sysname == "Darwin":
+            anchor_more(runs, out, notes)
     elif only == "refuse":
         system(out, "root" if os.geteuid() == 0 else "root, through sudo" if has_sudo() else "this machine's user, which is not root (no sudo)")
     else:
         system(out)
-    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth") + SEVENTH_WORDS:
+    if only in ("fourth", "python-user", "ending", "rootfirst", "user2", "fifth", "eighth") + SEVENTH_WORDS:
         pass
     elif only == "pidmax":
         pidmax(out, notes)
@@ -676,9 +702,9 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor") + SEVENTH_WORDS:
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2 or seventh-rootfirst")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst or eighth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:

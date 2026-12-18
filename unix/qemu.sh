@@ -23,6 +23,7 @@
 # py/exit_waits_reader.py, c/threads.c, c/spawn.c, c/ptyfacts.c and linux/linuxmore.c as nobody, and py/refuse.py as
 # root; then the same but refuse.py, as root. "seventh-rootfirst" and "seventh-user2" are to "seventh" what
 # "rootfirst" and "user2" are to "fourth", without refuse.py.
+# "eighth": booted twice as "ending" is: py/leader_ends.py as nobody, then as root (OUTDIR/as-root).
 # "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "tiocsig": only py/tiocsig_more.py. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
@@ -244,6 +245,9 @@ elif [ "$ONLY" = fourth ] || [ "$ONLY" = rootfirst ] || [ "$ONLY" = user2 ]; the
 elif [ "$ONLY" = ending ]; then
     { python_lines 900 user master_end; python_lines 300 refuse; } > "$WORK/root/run.list"
     python_lines 900 master_end > "$WORK/root-pass.list"
+elif [ "$ONLY" = eighth ]; then
+    python_lines 900 user leader_ends > "$WORK/root/run.list"
+    python_lines 900 leader_ends > "$WORK/root-pass.list"
 elif [ "$ONLY" = fifth ]; then
     {
         python_lines 600 user master_modes proc_state_any
@@ -347,6 +351,7 @@ boot() {              # DIR WHOM: the initramfs with the run.list it has now, bo
 case $ONLY in
     user2|seventh-user2) WHOM="probeuser, a user made for this run (uid 4242, gid 4242, no supplementary groups), but refuse.py, which runs as root" ;;
     fourth|python-user|ending|rootfirst|fifth|seventh|seventh-rootfirst) WHOM="nobody (uid 65534, gid 65534, no supplementary groups), but refuse.py, which runs as root" ;;
+    eighth) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     facts-user) WHOM="nobody (uid 65534, gid 65534, no supplementary groups)" ;;
     *) WHOM="root" ;;
 esac
@@ -366,7 +371,7 @@ boot "$OUT" "$WHOM"
 grep -q "^== end of list" "$OUT/results.txt" || ok=1
 if [ "$ONLY" = rootfirst ] || [ "$ONLY" = seventh-rootfirst ]; then
     :
-elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ] || [ "$ONLY" = fifth ] || [ "$ONLY" = seventh ]; then
+elif [ "$ONLY" = fourth ] || [ "$ONLY" = ending ] || [ "$ONLY" = fifth ] || [ "$ONLY" = seventh ] || [ "$ONLY" = eighth ]; then
     cp "$WORK/root-pass.list" "$WORK/root/run.list"
     boot "$OUT/as-root" root
     grep -q "^== end of list" "$OUT/as-root/results.txt" || ok=1
