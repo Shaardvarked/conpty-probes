@@ -22,6 +22,12 @@ password, into OUTDIR/anchor.txt.
 "eighth" runs py/leader_ends.py in the two passes "fourth" has, and on Darwin then darwin/anchor_more.c as "anchor"
 runs darwin/anchor.c, into OUTDIR/anchor_more.txt.
 "tenth" (Darwin) runs darwin/anchor_third.c as "anchor" runs darwin/anchor.c, into OUTDIR/anchor_third.txt.
+"eleventh-a" (Darwin) runs darwin/anchor_grace.c's set a (the size of the target), as this program's user and then, for
+its plain and mem-1g-random cases alone, as root, into OUTDIR/anchor_grace.txt. "eleventh-b" runs its set b (memory
+pressure) as this program's user alone, then saves the kernel's log lines that name memorystatus over the pass
+(through sudo where it asks for no password) into OUTDIR/memorystatus-log.txt. "eleventh-c" runs its set c (many
+sessions closed and killed, a hangup the anchor cannot forward, the anchor's 200 turns), and close-many's first two
+configurations again as root.
 "fifth" runs py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux, linux/linuxmore.c, in
 the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
@@ -37,10 +43,12 @@ as root into OUTDIR/as-root as "fourth" runs its second pass. Each system.txt sa
 import os
 import platform
 import pwd
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -449,6 +457,67 @@ def anchor_more(runs, out, notes):
         notes.append("no pass of anchor_more as root: sudo asks for a password or is not there")
 
 
+GRACE_ROOT = {"a": [f"grace-{k}-{s}{c}" for k in ("plain", "mem-1g-random") for s in ("hup", "kill") for c in ("", "-cpu")],
+              "b": [],
+              "c": [f"close-many-{k}{c}" for k in ("256m-touch-10", "plain-50") for c in ("", "-cpu")]}
+
+
+def memorystatus_log(out, notes, minutes):
+    """The kernel's memorystatus lines over the last MINUTES (set b's pass), through sudo where it asks for no
+    password, into OUT/memorystatus-log.txt, with the jetsam kills counted by their reason: "killing_KIND pid N [NAME]
+    (REASON ...)". Idle-exit kills happen without pressure too. Any failure here is noted, never raised."""
+    cmd = ["/usr/bin/log", "show", "--last", f"{minutes}m", "--style", "compact", "--predicate", 'eventMessage CONTAINS[c] "memorystatus"']
+    try:
+        r = subprocess.run((["sudo", "-n"] if has_sudo() and os.geteuid() != 0 else []) + cmd, capture_output=True, text=True,
+                           errors="replace", timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        notes.append(f"memorystatus log: not read: {type(e).__name__}: {e}")
+        return
+    lines = r.stdout.splitlines()
+    (out / "memorystatus-log.txt").write_text("\n".join(lines[:5000]) + "\n")
+    kills = [m for m in (re.search(r"memorystatus: killing_\w+ pid \d+ \[([^\]]*)\] \((\S+)", x) for x in lines) if m]
+    reasons = {}
+    for m in kills:
+        reasons[m.group(2)] = reasons.get(m.group(2), 0) + 1
+    ours = sorted({m.group(1) for m in kills if "anchor_grace" in m.group(1)})
+    notes.append(f"memorystatus log lines over the pass: {len(lines)} (the first 5000 kept), exit {r.returncode}; jetsam kills: {len(kills)}"
+                 + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items())) + ")" if reasons else "")
+                 + (f"; of this probe's processes: {', '.join(ours)}" if ours else "; none of this probe's processes"))
+    if r.returncode != 0:
+        notes.append(f"memorystatus log: its stderr: {r.stderr.strip()[:400]}")
+
+
+def anchor_grace(runs, out, notes, which):
+    """Darwin: darwin/anchor_grace.c (the eleventh batch), built with darwin/anchor.c, which it includes, signed as anchor
+    is; set `which` as this program's user (up to 90 minutes), then the cases of GRACE_ROOT as root (up to 30), into
+    OUT/anchor_grace.txt."""
+    if os.uname().sysname != "Darwin":
+        notes.append("anchor_grace is for Darwin alone")
+        return
+    exe = build(out, HERE / "darwin" / "anchor_grace.c", "anchor_grace", notes)
+    if not exe:
+        return
+    r = subprocess.run(["codesign", "-s", "-", "--entitlements", str(HERE / "darwin" / "debugger.plist"), "-f", str(exe)], capture_output=True, text=True)
+    if r.returncode != 0:
+        notes.append(f"codesign of anchor_grace failed: {r.stderr.strip()[:300]}")
+    for key in ("hw.memsize", "hw.logicalcpu", "kern.maxfilesperproc", "kern.memorystatus_vm_pressure_level", "vm.swapusage"):
+        notes.append(f"{key}: " + sh(["/usr/sbin/sysctl", "-n", key]))
+    started = time.time()
+    run(out, "anchor_grace", f"anchor_grace {runs} set {which}", [str(exe), str(runs), "--set", which], 5400)
+    if which == "b":
+        memorystatus_log(out, notes, int((time.time() - started) / 60) + 2)
+    if not GRACE_ROOT[which]:
+        notes.append(f"no pass of anchor_grace set {which} as root: none is planned")
+    elif os.geteuid() == 0:
+        notes.append("anchor_grace ran as root alone: this program is root")
+    elif has_sudo():
+        run(out, "anchor_grace", f"anchor_grace {runs} set {which} as root", ["sudo", "-n", str(exe), str(runs), *GRACE_ROOT[which]], 1800)
+    else:
+        notes.append("no pass of anchor_grace as root: sudo asks for a password or is not there")
+    notes.append("kern.memorystatus_vm_pressure_level after: " + sh(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"]))
+    notes.append("vm.swapusage after: " + sh(["/usr/sbin/sysctl", "-n", "vm.swapusage"]))
+
+
 def anchor_third(runs, out, notes):
     """Darwin: darwin/anchor_third.c (the tenth batch), built with darwin/anchor.c, which it includes, signed and run as
     anchor is, into OUT/anchor_third.txt."""
@@ -690,6 +759,8 @@ def work(runs, out, only="all"):
         anchor(runs, out, notes)
     elif only == "tenth":
         anchor_third(runs, out, notes)
+    elif only in ("eleventh-a", "eleventh-b", "eleventh-c"):
+        anchor_grace(runs, out, notes, only[-1])
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -733,9 +804,11 @@ def main():
     runs, out = int(sys.argv[1]), Path(sys.argv[2]).resolve()
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
-                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth") + SEVENTH_WORDS:
+                    "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth",
+                    "eleventh-a", "eleventh-b", "eleventh-c") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
-                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth or tenth")
+                 "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth, "
+                 "tenth, eleventh-a, eleventh-b or eleventh-c")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
