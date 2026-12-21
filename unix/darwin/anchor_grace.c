@@ -4,7 +4,7 @@
  * from a refusing one (EPERM). This program times, target by target, how long that window lasts. darwin/anchor.c is
  * included for its helpers (its main is renamed and not called); none of its cases runs here.
  *
- *   anchor_grace RUNS [--seed N] [--set a|b|c] [CASE...]
+ *   anchor_grace RUNS [--seed N] [--set a|b|c|d] [CASE...]
  *
  * With no CASE and no --set, set a. The cases run once each per run, RUNS times, in an order shuffled each run from
  * the seed (printed first; --seed gives it). Run as root, the cases are named with "-root" after them. O is this
@@ -111,7 +111,57 @@
  *
  * turns-200, turns-200-cpu, turns-200-sandboxed and turns-200-sandboxed-cpu: L (this program run again,
  * --turns-leader) forks a T that waits, and ten times a run turns 200 times as above, T not ending: the time of the
- * 200 turns and the longest turn. */
+ * 200 turns and the longest turn.
+ *
+ * Set d, what a look at T reads, and who refuses L (the twelfth batch).
+ *
+ * look-REFUSAL-TRIGGER for a T that goes on, and look-REFUSAL-TRIGGER-KIND for one that ends, then "-asking-kill" or
+ * "-asking-hup" where the looks ask with that signal and not the null signal. L is this program run again
+ * (--look-leader), one L and one pty for each T; L makes the session and T as the hangup cases do, and T's group is the
+ * foreground group. REFUSAL, who refuses L's signals to T:
+ *   none       nobody
+ *   children   L runs under sandbox-exec with "(version 1)(allow default)(deny signal (target children))"
+ *   number     the same with "(deny signal (require-all (target children) (signal-number 1)))", which refuses SIGHUP
+ *              alone
+ *   others     the same with "(deny signal (target others))"
+ *   rootowned  T keeps root's ids and L takes the user's (setgroups, setgid, setuid) after the fork; O must be root
+ *   otheruser  T takes nobody's ids and L the user's; O must be root
+ * TRIGGER for a T that goes on, five targets a run, L looking for 0.3 s: idle (T waits in a read of a pipe), stopped (T
+ * has stopped itself with SIGSTOP), exec (T execs a copy of this program, made in /tmp for any user to exec, again and
+ * again for 0.6 s, and says how many times). TRIGGER for a T that ends, ten targets a run (five for mem-1g-random,
+ * three where that one crashes): exit (L writes T a byte and T calls _exit(0)), crash (the same, and T calls abort()),
+ * killed (L tells O, which sends T SIGKILL), hangup (L tells O, which closes the master; T, in a read of the slave,
+ * calls _exit(0) when the read returns; L forwards nothing). KIND is plain, mem-1g-random or threads-512, as in set a.
+ *
+ * A look is six calls: waitid(P_PID, T, WEXITED | WNOHANG | WNOWAIT); kill(-T, sig); getpgid(T); kill(T, sig); and
+ * proc_pidinfo(T, PROC_PIDT_SHORTBSDINFO) asked without zombies (its argument 0) and with them (1). L looks with no
+ * pause for the first 30 ms after the trigger (all 0.3 s for exec), then once a millisecond. When waitid first shows
+ * T's end it looks twice more, reaps T with waitpid and looks once more, with the null signal; it gives up after 5 s
+ * (30 s for mem-1g-random), when O ends T. Where T goes on, O ends it after the looks.
+ *
+ * Each target's line gives T's and L's ids, the signal asked with, the number of looks and the largest gap between two,
+ * the time T's read returned (where T ends itself), when the kernel's SIGHUP reached L (hangup), T's count of its execs,
+ * and the looks: each stretch of looks that read alike, as "FROM-TO xCOUNT g=G o=O pg=P r=R0/R1 w=W" (the first 48
+ * stretches), and each different reading with its count and its first and last times (24 at most). Times are seconds
+ * from the trigger: L's byte, its word to O, or the start of the looks where there is none. G is the group's answer and
+ * O T's own: ok, or the errno. P is getpgid's: own (T's own group), another, or the errno. R0 and R1 are the record
+ * without and with zombies: running, stopped, exit (PROC_FLAG_INEXIT set), zombie (status SZOMB), or the errno. W is
+ * waitid's: no (nothing to report), ended, stopped, other, or the errno. Then T's end as waitid first showed it, the
+ * reap, T's wait status and, for mem-1g-random, the settling (20 s at most after a crash).
+ *
+ * lists-RULE: Q, this program run again (--lists-asker) under sandbox-exec with "(version 1)(allow default)RULE", or
+ * under none (lists-unsandboxed), asks libproc about itself, its child C, C's child G, O's other child U and its parent
+ * O: PROC_PIDLISTFDS, PROC_PIDT_SHORTBSDINFO, PROC_PIDTBSDINFO, proc_pidfdinfo PROC_PIDFDVNODEINFO of descriptor 0,
+ * proc_pidpath, and a null signal. Each is given as the call's return value, with the errno where that is 0 or less.
+ * RULE is (deny process-info-pidinfo (target others)), the same with (target children) or (target self),
+ * (deny process-info-pidfdinfo (target others)) or (deny process-info* (target others)).
+ *
+ * With no CASE, --set d runs as the user: none, children and number with every TRIGGER, a T that ends being
+ * exit-plain, exit-mem-1g-random, exit-threads-512, crash-plain, crash-mem-1g-random, killed-plain, hangup-plain or
+ * hangup-mem-1g-random; others with the three that go on and exit-plain, crash-plain and hangup-plain; children
+ * "-asking-kill" and number "-asking-hup" for exit-plain, exit-mem-1g-random, crash-plain, hangup-plain and
+ * hangup-mem-1g-random; and the six lists cases. As root it runs none, and rootowned and otheruser in the places of
+ * children and number, both "-asking-kill"; and the six lists cases. */
 #define main anchor_main
 #include "anchor.c"
 #undef main
@@ -2152,6 +2202,846 @@ static void case_turns(int run, int sandboxed, int loaded)
     emit(name, run);
 }
 
+/* ---------------------------------------------------------------- set d: what a look at T reads, by who refuses L */
+
+enum { R_NONE, R_CHILDREN, R_NUMBER, R_OTHERS, R_ROOTOWNED, R_OTHERUSER, NREFUSALS };
+
+static const struct refusal {
+    const char *name;
+    const char *profile;                             /* L's sandbox-exec profile, or NULL */
+    const char *words;
+} REFUSALS[NREFUSALS] = {
+    {"none", NULL, "nobody: L is in no sandbox and T has L's ids"},
+    {"children", "(version 1)(allow default)(deny signal (target children))", NULL},
+    {"number", "(version 1)(allow default)(deny signal (require-all (target children) (signal-number 1)))", NULL},
+    {"others", "(version 1)(allow default)(deny signal (target others))", NULL},
+    {"rootowned", NULL, "T's ids: T keeps root's, and L, its parent, takes the user's after the fork"},
+    {"otheruser", NULL, "T's ids: T takes nobody's, and L, its parent, takes the user's after the fork"},
+};
+
+enum { G_IDLE, G_STOPPED, G_EXEC, G_EXIT, G_CRASH, G_KILLED, G_HANGUP, NTRIGGERS };
+
+static const struct trigger {
+    const char *name;
+    const char *words;
+} TRIGGERS[NTRIGGERS] = {
+    {"idle", "none, T waits in a read of a pipe, and L looks for 0.3 s"},
+    {"stopped", "none, T has stopped itself (SIGSTOP), and L looks for 0.3 s"},
+    {"exec", "none, T execs this program again and again for 0.6 s, and L looks for 0.3 s of it without a pause"},
+    {"exit", "L's byte to T, which then calls _exit(0)"},
+    {"crash", "L's byte to T, which then calls abort()"},
+    {"killed", "L's word to O, which then sends T SIGKILL"},
+    {"hangup", "L's word to O, which then closes the master, and T, in a read of the slave, calls _exit(0) when the read returns"},
+};
+
+/* One look: six answers in one number. From the low byte up: waitid(P_PID, T, WEXITED | WNOHANG | WNOWAIT) (0 nothing,
+ * 1 T's end, 2 a stop, 3 another report, 100 + errno); the group's answer to the signal (0 or errno); getpgid(T) (0 its
+ * own group, 1 another, 100 + errno); T's own answer to the signal (0 or errno); T's short record asked without zombies,
+ * and asked with them (0 running, 1 stopped, 2 in its exit, 3 a zombie, 100 + errno). */
+static int record_code(pid_t t, int zombies)
+{
+    struct proc_bsdshortinfo sb;
+    errno = 0;
+    if (proc_pidinfo(t, PROC_PIDT_SHORTBSDINFO, (uint64_t)zombies, &sb, (int)sizeof sb) != (int)sizeof sb) return 100 + errno;
+    if (sb.pbsi_status == SZOMB) return 3;
+    if (sb.pbsi_flags & PROC_FLAG_INEXIT) return 2;
+    if (sb.pbsi_status == SSTOP) return 1;
+    return 0;
+}
+
+static uint64_t look_once(pid_t t, int sig)
+{
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    errno = 0;
+    int w = waitid(P_PID, (id_t)t, &info, WEXITED | WNOHANG | WNOWAIT);
+    int wc = w != 0 ? 100 + errno
+             : info.si_pid != t ? 0
+             : info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED ? 1
+             : info.si_code == CLD_STOPPED ? 2 : 3;
+    errno = 0;
+    int g = kill(-t, sig);
+    int gc = g ? errno : 0;
+    errno = 0;
+    pid_t pg = getpgid(t);
+    int pc = pg < 0 ? 100 + errno : pg == t ? 0 : 1;
+    errno = 0;
+    int o = kill(t, sig);
+    int oc = o ? errno : 0;
+    int r0 = record_code(t, 0), r1 = record_code(t, 1);
+    return (uint64_t)(wc & 255) | (uint64_t)(gc & 255) << 8 | (uint64_t)(pc & 255) << 16 | (uint64_t)(oc & 255) << 24 | (uint64_t)(r0 & 255) << 32 |
+           (uint64_t)(r1 & 255) << 40;
+}
+
+static const char *look_words(uint64_t key)
+{
+    static char b[4][160];
+    static int next;
+    static const char *const rec[] = {"running", "stopped", "exit", "zombie"};
+    char *o = b[next++ % 4];
+    int wc = (int)(key & 255), gc = (int)(key >> 8 & 255), pc = (int)(key >> 16 & 255), oc = (int)(key >> 24 & 255), r0 = (int)(key >> 32 & 255),
+        r1 = (int)(key >> 40 & 255);
+    snprintf(o, sizeof b[0], "g=%s o=%s pg=%s r=%s/%s w=%s", gc ? ename(gc) : "ok", oc ? ename(oc) : "ok",
+             pc == 0 ? "own" : pc == 1 ? "another" : ename(pc - 100), r0 < 4 ? rec[r0] : ename(r0 - 100), r1 < 4 ? rec[r1] : ename(r1 - 100),
+             wc == 0 ? "no" : wc == 1 ? "ended" : wc == 2 ? "stopped" : wc == 3 ? "other" : ename(wc - 100));
+    return o;
+}
+
+/* The looks of one target: each stretch of looks that read alike (the first LOOK_SEGS of them), and every different
+ * reading with its count and its first and last times. */
+struct look_seg {
+    uint64_t key;
+    double first, last;
+    long n;
+};
+enum { LOOK_SEGS = 48, LOOK_KEYS = 24 };
+struct look_log {
+    struct look_seg seg[LOOK_SEGS];
+    int nseg;
+    long more;                                       /* changes of reading after the last stretch kept */
+    struct look_seg key[LOOK_KEYS];
+    int nkey;
+    long other;                                      /* looks whose reading had no place among the LOOK_KEYS */
+    long looks;
+    uint64_t cur;
+    double gap, prev;
+};
+
+static void look_note(struct look_log *l, uint64_t key, double at)
+{
+    if (l->looks && at - l->prev > l->gap) l->gap = at - l->prev;
+    l->prev = at;
+    if (!l->looks || l->cur != key) {                /* a change of reading: a stretch of its own while there is room */
+        if (l->nseg < LOOK_SEGS && !l->more) l->seg[l->nseg++] = (struct look_seg){key, at, at, 1};
+        else l->more++;
+    } else if (!l->more) {
+        l->seg[l->nseg - 1].last = at;
+        l->seg[l->nseg - 1].n++;
+    }
+    l->cur = key;
+    l->looks++;
+    int i;
+    for (i = 0; i < l->nkey; i++)
+        if (l->key[i].key == key) break;
+    if (i == l->nkey && l->nkey < LOOK_KEYS) l->key[l->nkey++] = (struct look_seg){key, at, at, 0};
+    if (i < l->nkey) {
+        l->key[i].last = at;
+        l->key[i].n++;
+    } else
+        l->other++;
+}
+
+static void put(char *out, size_t size, size_t *n, const char *fmt, ...)
+{
+    if (*n >= size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(out + *n, size - *n, fmt, ap);
+    va_end(ap);
+    if (w > 0) *n += (size_t)w;
+    if (*n >= size) *n = size - 1;
+}
+
+static void add_long(const char *what, const char *text)
+{
+    size_t n = strlen(line);
+    snprintf(line + n, sizeof line - n, "%s%s: %s", n ? "; " : "", what, text);
+}
+
+static void add_looks(const struct look_log *l, double t0)
+{
+    static char text[6000];
+    size_t n = 0;
+    text[0] = 0;
+    for (int i = 0; i < l->nseg; i++)
+        put(text, sizeof text, &n, "%s%.6f-%.6f x%ld %s", i ? " | " : "", l->seg[i].first - t0, l->seg[i].last - t0, l->seg[i].n, look_words(l->seg[i].key));
+    if (l->more) put(text, sizeof text, &n, " | and %ld changes of reading more", l->more);
+    add_long("the looks, each stretch that read alike", text);
+    n = 0;
+    text[0] = 0;
+    for (int i = 0; i < l->nkey; i++)
+        put(text, sizeof text, &n, "%s%s x%ld %.6f-%.6f", i ? " | " : "", look_words(l->key[i].key), l->key[i].n, l->key[i].first - t0, l->key[i].last - t0);
+    if (l->other) put(text, sizeof text, &n, " | and %ld looks with other readings", l->other);
+    add_long("the looks by reading", text);
+}
+
+/* T of a look case: the slave on 0, 1 and 2, in the foreground. Its word ("0 OK WHAT") goes to `ready`, and so does
+ * the time its read returned, where it ends itself. L's byte comes on `cmd`. */
+static void look_target(int refusal, int trigger, int kind, int ready, int cmd, const char *copy)
+{
+    signal(SIGPIPE, SIG_DFL);
+    signal(SIGABRT, SIG_DFL);
+    char made[256] = "nothing", word[700], fg[64] = "", ids[200] = "";
+    double f0 = now();
+    while (tcgetpgrp(0) != getpgrp() && now() - f0 < 5) nap(1);
+    if (tcgetpgrp(0) != getpgrp()) snprintf(fg, sizeof fg, ", not in the foreground after 5 s");
+    if (refusal == R_OTHERUSER) {
+        struct passwd *pw = getpwnam("nobody");
+        errno = 0;
+        int sg = setgroups(0, NULL);
+        int sge = errno;
+        errno = 0;
+        int g = setgid(pw ? pw->pw_gid : (gid_t)-2);
+        int ge = errno;
+        errno = 0;
+        int u = setuid(pw ? pw->pw_uid : (uid_t)-2);
+        int ue = errno;
+        snprintf(ids, sizeof ids, ", after its setgroups, setgid and setuid to nobody (%s, %s, %s)", rc_e(sg, sge), rc_e(g, ge), rc_e(u, ue));
+    }
+    int fell = 0;
+    if (kind != T_PLAIN) fell = set_up(kind, made, sizeof made);
+    snprintf(word, sizeof word, "0 %d %s%s, with the real and effective user ids %d and %d%s", !fell, made, fg, (int)getuid(), (int)geteuid(), ids);
+    tell_text(ready, word);
+    char sb[160];
+    if (trigger == G_EXEC) {
+        char until[32], fdr[16], fdc[16];
+        snprintf(until, sizeof until, "%.6f", now() + 0.6);
+        snprintf(fdr, sizeof fdr, "%d", ready);
+        snprintf(fdc, sizeof fdc, "%d", cmd);
+        execl(copy, "anchor_grace", "--look-exec", until, "0", fdr, fdc, copy, (char *)NULL);
+        snprintf(sb, sizeof sb, "E -1 %s", ename(errno));
+        tell_text(ready, sb);
+    }
+    if (trigger == G_STOPPED) raise(SIGSTOP);
+    char c;
+    if (trigger == G_HANGUP) {
+        for (;;) {
+            ssize_t r = read(0, &c, 1);
+            if (r > 0) continue;
+            int e = errno;
+            if (r < 0 && e == EINTR) continue;
+            snprintf(sb, sizeof sb, "S %.6f the read of the slave %s", now(), r == 0 ? "end of file" : ename(e));
+            tell_text(ready, sb);
+            _exit(0);
+        }
+    }
+    for (;;) {
+        ssize_t r = read(cmd, &c, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r == 1 && (c == 'x' || c == 'c')) {
+            snprintf(sb, sizeof sb, "S %.6f the read of L's byte", now());
+            tell_text(ready, sb);
+            if (c == 'c') abort();
+        }
+        _exit(0);                                    /* told to, or L has gone */
+    }
+}
+
+/* T of the exec trigger, exec'd again: once more until the time is up, then its count to L and a wait. */
+static int look_exec(const char *until, const char *count, const char *fdr, const char *fdc, const char *copy)
+{
+    long n = atol(count) + 1;
+    int ready = atoi(fdr), cmd = atoi(fdc);
+    char b[64];
+    if (now() < atof(until)) {
+        snprintf(b, sizeof b, "%ld", n);
+        execl(copy, "anchor_grace", "--look-exec", until, b, fdr, fdc, copy, (char *)NULL);
+        snprintf(b, sizeof b, "E -1 %s", ename(errno));
+    } else
+        snprintf(b, sizeof b, "E %ld", n);
+    tell_text(ready, b);
+    close(ready);
+    char c;
+    while (read(cmd, &c, 1) < 0 && errno == EINTR) {
+    }
+    return 0;
+}
+
+/* L of a look case, exec'd by O, under sandbox-exec or not: the slave on 3, O's pipe on 4. L names T to O ("P pid") as
+ * soon as it has forked it, so that O, in no sandbox and with the ids to do it, can end T on every path. */
+static int look_leader(int refusal, int trigger, int kind, int ask, uid_t user, const char *copy)
+{
+    int s = 3, to_o = 4;
+    char b[400];
+    line[0] = 0;
+    setsid();
+    if (ioctl(s, TIOCSCTTY, 0) != 0) {
+        snprintf(b, sizeof b, "X TIOCSCTTY %s", ename(errno));
+        tell_text(to_o, b);
+        return 0;
+    }
+    signal(SIGTTOU, SIG_IGN);
+    catch_hup();
+    int tty = open("/dev/tty", O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    int rp[2], cp[2];
+    if (pipe(rp) != 0 || pipe(cp) != 0) {
+        tell_text(to_o, "X a pipe");
+        return 0;
+    }
+    pid_t t = fork();
+    if (t == 0) {
+        close(rp[0]);
+        close(cp[1]);
+        close(to_o);
+        if (tty >= 0) close(tty);
+        setpgid(0, 0);
+        dup2(s, 0);
+        dup2(s, 1);
+        dup2(s, 2);
+        close(s);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGTTOU, SIG_DFL);
+        look_target(refusal, trigger, kind, rp[1], cp[0], copy);
+    }
+    int fe = errno;
+    close(rp[1]);
+    close(cp[0]);
+    if (t < 0) {
+        snprintf(b, sizeof b, "X fork of T: %s", ename(fe));
+        tell_text(to_o, b);
+        return 0;
+    }
+    snprintf(b, sizeof b, "P %d", (int)t);
+    tell_text(to_o, b);
+    setpgid(t, t);
+    tcsetpgrp(s, t);
+    char took[200] = "";
+    if (refusal == R_ROOTOWNED || refusal == R_OTHERUSER) {
+        struct passwd *pw = getpwuid(user);
+        gid_t gid = pw ? pw->pw_gid : 20;
+        errno = 0;
+        int sg = setgroups(0, NULL);
+        int sge = errno;
+        errno = 0;
+        int g = setgid(gid);
+        int ge = errno;
+        errno = 0;
+        int u = setuid(user);
+        int ue = errno;
+        snprintf(took, sizeof took, ", after its setgroups, setgid and setuid to the user (%s, %s, %s)", rc_e(sg, sge), rc_e(g, ge), rc_e(u, ue));
+        if (u != 0 || getuid() == 0 || geteuid() == 0) {
+            snprintf(b, sizeof b, "X L did not take the user's ids%s", took);
+            tell_text(to_o, b);
+            return 0;
+        }
+    }
+    char word[700];
+    if (hear_text(rp[0], 120000, word, sizeof word) != 0) {
+        kill(t, SIGKILL);                            /* refused in most of these cases: O ends T then */
+        tell_text(to_o, "X T's set-up gave no word in 120 s");
+        return 0;
+    }
+    int st = 0;
+    if (trigger == G_STOPPED) {
+        double s0 = now();
+        int stopped = 0;
+        while (now() - s0 < 5) {
+            pid_t w = waitpid(t, &st, WNOHANG | WUNTRACED);
+            if (w == t && WIFSTOPPED(st)) {
+                stopped = 1;
+                break;
+            }
+            if (w == t || (w < 0 && errno != EINTR)) break;
+            nap(1);
+        }
+        if (!stopped) {
+            kill(t, SIGKILL);
+            tell_text(to_o, "X T did not stop within 5 s");
+            return 0;
+        }
+    }
+    snprintf(b, sizeof b, "R %d", (int)t);
+    tell_text(to_o, b);
+    nap(20);
+    int sig = ask == 1 ? SIGKILL : ask == 2 ? SIGHUP : 0;
+    int living = trigger <= G_EXEC;
+    static struct look_log lg;
+    memset(&lg, 0, sizeof lg);
+    double cap = kind == T_MEM1G ? 30.0 : 5.0, t_reap = -1, t_end = -1;
+    int told_cap = 0, wait_err = 0, ended = 0, reaped = 0;
+    long spun = 0;
+    double t0 = now();
+    if (trigger == G_EXIT || trigger == G_CRASH) {
+        while (write(cp[1], trigger == G_EXIT ? "x" : "c", 1) < 0 && errno == EINTR) {
+        }
+    } else if (trigger == G_KILLED || trigger == G_HANGUP)
+        tell_text(to_o, "K");
+    for (;;) {
+        uint64_t key = look_once(t, sig);
+        double tn = now();
+        look_note(&lg, key, tn);
+        if (living) {
+            if (tn - t0 >= 0.3) break;
+        } else {
+            if ((key & 255) == 1) {                  /* T's end can be collected: two looks more at it, then the reap */
+                if (t_end < 0) t_end = tn;
+                if (++ended >= 3) {
+                    pid_t w = waitpid(t, &st, WNOHANG);
+                    if (w == t) {
+                        t_reap = now();
+                        reaped = 1;
+                        look_note(&lg, look_once(t, 0), now());      /* after the reap the null signal alone: the number is no longer T's */
+                        break;
+                    }
+                    if (w < 0 && errno != EINTR) {
+                        wait_err = errno;
+                        break;
+                    }
+                }
+            }
+            if (!told_cap && tn - t0 > cap) {
+                tell_text(to_o, "C");
+                told_cap = 1;
+            }
+            if (told_cap && tn - t0 > cap + 10) break;
+        }
+        if (trigger == G_EXEC || tn - t0 < 0.03) spun++;
+        else nap(1);
+    }
+    char execs[64] = "", stamp[160] = "";
+    if (trigger == G_EXEC) hear_text(rp[0], 3000, execs, sizeof execs);
+    if (trigger == G_EXIT || trigger == G_CRASH || trigger == G_HANGUP) hear_text(rp[0], 200, stamp, sizeof stamp);
+    if (living) {
+        tell_text(to_o, "C");                        /* O ends T: L may not */
+        int r = wait_bounded(t, &st, 10);
+        if (r == 1) {
+            t_reap = now();
+            reaped = 1;
+        } else if (r < 0)
+            wait_err = errno;
+    }
+    double secs;
+    int ok;
+    const char *made = word_made(word, &secs, &ok);
+    add("T made", "%s", made);
+    if (!ok) add("T's set-up", "fell short: not to be counted");
+    add("L's real and effective user ids", "%d and %d%s", (int)getuid(), (int)geteuid(), took);
+    add("the looks ask with", "%s", sig == SIGKILL ? "SIGKILL" : sig == SIGHUP ? "SIGHUP" : "the null signal");
+    add("looks", "%ld, %ld of them with no pause before the next", lg.looks, spun);
+    add("the largest gap between two looks", "%.6f s", lg.gap);
+    if (stamp[0] == 'S') {
+        char *what = strchr(stamp + 2, ' ');
+        add("T's return", "%.6f s (%s)", atof(stamp + 2) - t0, what ? what + 1 : "");
+    } else if (trigger == G_EXIT || trigger == G_CRASH || trigger == G_HANGUP)
+        add("T's return", "not stamped");
+    if (trigger == G_HANGUP) {
+        if (hup_seen) add("the kernel's SIGHUP reached L", "%.6f s", hup_at - t0);
+        else add("the kernel's SIGHUP reached L", "not seen");
+    }
+    if (trigger == G_EXEC) add("T's execs in its 0.6 s", "%s", execs[0] == 'E' ? execs + 2 : "no count in 3 s");
+    add_looks(&lg, t0);
+    if (!living) {
+        if (t_end >= 0) add("T's end first seen", "%.6f s", t_end - t0);
+        if (wait_err) add("waitpid", "%s", ename(wait_err));
+        else if (!reaped) add("the reap", "none within %.0f s, O's SIGKILL at %.0f s included", cap + 10, cap);
+        else add("the reap", "%.6f s", t_reap - t0);
+    } else if (wait_err)
+        add("waitpid", "%s", ename(wait_err));
+    add("T's wait status", "%s", reaped ? status_words(st) : "not reaped");
+    static char out[17000];
+    snprintf(out, sizeof out, "H %.6f %.6f : %s", t0, reaped ? t_reap : -1.0, line);
+    tell_text(to_o, out);
+    return 0;
+}
+
+/* O's fork and exec of this program again with fds 3 and 4, and its standard error to `er`, under sandbox-exec with
+ * `profile` or not. The descriptors are copied above 9 first, so that no copy lands on a number another is moved to. */
+static pid_t exec_under(const char *profile, int fd3, int fd4, int er, char *const args[])
+{
+    fflush(stdout);
+    pid_t x = fork();
+    if (x != 0) return x;
+    int a = fd3 >= 0 ? fcntl(fd3, F_DUPFD, 10) : -1, b = fcntl(fd4, F_DUPFD, 10), c = er >= 0 ? fcntl(er, F_DUPFD, 10) : -1;
+    if ((fd3 >= 0 && a < 0) || b < 0 || (er >= 0 && c < 0)) _exit(126);
+    if (a >= 0 && dup2(a, 3) != 3) _exit(126);
+    if (a < 0) close(3);
+    if (dup2(b, 4) != 4) _exit(126);
+    if (c >= 0 && dup2(c, 2) != 2) _exit(126);
+    int top = getdtablesize();
+    for (int fd = 5; fd < top; fd++) close(fd);
+    int nul = open("/dev/null", O_RDONLY);
+    if (nul < 0) _exit(126);
+    if (nul != 0) {
+        if (dup2(nul, 0) != 0) _exit(126);
+        close(nul);
+    }
+    char *argv[20];
+    int n = 0;
+    if (profile) {
+        argv[n++] = "sandbox-exec";
+        argv[n++] = "-p";
+        argv[n++] = (char *)profile;
+    }
+    argv[n++] = self_abs;
+    for (int i = 0; args[i] && n < 19; i++) argv[n++] = args[i];
+    argv[n] = NULL;
+    execv(profile ? "/usr/bin/sandbox-exec" : self_abs, argv);
+    _exit(127);
+}
+
+/* What a child wrote to its standard error, in a line's words ("; " and newlines made spaces), 300 bytes at most. */
+static const char *err_words(int fd)
+{
+    static char b[320];
+    size_t n = 0;
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (;;) {
+        ssize_t r = read(fd, b + n, 300 - n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        n += (size_t)r;
+        if (n >= 300) break;
+    }
+    b[n] = 0;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] == '\n' || b[i] == ';' || b[i] == '\r') b[i] = ' ';
+    while (n > 0 && b[n - 1] == ' ') b[--n] = 0;
+    return b;
+}
+
+/* A copy of this program that any user may exec, for the exec trigger: T may have another user's ids. */
+static char look_copy[PATH_MAX], look_copy_dir[64];
+
+static const char *make_look_copy(void)
+{
+    if (look_copy[0]) return look_copy;
+    char dir[] = "/tmp/anchor_look.XXXXXX", path[PATH_MAX];
+    if (!mkdtemp(dir)) return NULL;
+    chmod(dir, 0755);
+    snprintf(path, sizeof path, "%s/anchor_grace", dir);
+    int in = open(self_abs, O_RDONLY), out = open(path, O_WRONLY | O_CREAT | O_EXCL, 0755);
+    int ok = in >= 0 && out >= 0;
+    static char buf[65536];
+    ssize_t r = 0;
+    while (ok && (r = read(in, buf, sizeof buf)) > 0) {
+        ssize_t done = 0;
+        while (done < r) {
+            ssize_t w = write(out, buf + done, (size_t)(r - done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                ok = 0;
+                break;
+            }
+            done += w;
+        }
+    }
+    if (r < 0) ok = 0;
+    if (out >= 0 && fchmod(out, 0755) != 0) ok = 0;
+    if (in >= 0) close(in);
+    if (out >= 0 && close(out) != 0) ok = 0;
+    if (!ok) {
+        unlink(path);
+        rmdir(dir);
+        return NULL;
+    }
+    snprintf(look_copy_dir, sizeof look_copy_dir, "%s", dir);
+    snprintf(look_copy, sizeof look_copy, "%s", path);
+    return look_copy;
+}
+
+static void remove_look_copy(void)
+{
+    if (!look_copy[0]) return;
+    unlink(look_copy);
+    rmdir(look_copy_dir);
+    look_copy[0] = 0;
+}
+
+static void case_look(int run, const char *name, int refusal, int trigger, int kind, int ask)
+{
+    const char *rs = root ? "-root" : "";
+    if (kind == T_MEM1G && KINDS[T_MEM1G].mem * 10 > mem_total * 4) {
+        printf("%s%s run %d: not run here: 1024 MiB is more than 40%% of this machine's memory\n", name, rs, run);
+        fflush(stdout);
+        return;
+    }
+    if ((refusal == R_ROOTOWNED || refusal == R_OTHERUSER) && !root) {
+        printf("%s%s run %d: not run here: O is not root, and T's ids cannot be made to differ from L's\n", name, rs, run);
+        fflush(stdout);
+        return;
+    }
+    const char *copy = "-";
+    if (trigger == G_EXEC && !(copy = make_look_copy())) {
+        printf("%s%s run %d: not run here: no copy of this program in /tmp for T to exec: %s\n", name, rs, run, ename(errno));
+        fflush(stdout);
+        return;
+    }
+    int n = trigger <= G_EXEC ? 5 : kind == T_MEM1G ? (trigger == G_CRASH ? 3 : 5) : 10;
+    if (REFUSALS[refusal].profile) add("who refuses L", "its sandbox, sandbox-exec -p \"%s\"", REFUSALS[refusal].profile);
+    else add("who refuses L", "%s", REFUSALS[refusal].words);
+    add("the trigger", "%s", TRIGGERS[trigger].words);
+    add("targets", "%d", n);
+    add("at the start", "%s", machine_words());
+    static char summary[sizeof line];                /* the case's own line, kept while each target's is made */
+    snprintf(summary, sizeof summary, "%s", line);
+    line[0] = 0;
+    int unreaped = 0;
+    char a_ref[8], a_trig[8], a_kind[8], a_ask[8], a_user[16];
+    snprintf(a_ref, sizeof a_ref, "%d", refusal);
+    snprintf(a_trig, sizeof a_trig, "%d", trigger);
+    snprintf(a_kind, sizeof a_kind, "%d", kind);
+    snprintf(a_ask, sizeof a_ask, "%d", ask);
+    snprintf(a_user, sizeof a_user, "%d", (int)(root ? sudo_user() : getuid()));
+    char *args[] = {"--look-leader", a_ref, a_trig, a_kind, a_ask, a_user, (char *)copy, NULL};
+    for (int k = 1; k <= n; k++) {
+        int m = -1, s = -1, to_o[2] = {-1, -1}, er[2] = {-1, -1};
+        dev_t sl;
+        long long before = kind == T_MEM1G ? available_mib() : -1;
+        if (open_pair(&m, &s, &sl) != 0 || pipe(to_o) != 0 || pipe(er) != 0) {
+            int e = errno;
+            int fds[6] = {m, s, to_o[0], to_o[1], er[0], er[1]};
+            for (int i = 0; i < 6; i++)
+                if (fds[i] >= 0) close(fds[i]);
+            printf("%s%s run %d target %d: the pty or a pipe: %s\n", name, rs, run, k, ename(e));
+            fflush(stdout);
+            break;
+        }
+        pid_t x = exec_under(REFUSALS[refusal].profile, s, to_o[1], er[1], args);
+        int xe = errno;
+        close(s);
+        close(to_o[1]);
+        close(er[1]);
+        if (x < 0) {
+            printf("%s%s run %d target %d: fork of L: %s\n", name, rs, run, k, ename(xe));
+            fflush(stdout);
+            close(m);
+            close(to_o[0]);
+            close(er[0]);
+            break;
+        }
+        static char w[17000];
+        w[0] = 0;
+        struct known tk = {0, 0, 0};
+        pid_t tp = 0;
+        double ready_end = now() + 150;
+        for (;;) {
+            int left = (int)((ready_end - now()) * 1000);
+            if (left <= 0 || hear_text(to_o[0], left, w, sizeof w) != 0) break;
+            if (w[0] == 'P') {
+                tk = know(atoi(w + 2));
+                continue;
+            }
+            if (w[0] == 'R') tp = atoi(w + 2);
+            break;
+        }
+        static char row[17600];
+        row[0] = 0;
+        if (tp <= 0) {
+            snprintf(row, sizeof row, "L: %s", w[0] ? (w[0] == 'X' ? w + 2 : w) : "no word in 150 s");
+            unreaped++;
+        } else {
+            double ta = -1;
+            int got = 0;
+            for (;;) {
+                if (hear_text(to_o[0], 60000, w, sizeof w) != 0) break;
+                if (w[0] == 'K') {                   /* L's word: O's part of the trigger */
+                    if (trigger == G_KILLED) kill_known(tk);
+                    else if (trigger == G_HANGUP) {
+                        close(m);
+                        m = -1;
+                    }
+                    ta = now();
+                    continue;
+                }
+                if (w[0] == 'C') {                   /* L's cap, or the end of its looks at a T that goes on: O ends T */
+                    kill_known(tk);
+                    continue;
+                }
+                got = 1;
+                break;
+            }
+            if (got && w[0] == 'H') {
+                double t0 = field(w, 0), tr = field(w, 1);
+                char *colon = strstr(w, " : ");
+                if (ta > 0) add(trigger == G_KILLED ? "O's SIGKILL sent" : "O's close of the master returned", "%.6f s", ta - t0);
+                if (tr <= 0) unreaped++;
+                snprintf(row, sizeof row, "%s%s%s", colon ? colon + 3 : "", line[0] ? "; " : "", line);
+                line[0] = 0;
+            } else {
+                snprintf(row, sizeof row, "L: %s", got ? (w[0] == 'X' ? w + 2 : w) : "no row in 60 s");
+                unreaped++;
+            }
+        }
+        if (m >= 0) close(m);
+        kill_known(tk);                              /* where L did not reap T: its start time stops a reused number */
+        reap_l(x);
+        kill_known(tk);
+        close(to_o[0]);
+        const char *said = err_words(er[0]);
+        close(er[0]);
+        char settle[200] = "";
+        if (before >= 0) {                           /* back within 5% of what was available: 2 s at most, 20 s after a crash */
+            double s0 = now(), most = trigger == G_CRASH ? 20.0 : 2.0;
+            long long a = available_mib();
+            while (a >= 0 && a < before - before / 20 && now() - s0 < most) {
+                nap(20);
+                a = available_mib();
+            }
+            snprintf(settle, sizeof settle, "; settling after it: %.2f s, %s: %lld MiB available, %lld before T", now() - s0,
+                     a >= before - before / 20 ? "back within 5%" : "not back within 5%", a, before);
+        }
+        printf("%s%s run %d target %d: %s%s%s%s\n", name, rs, run, k, row, settle, said[0] ? "; L's stderr: " : "", said);
+        fflush(stdout);
+    }
+    snprintf(line, sizeof line, "%s", summary);
+    add("targets not reaped", "%d", unreaped);
+    add("at the end", "%s", machine_words());
+    emit(name, run);
+}
+
+/* ---------------------------------------------------------------- set d: libproc's answers under a rule by target */
+
+static const struct lists {
+    const char *name;
+    const char *profile;
+} LISTS[] = {
+    {"unsandboxed", NULL},
+    {"pidinfo-others", "(version 1)(allow default)(deny process-info-pidinfo (target others))"},
+    {"pidinfo-children", "(version 1)(allow default)(deny process-info-pidinfo (target children))"},
+    {"pidinfo-self", "(version 1)(allow default)(deny process-info-pidinfo (target self))"},
+    {"pidfdinfo-others", "(version 1)(allow default)(deny process-info-pidfdinfo (target others))"},
+    {"all-others", "(version 1)(allow default)(deny process-info* (target others))"},
+};
+enum { NLISTS = 6 };
+
+static const char *asks_of(pid_t pid)
+{
+    static char b[8][300];
+    static int next;
+    char *o = b[next++ % 8];
+    struct proc_fdinfo fds[64];
+    struct proc_bsdshortinfo sb;
+    struct proc_bsdinfo bi;
+    struct vnode_fdinfo vi;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    errno = 0;
+    int l = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)sizeof fds);
+    int le = errno;
+    errno = 0;
+    int sh = proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &sb, (int)sizeof sb);
+    int she = errno;
+    errno = 0;
+    int fu = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof bi);
+    int fue = errno;
+    errno = 0;
+    int f0 = proc_pidfdinfo(pid, 0, PROC_PIDFDVNODEINFO, &vi, (int)sizeof vi);
+    int f0e = errno;
+    errno = 0;
+    int pa = proc_pidpath(pid, path, (uint32_t)sizeof path);
+    int pae = errno;
+    errno = 0;
+    int ks = kill(pid, 0);
+    int ke = errno;
+    snprintf(o, sizeof b[0], "descriptor list %d%s%s, short record %d%s%s, full record %d%s%s, descriptor 0 %d%s%s, path %s%s%s, null signal %s", l,
+             l <= 0 ? " " : "", l <= 0 ? ename(le) : "", sh, sh <= 0 ? " " : "", sh <= 0 ? ename(she) : "", fu, fu <= 0 ? " " : "",
+             fu <= 0 ? ename(fue) : "", f0, f0 <= 0 ? " " : "", f0 <= 0 ? ename(f0e) : "", pa > 0 ? "given" : "0", pa <= 0 ? " " : "",
+             pa <= 0 ? ename(pae) : "", rc_e(ks, ke));
+    return o;
+}
+
+/* Q of a lists case, exec'd by O under sandbox-exec or not: O's pipe on 4. */
+static int lists_asker(pid_t u)
+{
+    int to_o = 4, cg[2], hold[2];
+    line[0] = 0;
+    if (pipe(cg) != 0 || pipe(hold) != 0) {
+        tell_text(to_o, "X a pipe");
+        return 0;
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        close(cg[0]);
+        close(hold[1]);
+        close(to_o);
+        char x;
+        pid_t g = fork();
+        if (g == 0) {
+            close(cg[1]);
+            while (read(hold[0], &x, 1) < 0 && errno == EINTR) {
+            }
+            _exit(0);
+        }
+        tell_int(cg[1], (int)g);
+        close(cg[1]);
+        while (read(hold[0], &x, 1) < 0 && errno == EINTR) {
+        }
+        if (g > 0) waitpid(g, NULL, 0);
+        _exit(0);
+    }
+    close(cg[1]);
+    close(hold[0]);
+    int g = -1;
+    if (c < 0 || hear_int(cg[0], 5000, &g) != 0 || g <= 0) {
+        tell_text(to_o, "X Q's child or grandchild did not start");
+        close(hold[1]);
+        return 0;
+    }
+    add("Q itself", "%s", asks_of(getpid()));
+    add("C (Q's child)", "%s", asks_of(c));
+    add("G (C's child)", "%s", asks_of((pid_t)g));
+    add("U (O's other child)", "%s", asks_of(u));
+    add("O (Q's parent)", "%s", asks_of(getppid()));
+    close(hold[1]);
+    waitpid(c, NULL, 0);
+    static char out[17000];
+    snprintf(out, sizeof out, "H : %s", line);
+    tell_text(to_o, out);
+    return 0;
+}
+
+static void case_rule_lists(int run, int which)
+{
+    char name[64];
+    snprintf(name, sizeof name, "lists-%s", LISTS[which].name);
+    int to_o[2] = {-1, -1}, er[2] = {-1, -1}, hold[2] = {-1, -1};
+    if (pipe(to_o) != 0 || pipe(er) != 0 || pipe(hold) != 0) {
+        add("a pipe", "%s", ename(errno));
+        emit(name, run);
+        return;
+    }
+    pid_t u = fork();
+    if (u == 0) {                                    /* U: /dev/null on 0, then a wait until O closes its pipe */
+        close(hold[1]);
+        close(to_o[0]);
+        close(to_o[1]);
+        close(er[0]);
+        close(er[1]);
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul > 0) {
+            dup2(nul, 0);
+            close(nul);
+        }
+        char x;
+        while (read(hold[0], &x, 1) < 0 && errno == EINTR) {
+        }
+        _exit(0);
+    }
+    close(hold[0]);
+    if (fork_failed(u, "U")) {
+        close(hold[1]);
+        close(to_o[0]);
+        close(to_o[1]);
+        close(er[0]);
+        close(er[1]);
+        emit(name, run);
+        return;
+    }
+    char a_u[16];
+    snprintf(a_u, sizeof a_u, "%d", (int)u);
+    char *args[] = {"--lists-asker", a_u, NULL};
+    pid_t x = exec_under(LISTS[which].profile, -1, to_o[1], er[1], args);
+    close(to_o[1]);
+    close(er[1]);
+    add("Q's sandbox", "%s%s%s", LISTS[which].profile ? "sandbox-exec -p \"" : "none", LISTS[which].profile ? LISTS[which].profile : "",
+        LISTS[which].profile ? "\"" : "");
+    static char w[17000];
+    w[0] = 0;
+    if (x < 0) add("fork of Q", "failed");
+    else if (hear_text(to_o[0], 20000, w, sizeof w) != 0 || w[0] != 'H') add("Q", "%s", w[0] == 'X' ? w + 2 : "no row in 20 s");
+    if (x > 0) reap_l(x);
+    const char *said = err_words(er[0]);
+    if (said[0]) add("Q's stderr", "%s", said);
+    close(to_o[0]);
+    close(er[0]);
+    close(hold[1]);
+    reap(u);
+    if (w[0] == 'H' && strlen(w) > 4) {              /* Q's items, as they are */
+        size_t n = strlen(line);
+        snprintf(line + n, sizeof line - n, "%s%s", n ? "; " : "", w + 4);
+    }
+    emit(name, run);
+}
+
 /* ---------------------------------------------------------------- the cases and their order */
 
 static uint64_t rng;
@@ -2225,11 +3115,61 @@ static int grace_one(const char *c, int run)
         case_turns(run, sb, *x != 0);
         return 0;
     }
+    if (!strncmp(c, "look-", 5)) {                   /* look-REFUSAL-TRIGGER, and for a T that ends -KIND and then -asking-kill or -asking-hup */
+        static const int lk[] = {T_PLAIN, T_MEM1G, T_THREADS};
+        const char *x = c + 5;
+        int r, g, i, kind = T_PLAIN, ask = 0;
+        for (r = 0; r < NREFUSALS; r++) {
+            size_t n = strlen(REFUSALS[r].name);
+            if (!strncmp(x, REFUSALS[r].name, n) && x[n] == '-') {
+                x += n + 1;
+                break;
+            }
+        }
+        if (r == NREFUSALS) return -1;
+        for (g = 0; g < NTRIGGERS; g++) {
+            size_t n = strlen(TRIGGERS[g].name);
+            if (!strncmp(x, TRIGGERS[g].name, n) && (!x[n] || x[n] == '-')) {
+                x += n;
+                break;
+            }
+        }
+        if (g == NTRIGGERS) return -1;
+        if (g <= G_EXEC) {
+            if (*x) return -1;
+        } else {
+            if (*x != '-') return -1;
+            x++;
+            for (i = 0; i < 3; i++) {
+                size_t n = strlen(KINDS[lk[i]].name);
+                if (!strncmp(x, KINDS[lk[i]].name, n) && (!x[n] || x[n] == '-')) {
+                    kind = lk[i];
+                    x += n;
+                    break;
+                }
+            }
+            if (i == 3) return -1;
+            if (!strcmp(x, "-asking-kill")) ask = 1;
+            else if (!strcmp(x, "-asking-hup")) ask = 2;
+            else if (*x) return -1;
+        }
+        case_look(run, c, r, g, kind, ask);
+        return 0;
+    }
+    if (!strncmp(c, "lists-", 6)) {
+        for (int w = 0; w < NLISTS; w++)
+            if (!strcmp(c + 6, LISTS[w].name)) {
+                case_rule_lists(run, w);
+                return 0;
+            }
+        return -1;
+    }
     return -1;
 }
 
 int main(int argc, char **argv)
 {
+    if (argc >= 7 && !strcmp(argv[1], "--look-exec")) return look_exec(argv[2], argv[3], argv[4], argv[5], argv[6]);    /* first: it is timed */
     root = geteuid() == 0;
     self_path = argv[0];
     if (!realpath(argv[0], self_abs)) snprintf(self_abs, sizeof self_abs, "%s", argv[0]);
@@ -2241,15 +3181,18 @@ int main(int argc, char **argv)
     mach_port_deallocate(mach_task_self(), h);
     if (argc >= 4 && !strcmp(argv[1], "--hangup-leader")) _exit(hangup_leader(atoi(argv[2]), argv[3]));
     if (argc >= 2 && !strcmp(argv[1], "--turns-leader")) _exit(turns_leader());
+    if (argc >= 8 && !strcmp(argv[1], "--look-leader"))
+        _exit(look_leader(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), (uid_t)atoi(argv[6]), argv[7]));
+    if (argc >= 3 && !strcmp(argv[1], "--lists-asker")) _exit(lists_asker((pid_t)atoi(argv[2])));
     if (argc < 2 || atoi(argv[1]) <= 0) {
-        fprintf(stderr, "usage: anchor_grace RUNS [--seed N] [--set a|b|c] [--ramp-max-mib N] [--level-file PATH] [CASE...], RUNS 1 or more\n");
+        fprintf(stderr, "usage: anchor_grace RUNS [--seed N] [--set a|b|c|d] [--ramp-max-mib N] [--level-file PATH] [CASE...], RUNS 1 or more\n");
         return 2;
     }
     int runs = atoi(argv[1]);
     uint64_t seed = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 20);
     const char *set = NULL;
-    static char names[64][64];
-    static const char *cases[64];
+    static char names[96][64];
+    static const char *cases[96];
     int ncases = 0;
     for (int k = 2; k < argc; k++) {
         if (!strncmp(argv[k], "--", 2) && k + 1 >= argc) {
@@ -2260,7 +3203,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[k], "--set") && k + 1 < argc) set = argv[++k];
         else if (!strcmp(argv[k], "--ramp-max-mib") && k + 1 < argc) ramp_max_mib = atoll(argv[++k]);
         else if (!strcmp(argv[k], "--level-file") && k + 1 < argc) level_file = argv[++k];
-        else if (ncases < 64) cases[ncases++] = argv[k];
+        else if (ncases < 96) cases[ncases++] = argv[k];
     }
     if (!ncases && (!set || !strcmp(set, "a"))) {
         for (int k = 0; k < NKINDS; k++)
@@ -2291,6 +3234,29 @@ int main(int argc, char **argv)
             for (int loaded = 0; loaded < 2; loaded++)
                 snprintf(names[ncases], sizeof names[0], "turns-200%s%s", sb ? "-sandboxed" : "", loaded ? "-cpu" : ""), cases[ncases] = names[ncases],
                                                                                                                         ncases++;
+    } else if (!ncases && !strcmp(set, "d")) {
+        /* as the user: no refusal and three sandboxes; as root: no refusal and the two where T's ids are not L's */
+        static const int user_r[] = {R_NONE, R_CHILDREN, R_NUMBER, R_OTHERS}, root_r[] = {R_NONE, R_ROOTOWNED, R_OTHERUSER};
+        static const char *const ends[] = {"exit-plain", "exit-mem-1g-random", "exit-threads-512", "crash-plain", "crash-mem-1g-random", "killed-plain",
+                                           "hangup-plain", "hangup-mem-1g-random"};
+        static const char *const few[] = {"exit-plain", "crash-plain", "hangup-plain"};
+        static const char *const asked[] = {"exit-plain", "exit-mem-1g-random", "crash-plain", "hangup-plain", "hangup-mem-1g-random"};
+        const int *rs = root ? root_r : user_r;
+        int nr = root ? 3 : 4;
+        for (int i = 0; i < nr; i++) {
+            const char *r = REFUSALS[rs[i]].name;
+            for (int g = G_IDLE; g <= G_EXEC; g++) snprintf(names[ncases], sizeof names[0], "look-%s-%s", r, TRIGGERS[g].name), cases[ncases] = names[ncases], ncases++;
+            if (rs[i] == R_OTHERS) {
+                for (int e = 0; e < 3; e++) snprintf(names[ncases], sizeof names[0], "look-%s-%s", r, few[e]), cases[ncases] = names[ncases], ncases++;
+                continue;
+            }
+            for (int e = 0; e < 8; e++) snprintf(names[ncases], sizeof names[0], "look-%s-%s", r, ends[e]), cases[ncases] = names[ncases], ncases++;
+            if (rs[i] == R_NONE) continue;           /* where L's signal is refused while T lives: the looks ask with it */
+            for (int e = 0; e < 5; e++)
+                snprintf(names[ncases], sizeof names[0], "look-%s-%s-asking-%s", r, asked[e], rs[i] == R_NUMBER ? "hup" : "kill"), cases[ncases] = names[ncases],
+                                                                                                                                 ncases++;
+        }
+        for (int w = 0; w < NLISTS; w++) snprintf(names[ncases], sizeof names[0], "lists-%s", LISTS[w].name), cases[ncases] = names[ncases], ncases++;
     } else if (!ncases) {
         fprintf(stderr, "anchor_grace: no set %s\n", set);
         return 2;
@@ -2305,7 +3271,7 @@ int main(int argc, char **argv)
     if (level_file) printf("# a test, not a measurement: the pressure level is read from a file (--level-file)\n");
     fflush(stdout);
     for (int run = 1; run <= runs; run++) {
-        const char *order[64];
+        const char *order[96];
         for (int k = 0; k < ncases; k++) order[k] = cases[k];
         for (int k = ncases - 1; k > 0; k--) {
             int j = (int)(next_rand() % (uint64_t)(k + 1));
@@ -2325,5 +3291,6 @@ int main(int argc, char **argv)
             }
         if (need_ramp) ramp_stop(run);
     }
+    remove_look_copy();
     return 0;
 }
