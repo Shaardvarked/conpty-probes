@@ -23,8 +23,8 @@
  *   maps-unwritten  maps-guarded's map entries without its pages: the same reservation and mprotect calls, nothing
  *                   written
  *   mem-256m-touch  256 MiB, one byte written per 4 KiB (the tenth batch's memory target)
- *   mem-256m-random, mem-1g-random, mem-2g-random, mem-4g-random
- *                   256 MiB, 1, 2 or 4 GiB, every byte written from a xorshift generator (64-bit words), which the
+ *   mem-256m-random, mem-1g-random, mem-2g-random, mem-4g-random, mem-8g-random
+ *                   256 MiB, 1, 2, 4 or 8 GiB, every byte written from a xorshift generator (64-bit words), which the
  *                   compressor cannot shrink
  * and SIGNAL hup (L sends T's group SIGHUP, then SIGCONT, as the anchor's hangup does) or kill (SIGKILL). With
  * "-cpu", O starts two processes for each logical CPU (hw.logicalcpu) that never sleep, 0.3 s before L starts, and
@@ -32,7 +32,7 @@
  *
  * L, O's child, calls setsid and TIOCSCTTY on the slave, ignores SIGTTOU and opens /dev/tty (O_RDWR, O_NOCTTY,
  * O_NONBLOCK, O_CLOEXEC) and keeps it and the slave, as an anchor keeps its session's terminal. Then, ten times a run
- * (twenty for mem-1g-random, five for mem-4g-random), it forks T with the slave as its standard input, output and
+ * (twenty for mem-1g-random, five for mem-4g-random, three for mem-8g-random), it forks T with the slave as its standard input, output and
  * error, in a group of its own that L makes the foreground group; T sets SIGHUP and SIGTTOU to their defaults, sets
  * itself up and tells L what it made, then waits in pause(). L waits for that word up to 30 s (120 s for 2 GiB and
  * more) and signals no target that has not given it. 20 ms after the word, just before the signal, L reads T's
@@ -51,8 +51,11 @@
  * and resident size; the memory available and the pressure level at the signal; the signal's answers; the time from
  * the signal to the reap; from the group's first EPERM to the reap; from T's first own answer of 0 while the group
  * answered EPERM ("ending") to the reap; how long T's own answer read EPERM, if it did; T's sizes at the first EPERM;
- * how long the reaping waitpid took; L's largest gap between two looks before the first EPERM and after it, and the
- * gaps just before the look that saw the first EPERM and the look that reaped; T's wait status; and the settling.
+ * for a target of 256 MiB or more, its resident size 5 ms after the first EPERM and each time that time has doubled
+ * (twelve times at most, to 10.24 s), read two ways (proc_pid_rusage RUSAGE_INFO_V4 and proc_pidinfo
+ * PROC_PIDTASKINFO), and the slowest of those readings; how long the reaping waitpid took; L's
+ * largest gap between two looks before the first EPERM and after it, and the gaps just before the look that saw the
+ * first EPERM and the look that reaped; T's wait status; and the settling.
  * Each run of a case then gives a line "CASE run N: ..." with the load, the number of targets, and the memory (its
  * parts, and the counters of compression and swap), the pressure level, the swap used and the load average at the
  * start and the end. */
@@ -144,14 +147,15 @@ static int pressure_level(void)
 {
     int v = -1;
     size_t len = sizeof v;
-    if (level_file) {
+    if (level_file) {                                /* a file being rewritten reads empty for a moment: the last digit read stands */
+        static int last_read = -1;
         char c = 0;
         int fd = open(level_file, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-            if (read(fd, &c, 1) == 1 && c >= '0' && c <= '9') v = c - '0';
+            if (read(fd, &c, 1) == 1 && c >= '0' && c <= '9') last_read = c - '0';
             close(fd);
         }
-        return v;
+        return last_read;
     }
     if (sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &len, NULL, 0) != 0) return -1;
     return v;
@@ -288,7 +292,7 @@ static const char *task_vm_words(void)
 
 /* ---------------------------------------------------------------- the targets */
 
-enum { T_PLAIN, T_THREADS, T_FDS, T_MAPS, T_MAPSC, T_MAPSU, T_MEM256, T_MEM256R, T_MEM1G, T_MEM2G, T_MEM4G, NKINDS };
+enum { T_PLAIN, T_THREADS, T_FDS, T_MAPS, T_MAPSC, T_MAPSU, T_MEM256, T_MEM256R, T_MEM1G, T_MEM2G, T_MEM4G, T_MEM8G, NKINDS };
 
 static const struct kind {
     const char *name;
@@ -306,6 +310,7 @@ static const struct kind {
     {"mem-1g-random", (uint64_t)1 << 30, 20},
     {"mem-2g-random", (uint64_t)2 << 30, 10},
     {"mem-4g-random", (uint64_t)4 << 30, 5},
+    {"mem-8g-random", (uint64_t)8 << 30, 3},
 };
 
 static void *idle_thread(void *a)
@@ -659,6 +664,12 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
            took = -1, wait_call = 0, gap_at_eperm = -1, gap_at_reap = -1, size_query = -1;
     int looks = 0, own_eperm_looks = 0, wait_err = 0;
     char size_at_eperm[96] = "";
+    /* a target of 256 MiB or more: its resident size as its exit runs, 5 ms after the first EPERM and then each time that
+     * time has doubled, twelve times at most (to 10.24 s): whether an exit's progress can be seen from outside */
+    int sampled = KINDS[kind].mem >= ((uint64_t)256 << 20), samples = 0;
+    char shrink[1024] = "";
+    size_t shrink_n = 0;
+    double next_sample = 0.005, sample_took = 0;
     while (now() - t0 < cap) {
         double tl0 = now();
         double g = tl0 - last;
@@ -694,6 +705,32 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
                 size_query = now() - q0;
             }
         }
+        if (sampled && first_eperm >= 0 && samples < 12 && now() - first_eperm >= next_sample) {
+            struct rusage_info_v4 ri;
+            double q0 = now();
+            errno = 0;
+            int rr = proc_pid_rusage(t, RUSAGE_INFO_V4, (rusage_info_t *)&ri);
+            int re = errno;
+            double q = now() - q0;
+            if (q > sample_took) sample_took = q;
+            struct proc_taskinfo ti;                 /* a second reading, of the task itself */
+            double p0 = now();
+            errno = 0;
+            int pr = proc_pidinfo(t, PROC_PIDTASKINFO, 0, &ti, sizeof ti);
+            int pe = errno;
+            double pq = now() - p0;
+            if (pq > sample_took) sample_took = pq;
+            char by_rusage[40], by_task[40];
+            if (rr == 0) snprintf(by_rusage, sizeof by_rusage, "%.1f MiB", ri.ri_resident_size / 1048576.0);
+            else snprintf(by_rusage, sizeof by_rusage, "%s", ename(re));
+            if (pr == (int)sizeof ti) snprintf(by_task, sizeof by_task, "%.1f MiB", ti.pti_resident_size / 1048576.0);
+            else snprintf(by_task, sizeof by_task, "%s", pr > 0 ? "a short answer" : ename(pe));
+            int wrote = snprintf(shrink + shrink_n, sizeof shrink - shrink_n, "%s%s by its rusage and %s by its task info at %.4f s", samples ? ", " : "", by_rusage, by_task,
+                                 q0 - first_eperm);
+            if (wrote > 0) shrink_n = shrink_n + (size_t)wrote < sizeof shrink ? shrink_n + (size_t)wrote : sizeof shrink - 1;
+            samples++;
+            next_sample *= 2;
+        }
         double w0 = now();
         pid_t w = waitpid(t, &st, WNOHANG);
         double w1 = now();
@@ -726,6 +763,11 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
         if (first_eperm >= 0) {
             add("T's size at the first EPERM", "%s", size_at_eperm);
             add("that size query took", "%.4f s", size_query);
+            if (sampled && samples) {
+                add("T's resident size as its exit ran, after the first EPERM", "%s", shrink);
+                add("the slowest of those size queries", "%.4f s", sample_took);
+            } else if (sampled)
+                add("T's resident size as its exit ran, after the first EPERM", "not read: the reap came within 5 ms of it");
         }
         add("the reaping waitpid took", "%.6f s", wait_call);
         add("L's largest look gap", "%.4f s before the first EPERM, %.4f s after it", gap_before, gap_in);
@@ -940,6 +982,7 @@ static void ramp_role(int to_o, long long swap0, pid_t parent)
     int live = n;
     unsigned next = 0;
     double crit = -1, shed_at = -1, calm = -1, grew = now(), last = now(), prev = now();
+    int prev_lv = -1;                                /* the level at the last reading: the time since then is counted as its */
     for (;;) {
         if (getppid() != parent) _exit(0);
         int lv = pressure_level();
@@ -948,8 +991,9 @@ static void ramp_role(int to_o, long long swap0, pid_t parent)
             ramp->hold_end = t;
             _exit(5);
         }
-        ramp->at_level[lv > 4 ? 4 : lv] += t - prev;
+        if (prev_lv >= 0) ramp->at_level[prev_lv > 4 ? 4 : prev_lv] += t - prev;
         prev = t;
+        prev_lv = lv;
         if (lv >= 4) {
             calm = -1;
             if (crit < 0) {
