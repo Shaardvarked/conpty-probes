@@ -466,8 +466,9 @@ GRACE_ROOT = {"a": [f"grace-{k}-{s}{c}" for k in ("plain", "mem-1g-random") for 
 
 def memorystatus_log(out, notes, minutes):
     """The kernel's memorystatus lines over the last MINUTES (set b's pass), through sudo where it asks for no
-    password, into OUT/memorystatus-log.txt, with the jetsam kills counted by their reason: "killing_KIND pid N [NAME]
-    (REASON ...)". Idle-exit kills happen without pressure too. Any failure here is noted, never raised."""
+    password, into OUT/memorystatus-log.txt, with the jetsam kills counted by their kind and reason: "killing_KIND pid N
+    [NAME] (REASON ...)" on macOS 26 and 27, "killing_KIND pid N [NAME] jetsam_reason->osr_code: N" on macOS 15. Kills
+    of idle processes happen without pressure too. Any failure here is noted, never raised."""
     cmd = ["/usr/bin/log", "show", "--last", f"{minutes}m", "--style", "compact", "--predicate", 'eventMessage CONTAINS[c] "memorystatus"']
     try:
         r = subprocess.run((["sudo", "-n"] if has_sudo() and os.geteuid() != 0 else []) + cmd, capture_output=True, text=True,
@@ -477,11 +478,13 @@ def memorystatus_log(out, notes, minutes):
         return
     lines = r.stdout.splitlines()
     (out / "memorystatus-log.txt").write_text("\n".join(lines[:5000]) + "\n")
-    kills = [m for m in (re.search(r"memorystatus: killing_\w+ pid \d+ \[([^\]]*)\] \((\S+)", x) for x in lines) if m]
+    # macOS 26 and 27: "killing_KIND pid N [NAME] (REASON ..."; macOS 15: "killing_KIND pid N [NAME] jetsam_reason->osr_code: N"
+    kills = [m for m in (re.search(r"memorystatus: killing_(\w+) pid \d+ \[([^\]]*)\](?: \((\S+)| jetsam_reason->osr_code: (\d+))?", x) for x in lines) if m]
     reasons = {}
     for m in kills:
-        reasons[m.group(2)] = reasons.get(m.group(2), 0) + 1
-    ours = sorted({m.group(1) for m in kills if "anchor_grace" in m.group(1)})
+        why = f"{m.group(1)} {m.group(3) or ('reason ' + m.group(4) if m.group(4) else 'no reason given')}"
+        reasons[why] = reasons.get(why, 0) + 1
+    ours = sorted({m.group(2) for m in kills if "anchor_grace" in m.group(2)})
     notes.append(f"memorystatus log lines over the pass: {len(lines)} (the first 5000 kept), exit {r.returncode}; jetsam kills: {len(kills)}"
                  + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(reasons.items())) + ")" if reasons else "")
                  + (f"; of this probe's processes: {', '.join(ours)}" if ours else "; none of this probe's processes"))
