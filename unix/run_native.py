@@ -606,6 +606,18 @@ def linux_c(runs, out, notes, names=None):
                 run(out, name, " ".join([name, *args]), [str(exe), *args], 120)
 
 
+def eio(runs, out, notes):
+    """The thirteenth batch, Linux alone: linux/eio_again.c (a reader that waits for output after EIO) and linux/empty_group.c (the null
+    signal to an empty foreground group, beside TIOCSIG)."""
+    if os.uname().sysname != "Linux":
+        notes.append("thirteenth: not here (it is for Linux)")
+        return
+    for name, args in (("eio_again", ["1000"]), ("empty_group", [])):
+        exe = build(out, HERE / "linux" / f"{name}.c", name, notes)
+        for n in range(1, runs + 1) if exe else []:
+            run(out, name, f"{name} run {n}", [str(exe), *args], 300)
+
+
 def pidmax(out, notes):
     """Linux: pidreuse with kernel.pid_max lowered to 32768 for the run, so that its sweep runs where the bound is higher."""
     p = Path("/proc/sys/kernel/pid_max")
@@ -776,6 +788,8 @@ def work(runs, out, only="all"):
         anchor_grace(runs, out, notes, only[-1])
     elif only == "twelfth":
         anchor_grace(runs, out, notes, "d")
+    elif only == "thirteenth":
+        eio(runs, out, notes)
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -820,10 +834,10 @@ def main():
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
                     "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth",
-                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth") + SEVENTH_WORDS:
+                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
                  "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth, "
-                 "tenth, eleventh-a, eleventh-b, eleventh-c or twelfth")
+                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth or thirteenth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
