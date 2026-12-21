@@ -24,7 +24,7 @@
 # root; then the same but refuse.py, as root. "seventh-rootfirst" and "seventh-user2" are to "seventh" what
 # "rootfirst" and "user2" are to "fourth", without refuse.py.
 # "eighth": booted twice as "ending" is: py/leader_ends.py as nobody, then as root (OUTDIR/as-root).
-# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "thirteenth": only linux/eio_again.c and linux/empty_group.c. "tiocsig": only py/tiocsig_more.py. Any other word,
+# "second": only the second batch's probes that run on Linux (py/refuse.py, py/tty_master.py, py/master_end.py, linux/pidfdtrace.c). "pidfdstate": only linux/pidfdstate.c. "facts": only c/ptyfacts.c. "facts-user": only c/ptyfacts.c, as nobody. "thirteenth": only linux/eio_again.c, linux/empty_group.c and linux/exit_after_eio.c. "tiocsig": only py/tiocsig_more.py. Any other word,
 # or none: sessid, the C probes of unix/linux, the Python probes of the first batch, and pidreuse.
 #
 # Needs gcc with a static libc, cpio, dpkg-deb, curl, ldd, python3, ps and qemu-system-x86_64. The kernel image is
@@ -130,7 +130,7 @@ fi
 
 gcc -static -O2 -o "$WORK/root/init" "$HERE/linux/init.c"
 if [ "$ARCH" = aarch64 ]; then echo /dev/hvc0 > "$WORK/root/results.dev"; fi      # see init.c
-for p in hup oldpgrp lastslave leader pidfdgrp leaderexit pidfdstate pidfdtrace eio_again empty_group; do
+for p in hup oldpgrp lastslave leader pidfdgrp leaderexit pidfdstate pidfdtrace eio_again empty_group exit_after_eio; do
     gcc -static -O2 -o "$WORK/root/probes/$p" "$HERE/linux/$p.c"
 done
 gcc -static -O2 -o "$WORK/root/probes/pidreuse" "$HERE/c/pidreuse.c"
@@ -296,6 +296,7 @@ elif [ "$ONLY" = thirteenth ]; then
     while [ "$i" -le "$RUNS" ]; do
         echo "@300 eio_again $i -- /probes/eio_again 1000"
         echo "@60 empty_group $i -- /probes/empty_group"
+        echo "@120 exit_after_eio $i -- /probes/exit_after_eio 100"
         i=$((i + 1))
     done > "$WORK/root/run.list"
 elif [ "$ONLY" = facts-user ]; then

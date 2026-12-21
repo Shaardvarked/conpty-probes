@@ -607,12 +607,20 @@ def linux_c(runs, out, notes, names=None):
 
 
 def eio(runs, out, notes):
-    """The thirteenth batch, Linux alone: linux/eio_again.c (a reader that waits for output after EIO) and linux/empty_group.c (the null
-    signal to an empty foreground group, beside TIOCSIG)."""
-    if os.uname().sysname != "Linux":
-        notes.append("thirteenth: not here (it is for Linux)")
+    """The thirteenth batch. macOS: darwin/fgzombie.c (a signal to a foreground group that is a zombie alone) and darwin/excmask.c
+    (inherited exception ports cleared in one call). Linux: linux/eio_again.c (a reader that waits for output after EIO) linux/empty_group.c (the null
+    signal to an empty foreground group, beside TIOCSIG) and linux/exit_after_eio.c (what wakes that reader at the leader's exit)."""
+    if os.uname().sysname == "Darwin":
+        for name, cases in (("fgzombie", [None]), ("excmask", ["inherit", "clear"])):
+            exe = build(out, HERE / "darwin" / f"{name}.c", name, notes)
+            for case in cases if exe else []:
+                for n in range(1, runs + 1):
+                    run(out, name, " ".join([name, case or "", f"run {n}"]), [str(exe)] + ([case] if case else []), 60)
         return
-    for name, args in (("eio_again", ["1000"]), ("empty_group", [])):
+    if os.uname().sysname != "Linux":
+        notes.append("thirteenth: not here (it is for Linux and macOS)")
+        return
+    for name, args in (("eio_again", ["1000"]), ("empty_group", []), ("exit_after_eio", ["100"])):
         exe = build(out, HERE / "linux" / f"{name}.c", name, notes)
         for n in range(1, runs + 1) if exe else []:
             run(out, name, f"{name} run {n}", [str(exe), *args], 300)
