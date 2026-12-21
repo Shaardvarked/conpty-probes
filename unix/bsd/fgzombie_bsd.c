@@ -11,11 +11,13 @@
 #if defined(__FreeBSD__)
 #include <sys/user.h>
 #elif defined(__DragonFly__)
+#include <sys/user.h>
 #include <sys/kinfo.h>
-#include <sys/proc_common.h>
 #endif
 #include <sys/ioctl.h>
+#if !defined(__DragonFly__)
 #include <sys/proc.h>
+#endif
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -95,7 +97,9 @@ int main(void)
         printf("kill(-C, 0): %s; kill(-C, SIGINT): %s; ", ans(kill(-k, 0)), ans(kill(-k, SIGINT)));
         if (g > 0 && g != k) printf("kill(-that, 0): %s; ", ans(kill(-g, 0)));
         printf("TIOCSIG SIGINT: %s; ", ans(
-#if defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__FreeBSD__)
+#if defined(__OpenBSD__)
+            ioctl(m, TIOCSIG, &sig)
+#else
             ioctl(m, TIOCSIG, sig)
 #endif
         ));
