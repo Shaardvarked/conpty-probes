@@ -626,6 +626,16 @@ def eio(runs, out, notes):
             run(out, name, f"{name} run {n}", [str(exe), *args], 300)
 
 
+def fg_bsd(runs, out, notes):
+    """The fifteenth batch. The four BSDs: bsd/fgzombie_bsd.c, a foreground group with a living member, a zombie alone, or none."""
+    if os.uname().sysname not in ("FreeBSD", "OpenBSD", "NetBSD", "DragonFly"):
+        notes.append("fifteenth: not here (it is for the BSDs)")
+        return
+    exe = build(out, HERE / "bsd" / "fgzombie_bsd.c", "fgzombie_bsd", notes)
+    for n in range(1, runs + 1) if exe else []:
+        run(out, "fgzombie_bsd", f"fgzombie_bsd run {n}", [str(exe)], 60)
+
+
 def write_after_eio(runs, out, notes):
     """The fourteenth batch. Linux: linux/write_after_eio.c, the master's writes while no slave is open and the leader lives."""
     if os.uname().sysname != "Linux":
@@ -810,6 +820,8 @@ def work(runs, out, only="all"):
         eio(runs, out, notes)
     elif only == "fourteenth":
         write_after_eio(runs, out, notes)
+    elif only == "fifteenth":
+        fg_bsd(runs, out, notes)
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -854,10 +866,10 @@ def main():
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
                     "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth",
-                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth") + SEVENTH_WORDS:
+                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth", "fifteenth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
                  "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth, "
-                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth or fourteenth")
+                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth, fourteenth or fifteenth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
