@@ -28,6 +28,8 @@ pressure) as this program's user alone, then saves the kernel's log lines that n
 (through sudo where it asks for no password) into OUTDIR/memorystatus-log.txt. "eleventh-c" runs its set c (many
 sessions closed and killed, a hangup the anchor cannot forward, the anchor's 200 turns), and close-many's first two
 configurations again as root.
+With GRACE_CASES in the environment (case names with spaces between), the user's pass of an eleventh word runs those
+cases alone, and notes.txt says so.
 "fifth" runs py/master_modes.py, py/proc_state_any.py, c/threads.c, c/spawn.c and, on Linux, linux/linuxmore.c, in
 the two passes "fourth" has.
 "fourth" runs the second batch, py/tiocsig_more.py, c/ptyfacts.c and, on Linux, linux/pidfdstate.c, in two passes.
@@ -503,7 +505,10 @@ def anchor_grace(runs, out, notes, which):
     for key in ("hw.memsize", "hw.logicalcpu", "kern.maxfilesperproc", "kern.memorystatus_vm_pressure_level", "vm.swapusage"):
         notes.append(f"{key}: " + sh(["/usr/sbin/sysctl", "-n", key]))
     started = time.time()
-    run(out, "anchor_grace", f"anchor_grace {runs} set {which}", [str(exe), str(runs), "--set", which], 5400)
+    cases = (os.environ.get("GRACE_CASES") or "").split()      # these cases of the set alone, on a machine that is not to run all of it
+    if cases:
+        notes.append(f"anchor_grace set {which}: these cases alone (GRACE_CASES): {' '.join(cases)}")
+    run(out, "anchor_grace", f"anchor_grace {runs} set {which}", [str(exe), str(runs), *(cases or ["--set", which])], 5400)
     if which == "b":
         memorystatus_log(out, notes, int((time.time() - started) / 60) + 2)
     if not GRACE_ROOT[which]:
