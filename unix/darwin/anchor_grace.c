@@ -4,7 +4,7 @@
  * from a refusing one (EPERM). This program times, target by target, how long that window lasts. darwin/anchor.c is
  * included for its helpers (its main is renamed and not called); none of its cases runs here.
  *
- *   anchor_grace RUNS [--seed N] [--set a] [CASE...]
+ *   anchor_grace RUNS [--seed N] [--set a|b|c] [CASE...]
  *
  * With no CASE and no --set, set a. The cases run once each per run, RUNS times, in an order shuffled each run from
  * the seed (printed first; --seed gives it). Run as root, the cases are named with "-root" after them. O is this
@@ -32,7 +32,8 @@
  *
  * L, O's child, calls setsid and TIOCSCTTY on the slave, ignores SIGTTOU and opens /dev/tty (O_RDWR, O_NOCTTY,
  * O_NONBLOCK, O_CLOEXEC) and keeps it and the slave, as an anchor keeps its session's terminal. Then, ten times a run
- * (twenty for mem-1g-random, five for mem-4g-random, three for mem-8g-random), it forks T with the slave as its standard input, output and
+ * (twenty for mem-1g-random, five for mem-4g-random, three for mem-8g-random), it forks T with the slave as its
+ * standard input, output and
  * error, in a group of its own that L makes the foreground group; T sets SIGHUP and SIGTTOU to their defaults, sets
  * itself up and tells L what it made, then waits in pause(). L waits for that word up to 30 s (120 s for 2 GiB and
  * more) and signals no target that has not given it. 20 ms after the word, just before the signal, L reads T's
@@ -58,7 +59,59 @@
  * first EPERM and the look that reaped; T's wait status; and the settling.
  * Each run of a case then gives a line "CASE run N: ..." with the load, the number of targets, and the memory (its
  * parts, and the counters of compression and swap), the pressure level, the swap used and the load average at the
- * start and the end. */
+ * start and the end.
+ *
+ * Set b, memory pressure: pressure-TARGET-SIGNAL, TARGET one of plain, mem-256m-touch and mem-1g-random, five targets
+ * a run, timed as set a's with 30 s to be reaped whatever the kind. Once a run, before its cases, O starts M, which
+ * writes memory the compressor cannot shrink in 64 MiB pieces until the pressure level reads 2 or more, the swap used
+ * has grown by 512 MiB, under 1 GiB is available, or a reading fails. M then holds that memory until the run's end,
+ * rewriting it in 16 MiB parts, one every 62.5 ms, and reading the level every 10 ms: where the level has read 1 for
+ * 3 s it adds a piece, one every 0.5 s at most (none once the swap used has grown by 2 GiB, under 1 GiB is available,
+ * or it holds as much as the machine's memory); at level 4 it rewrites nothing and frees a quarter of its pieces, and
+ * a quarter more each 0.25 s that level 4 lasts; it ends if level 4 lasts 1 s, if the level cannot be read, if it
+ * holds nothing, or if O has gone. A target that holds memory is aged before its signal: L waits until its resident
+ * size is half its footprint or less, 10 s at most. T gives its own count of its memory (task_info TASK_VM_INFO:
+ * resident, internal, compressed, footprint, ledger_swapins) before the ageing and before the signal. Each target's
+ * line has those counts, the ageing, the level and what M held at the signal, and the machine's compressions,
+ * swapouts and swapins from T's word to its reap. Each case's line says what M held at its start and its end. A line
+ * "pressure-ramp run N: ..." gives the run's ramp: the machine before M, what M wrote and why it stopped, the machine
+ * then, its rewrites, its sheddings at level 4, the pieces it added, the most and the least it held, its time at each
+ * level, why it last added no piece, how it ended, and the machine after it.
+ *
+ * Set c, the anchor's answers.
+ *
+ * close-many-NAME, close-many-NAME-cpu and close-many-NAME-at-once, NAME one of 256m-touch-10 (ten sessions, each
+ * with a mem-256m-touch target), plain-50, 1g-random-2 and 1g-random-max (as many mem-1g-random targets as 40% of
+ * the machine's memory holds, ten at most; not run where that is two or fewer). Each session has an L and a T of its
+ * own, T waiting in pause(). When every T has given its word (one wait of 180 s for all), O closes the masters one
+ * after another. Each L, at the kernel's SIGHUP, forwards it as the anchor forwards a hangup: SIGHUP to T's group and
+ * then SIGCONT, and where the group answers EPERM, T's own answer. Then L sends the kill an owner would send next: as
+ * soon as T's group answers EPERM to a null signal, T's exit begun (the cases named -at-once send it straight after
+ * the forward), and waits for the reap, looking each millisecond. Each session gives a line: O's close to the SIGHUP,
+ * the forward's answers, the kill's answers, and the times from the SIGHUP, the forward's end, the kill and the
+ * group's first EPERM to the reap. The run's line gives the sessions that were ready, how long O's closes took, the
+ * most sessions at once between their SIGHUP and their reap, and the most exits in progress at once (from the group's
+ * first EPERM to the reap).
+ *
+ * hangup-KIND and hangup-KIND-sandboxed, ten targets a run, KIND one of: plain (T reads the slave); mem-1g-random
+ * and threads-512 (the same after that set-up); writer (1,024 bytes queued on the slave, then a write of 1 byte,
+ * which waits); bash and zsh (/bin/bash --norc --noprofile -i and /bin/zsh -f -i, a history file seeded with 10,000
+ * lines, O typing "echo hangup-test" once the prompt is quiet, and for zsh "setopt rcs" before it on the same line,
+ * without which zsh -f saves no history); stopped (T stops itself with SIGSTOP after its word). L is this program
+ * run again (--hangup-leader), in the -sandboxed cases under sandbox-exec with the profile "(version 1)(allow
+ * default)(deny signal (target children))", which refuses its signals to T. O closes the master. L, at the kernel's
+ * SIGHUP, forwards it as the anchor does. Where the SIGHUP's answer is a refusal (the group EPERM and T's own EPERM),
+ * the hangup cannot be sent, and L turns as the anchor does, a wait of 1 ms and a waitpid, counting its turns and
+ * timing the first 200 (after which the anchor reports a refusal); L goes on turning until the reap or its cap (30 s
+ * for mem-1g-random, 2 s for stopped, 10 s for the others), and O then ends T. T stamps the time its read or write
+ * returned, and what it returned. Each target's line has O's close to the SIGHUP and to T's return, the stretch over
+ * which T's own answer read EPERM and its first own answer of 0, the forward's answers and what they are to the
+ * anchor, the turns to the reap and the time of the first 200, O's close to the reap, the shell's history file
+ * afterwards (its lines and its last line), and T's wait status.
+ *
+ * turns-200, turns-200-cpu, turns-200-sandboxed and turns-200-sandboxed-cpu: L (this program run again,
+ * --turns-leader) forks a T that waits, and ten times a run turns 200 times as above, T not ending: the time of the
+ * 200 turns and the longest turn. */
 #define main anchor_main
 #include "anchor.c"
 #undef main
