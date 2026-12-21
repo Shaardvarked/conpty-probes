@@ -43,9 +43,9 @@
  * millisecond (nanosleep of 1 ms) until it has reaped T: at the group (kill(-T, 0)); where the group answers EPERM,
  * at T's own answer (kill(T, 0)), as the anchor asks it; and at waitpid(T, WNOHANG), timing
  * that call; the reap's time is when the waitpid that reaped returned. At the first EPERM it reads T's sizes again, as
- * an anchor that scaled its grace would. It gives up after 5 s (30 s for 1 GiB and more): SIGKILL and a wait. After a
- * target of 256 MiB or more, L waits until the memory available is within 5% of what it was before that target, 2 s
- * at most, and says whether it got there.
+ * an anchor that scaled its grace would. It gives up after 5 s (30 s for 1 GiB and more, and for every target of set
+ * b): SIGKILL and a wait. After a target of 256 MiB or more, L waits until the memory available is within 5% of what
+ * it was before that target, 2 s at most, and says whether it got there.
  *
  * Each target gives a line of its own, "CASE run N target K: ...": what T made and how long it took; its footprint
  * and resident size; the memory available and the pressure level at the signal; the signal's answers; the time from
@@ -82,13 +82,32 @@ static int logical_cpus(void)
     return n;
 }
 
-static int vm_now(vm_statistics64_data_t *vs)
+/* The machine's page counts (host_statistics64, HOST_VM_INFO64). The kernel's structure has grown by revisions, and an
+ * SDK names the members of its own day alone: "swapped_count", the first member after the first revision's, is in
+ * macOS 26's SDK and not in 15's. So this asks with room for more words than either SDK names and goes by the count
+ * the kernel returns (it fills what it knows and returns that revision's count): one source builds against both SDKs,
+ * and "in swap" is given where the running kernel gave it. */
+#define VM_REV1_WORDS ((mach_msg_type_number_t)((offsetof(vm_statistics64_data_t, total_uncompressed_pages_in_compressor) + sizeof(uint64_t)) / sizeof(integer_t)))
+struct vm_counts {
+    vm_statistics64_data_t v;                        /* its first revision's members, which every SDK here names */
+    int has_swapped;                                 /* whether the kernel returned the second revision's member */
+    uint64_t swapped;                                /* "swapped_count": the compressor's pages now stored in swap */
+};
+
+static int vm_now(struct vm_counts *c)
 {
-    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    union { vm_statistics64_data_t v; integer_t words[VM_REV1_WORDS + 64]; } u;      /* the call takes 256 words at most */
+    mach_msg_type_number_t cnt = sizeof u.words / sizeof u.words[0];
+    memset(&u, 0, sizeof u);
     mach_port_t h = mach_host_self();                /* asked here: a port name of O's means nothing in its children */
-    kern_return_t kr = host_statistics64(h, HOST_VM_INFO64, (host_info64_t)vs, &cnt);
+    kern_return_t kr = host_statistics64(h, HOST_VM_INFO64, (host_info64_t)u.words, &cnt);
     mach_port_deallocate(mach_task_self(), h);
-    return kr == KERN_SUCCESS ? 0 : -1;
+    if (kr != KERN_SUCCESS || cnt < VM_REV1_WORDS) return -1;
+    c->v = u.v;
+    c->has_swapped = cnt >= VM_REV1_WORDS + sizeof(uint64_t) / sizeof(integer_t);
+    c->swapped = 0;
+    if (c->has_swapped) memcpy(&c->swapped, &u.words[VM_REV1_WORDS], sizeof c->swapped);
+    return 0;
 }
 
 static long long mib_of(uint64_t pages) { return (long long)(pages * host_page >> 20); }
@@ -97,9 +116,9 @@ static long long mib_of(uint64_t pages) { return (long long)(pages * host_page >
  * purgeable pages are also in the active or inactive counts is not known, so they are left out here and given apart */
 static long long available_mib(void)
 {
-    vm_statistics64_data_t vs;
-    if (vm_now(&vs) != 0) return -1;
-    return mib_of((uint64_t)vs.free_count + vs.inactive_count);
+    struct vm_counts c;
+    if (vm_now(&c) != 0) return -1;
+    return mib_of((uint64_t)c.v.free_count + c.v.inactive_count);
 }
 
 static const char *vm_words(void)                    /* the parts, and the counters of compression and swap */
@@ -107,20 +126,33 @@ static const char *vm_words(void)                    /* the parts, and the count
     static char b[2][320];
     static int next;
     char *o = b[next++ % 2];
-    vm_statistics64_data_t vs;
-    if (vm_now(&vs) != 0) return "host_statistics64 failed";
-    snprintf(o, sizeof b[0], "free %lld MiB (speculative %lld), inactive %lld, purgeable %lld, compressor %lld MiB, in swap %lld MiB, "
-             "compressions %llu, decompressions %llu, swapouts %llu, swapins %llu", mib_of(vs.free_count), mib_of(vs.speculative_count),
-             mib_of(vs.inactive_count), mib_of(vs.purgeable_count), mib_of(vs.compressor_page_count), mib_of(vs.swapped_count),
-             (unsigned long long)vs.compressions, (unsigned long long)vs.decompressions, (unsigned long long)vs.swapouts,
-             (unsigned long long)vs.swapins);
+    struct vm_counts c;
+    char swapped[48] = "in swap not given by this kernel";
+    if (vm_now(&c) != 0) return "host_statistics64 failed";
+    if (c.has_swapped) snprintf(swapped, sizeof swapped, "in swap %lld MiB", mib_of(c.swapped));
+    snprintf(o, sizeof b[0], "free %lld MiB (speculative %lld), inactive %lld, purgeable %lld, compressor %lld MiB, %s, "
+             "compressions %llu, decompressions %llu, swapouts %llu, swapins %llu", mib_of(c.v.free_count), mib_of(c.v.speculative_count),
+             mib_of(c.v.inactive_count), mib_of(c.v.purgeable_count), mib_of(c.v.compressor_page_count), swapped,
+             (unsigned long long)c.v.compressions, (unsigned long long)c.v.decompressions, (unsigned long long)c.v.swapouts,
+             (unsigned long long)c.v.swapins);
     return o;
 }
+
+static const char *level_file;                       /* --level-file, a test: the level is this file's first digit */
 
 static int pressure_level(void)
 {
     int v = -1;
     size_t len = sizeof v;
+    if (level_file) {
+        char c = 0;
+        int fd = open(level_file, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (read(fd, &c, 1) == 1 && c >= '0' && c <= '9') v = c - '0';
+            close(fd);
+        }
+        return v;
+    }
     if (sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &len, NULL, 0) != 0) return -1;
     return v;
 }
@@ -498,6 +530,17 @@ static int ask_t(int cmd, int from_t, char *buf, size_t size)
     return hear_text(from_t, 5000, buf, size) == 0;
 }
 
+/* Set b's ramp, M: what it shares with O and with every L (see ramp_role). */
+struct ramp_shared {
+    volatile uint64_t rewrites;                      /* 16 MiB parts rewritten */
+    volatile int shed, grown, stuck;                 /* sheddings at level 4; pieces added while holding; why it last could not add one */
+    volatile int live, most, least;                  /* the 64 MiB pieces M holds, and the most and the fewest it held */
+    volatile double hold_from, hold_end;
+    volatile double at_level[5];                     /* seconds of the hold at each level read, 0 to 4 */
+};
+
+static struct ramp_shared *ramp;
+
 /* One target: forks T, waits for its word, signals its group and looks until the reap. Its line goes to O. Each
  * answer's time is read just after the call that gave it. */
 static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int age, struct tally *tl)
@@ -570,7 +613,7 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
         tl->set_up_short++;
         add("T's set-up", "fell short of the table: not to be counted");
     }
-    vm_statistics64_data_t v0;
+    struct vm_counts v0;
     int have_v0 = vm_now(&v0) == 0;
     if (age) {                                       /* set b: until half of T's footprint is no longer resident, 10 s at most */
         char own[320];
@@ -598,7 +641,8 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
     nap(20);                                         /* as anchor_third.c: 20 ms after T's word */
     double la[3] = {0, 0, 0};
     getloadavg(la, 3);
-    add("at the signal", "%lld MiB available, pressure level %d, load %.2f", available_mib(), pressure_level(), la[0]);
+    if (age && ramp) add("at the signal", "%lld MiB available, pressure level %d, load %.2f, M holding %d MiB", available_mib(), pressure_level(), la[0], ramp->live * 64);
+    else add("at the signal", "%lld MiB available, pressure level %d, load %.2f", available_mib(), pressure_level(), la[0]);
     double t0 = now();
     errno = 0;
     int r = kill(-t, sig);
@@ -610,7 +654,7 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
         add("the signal", "%s, SIGCONT %s", rc_e(r, e), rc_e(r2, e2));
     } else
         add("the signal", "%s", rc_e(r, e));
-    double cap = KINDS[kind].mem >= ((uint64_t)1 << 30) ? 30.0 : 5.0;
+    double cap = KINDS[kind].mem >= ((uint64_t)1 << 30) || age ? 30.0 : 5.0;         /* set b: 30 s for every kind */
     double last = now(), first_eperm = -1, first_ending = -1, first_own_eperm = -1, last_own_eperm = -1, gap_before = 0, gap_in = 0,
            took = -1, wait_call = 0, gap_at_eperm = -1, gap_at_reap = -1, size_query = -1;
     int looks = 0, own_eperm_looks = 0, wait_err = 0;
@@ -690,11 +734,11 @@ static void one_target(int s, int tty, int kind, int sig, int k, int to_o, int a
         add("looks", "%d", looks);
     }
     add("T's wait status", "%s", status_words(st));
-    vm_statistics64_data_t v1;
+    struct vm_counts v1;
     if (have_v0 && vm_now(&v1) == 0)
         add("the machine's counters from T's word to its reap", "compressions +%llu, swapouts +%llu, swapins +%llu",
-            (unsigned long long)(v1.compressions - v0.compressions), (unsigned long long)(v1.swapouts - v0.swapouts),
-            (unsigned long long)(v1.swapins - v0.swapins));
+            (unsigned long long)(v1.v.compressions - v0.v.compressions), (unsigned long long)(v1.v.swapouts - v0.v.swapouts),
+            (unsigned long long)(v1.v.swapins - v0.v.swapins));
     if (before >= 0) {                               /* settle: back within 5% of what was available, 2 s at most */
         double s0 = now();
         long long a = available_mib();
@@ -821,23 +865,30 @@ out:
 
 /* ---------------------------------------------------------------- set b: the pressure ramp, one a run */
 
-struct ramp_shared {
-    volatile uint64_t rewrites;                      /* 16 MiB parts rewritten */
-    volatile int halved, live;                       /* live: the 64 MiB pieces M holds */
-    volatile double hold_from, hold_end;
-};
-
-static struct ramp_shared *ramp;
 static long long ramp_max_mib;                       /* --ramp-max-mib, for testing the ramp's mechanics without pressure; 0 no limit */
 static pid_t ramp_pid;
 static char ramp_words[1600];
 static char ramp_end[200];                           /* how M ended, once O knows */
 
-/* M: writes incompressible memory in 64 MiB pieces until the swap used has grown by 512 MiB since it started, the
- * pressure level reads 4, or under 1 GiB is available; a reading it cannot make stops its growth too. It says so,
- * then holds the memory, rewriting it in 16 MiB parts, one every 62.5 ms (256 MiB/s), and reading the level every
- * 10 ms and between parts. At level 4 it frees half its pieces and rewrites nothing; it ends if level 4 lasts 1 s, if
- * the level cannot be read, if it holds nothing, or if O has gone. */
+static const char *const RAMP_STUCK[] = {"none", "the swap used had grown by 2 GiB", "under 1 GiB was available", "it held as much as the machine's memory",
+                                         "it was at --ramp-max-mib (a test, not pressure)", "mmap failed", "a reading failed", "it had 8192 pieces"};
+
+static uint64_t *ramp_piece(size_t psize)
+{
+    uint64_t *p = mmap(NULL, psize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    fill_random(p, psize / sizeof *p);
+    return p;
+}
+
+/* M: writes incompressible memory in 64 MiB pieces until the pressure level reads 2 or more, the swap used has grown
+ * by 512 MiB since it started, or under 1 GiB is available; a reading it cannot make stops its growth too. It says so,
+ * then holds: it rewrites its memory in 16 MiB parts, one every 62.5 ms (256 MiB/s), reads the level every 10 ms and
+ * between parts, and keeps the level at 2 or 3 as far as it can. Where the level has read 1 (or 0) for 3 s it adds a
+ * piece, one every 0.5 s at most, and none once the swap used has grown by 2 GiB, under 1 GiB is available, or it
+ * holds as much as the machine's memory. At level 4 it rewrites nothing and frees a quarter of its pieces, and a
+ * quarter more each 0.25 s that level 4 lasts. It ends if level 4 lasts 1 s, if the level cannot be read, if it holds
+ * nothing, or if O has gone. */
 static void ramp_role(int to_o, long long swap0, pid_t parent)
 {
     enum { MAXP = 8192 };
@@ -856,12 +907,13 @@ static void ramp_role(int to_o, long long swap0, pid_t parent)
             why = whyb;
             break;
         }
-        if (sw - swap0 >= 512) {
-            why = "the swap used had grown by 512 MiB";
+        if (lv >= 2) {
+            snprintf(whyb, sizeof whyb, "the pressure level read %d", lv);
+            why = whyb;
             break;
         }
-        if (lv >= 4) {
-            why = "the pressure level read 4";
+        if (sw - swap0 >= 512) {
+            why = "the swap used had grown by 512 MiB";
             break;
         }
         if (av < 1024) {
@@ -872,15 +924,14 @@ static void ramp_role(int to_o, long long swap0, pid_t parent)
             why = "it reached --ramp-max-mib (a test, not pressure)";
             break;
         }
-        uint64_t *p = mmap(NULL, psize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p == MAP_FAILED) {
+        uint64_t *p = ramp_piece(psize);
+        if (!p) {
             why = "mmap failed";
             break;
         }
-        fill_random(p, psize / sizeof *p);
         piece[n++] = p;
     }
-    ramp->live = n;
+    ramp->live = ramp->most = ramp->least = n;
     ramp->hold_from = now();
     char b[800];
     snprintf(b, sizeof b, "M wrote %d MiB in %.1f s and stopped as %s, then %s", n * 64, ramp->hold_from - t0, why, machine_words());
@@ -888,30 +939,65 @@ static void ramp_role(int to_o, long long swap0, pid_t parent)
     close(to_o);
     int live = n;
     unsigned next = 0;
-    double crit = -1, last = now();
+    double crit = -1, shed_at = -1, calm = -1, grew = now(), last = now(), prev = now();
     for (;;) {
         if (getppid() != parent) _exit(0);
         int lv = pressure_level();
+        double t = now();
         if (lv < 0) {
-            ramp->hold_end = now();
+            ramp->hold_end = t;
             _exit(5);
         }
+        ramp->at_level[lv > 4 ? 4 : lv] += t - prev;
+        prev = t;
         if (lv >= 4) {
+            calm = -1;
             if (crit < 0) {
-                crit = now();
-                for (int i = live / 2; i < live; i++) munmap(piece[i], psize);
-                live /= 2;
-                ramp->live = live;
-                ramp->halved++;
-            } else if (now() - crit >= 1.0) {
-                ramp->hold_end = now();
+                crit = t;
+                shed_at = -1;
+            }
+            if (t - crit >= 1.0) {
+                ramp->hold_end = t;
                 _exit(4);
             }
-        } else
+            if (shed_at < 0 || t - shed_at >= 0.25) {
+                int drop = live >= 4 ? live / 4 : 1;                         /* a quarter; the last three go one at a time */
+                for (int i = live - drop; i < live; i++) munmap(piece[i], psize);
+                live -= drop;
+                ramp->live = live;
+                if (live < ramp->least) ramp->least = live;
+                ramp->shed++;
+                shed_at = t;
+            }
+        } else {
             crit = -1;
+            if (lv <= 1) {
+                if (calm < 0) calm = t;
+            } else
+                calm = -1;
+        }
         if (live == 0) {
             ramp->hold_end = now();
             _exit(6);
+        }
+        if (lv <= 1 && calm >= 0 && t - calm >= 3.0 && t - grew >= 0.5) {
+            long long sw = swap_used_mib(), av = available_mib();
+            int stuck = 0;
+            if (sw < 0 || av < 0) stuck = 6;
+            else if (sw - swap0 >= 2048) stuck = 1;
+            else if (av < 1024) stuck = 2;
+            else if ((uint64_t)(live + 1) * 64 > mem_total >> 20) stuck = 3;
+            else if (ramp_max_mib > 0 && (long long)(live + 1) * 64 > ramp_max_mib) stuck = 4;
+            else if (live >= MAXP) stuck = 7;
+            else if (!(piece[live] = ramp_piece(psize))) stuck = 5;
+            else {
+                live++;
+                ramp->live = live;
+                if (live > ramp->most) ramp->most = live;
+                ramp->grown++;
+            }
+            ramp->stuck = stuck;
+            grew = now();
         }
         if (lv < 4 && now() - last >= 0.0625) {
             unsigned i = next++ % ((unsigned)live * 4);
@@ -947,11 +1033,7 @@ static void ramp_start(void)
         }
         ramp = p;
     }
-    ramp->rewrites = 0;
-    ramp->halved = 0;
-    ramp->live = 0;
-    ramp->hold_from = 0;
-    ramp->hold_end = 0;
+    memset(ramp, 0, sizeof *ramp);
     long long swap0 = swap_used_mib();
     char before[600];
     snprintf(before, sizeof before, "%s", machine_words());
@@ -1020,7 +1102,12 @@ static void ramp_stop(int run)
         double held = (ramp->hold_end > 0 ? ramp->hold_end : now()) - ramp->hold_from;
         add("M's rewrites while it held", "%llu of 16 MiB in %.1f s, %.0f MiB/s", (unsigned long long)ramp->rewrites, held,
             held > 0 ? ramp->rewrites * 16.0 / held : 0.0);
-        add("M's halvings at level 4", "%d", ramp->halved);
+        add("M's sheddings at level 4 (a quarter of its pieces each)", "%d", ramp->shed);
+        add("M's pieces added while it held", "%d of 64 MiB", ramp->grown);
+        add("M's holding", "%d MiB at most, %d MiB at least, %d MiB at the end", ramp->most * 64, ramp->least * 64, ramp->live * 64);
+        add("M's time at each level while it held", "0: %.1f s, 1: %.1f s, 2: %.1f s, 3: %.1f s, 4: %.1f s", ramp->at_level[0], ramp->at_level[1],
+            ramp->at_level[2], ramp->at_level[3], ramp->at_level[4]);
+        add("why M last added no piece at level 1", "%s", RAMP_STUCK[ramp->stuck >= 0 && ramp->stuck < 8 ? ramp->stuck : 0]);
     }
     add("M's end", "%s", how);
     add("after M", "%s", machine_words());
@@ -2058,7 +2145,7 @@ int main(int argc, char **argv)
     if (argc >= 4 && !strcmp(argv[1], "--hangup-leader")) _exit(hangup_leader(atoi(argv[2]), argv[3]));
     if (argc >= 2 && !strcmp(argv[1], "--turns-leader")) _exit(turns_leader());
     if (argc < 2 || atoi(argv[1]) <= 0) {
-        fprintf(stderr, "usage: anchor_grace RUNS [--seed N] [--set a|b|c] [--ramp-max-mib N] [CASE...], RUNS 1 or more\n");
+        fprintf(stderr, "usage: anchor_grace RUNS [--seed N] [--set a|b|c] [--ramp-max-mib N] [--level-file PATH] [CASE...], RUNS 1 or more\n");
         return 2;
     }
     int runs = atoi(argv[1]);
@@ -2075,6 +2162,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[k], "--seed") && k + 1 < argc) seed = strtoull(argv[++k], NULL, 10);
         else if (!strcmp(argv[k], "--set") && k + 1 < argc) set = argv[++k];
         else if (!strcmp(argv[k], "--ramp-max-mib") && k + 1 < argc) ramp_max_mib = atoll(argv[++k]);
+        else if (!strcmp(argv[k], "--level-file") && k + 1 < argc) level_file = argv[++k];
         else if (ncases < 64) cases[ncases++] = argv[k];
     }
     if (!ncases && (!set || !strcmp(set, "a"))) {
@@ -2116,6 +2204,8 @@ int main(int argc, char **argv)
     rng = seed ? seed : 1;
     printf("# anchor_grace: seed %llu; hw.memsize %llu MiB; page %lu bytes; logical CPUs %d; %s\n", (unsigned long long)seed,
            (unsigned long long)(mem_total >> 20), (unsigned long)host_page, logical_cpus(), machine_words());
+    if (ramp_max_mib > 0) printf("# a test, not a measurement: --ramp-max-mib %lld\n", ramp_max_mib);
+    if (level_file) printf("# a test, not a measurement: the pressure level is read from a file (--level-file)\n");
     fflush(stdout);
     for (int run = 1; run <= runs; run++) {
         const char *order[64];
