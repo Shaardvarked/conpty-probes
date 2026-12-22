@@ -637,6 +637,17 @@ def exc_back(runs, out, notes):
             run(out, "excback", f"excback {host} run {n}", [str(exe), host], 60)
 
 
+def kinfo_exit(runs, out, notes):
+    """The seventeenth batch. macOS: darwin/kinfoexit.sh, whether sysctl's KERN_PROC_PID says that a process is in its exit when
+    libproc's short record does, and which of a sandbox's rules refuse each (darwin/kinfoexit.c, heldexit.c, portexec.c)."""
+    if os.uname().sysname != "Darwin":
+        notes.append("seventeenth: not here (it is for macOS)")
+        return
+    exes = [build(out, HERE / "darwin" / f"{name}.c", name, notes) for name in ("kinfoexit", "heldexit", "portexec")]
+    for n in range(1, runs + 1) if all(exes) else []:
+        run(out, "kinfoexit", f"kinfoexit run {n}", ["sh", str(HERE / "darwin" / "kinfoexit.sh"), *map(str, exes)], 300)
+
+
 def fg_bsd(runs, out, notes):
     """The fifteenth batch. The four BSDs: bsd/fgzombie_bsd.c, a foreground group with a living member, a zombie alone, or none."""
     if os.uname().sysname not in ("FreeBSD", "OpenBSD", "NetBSD", "DragonFly"):
@@ -835,6 +846,8 @@ def work(runs, out, only="all"):
         fg_bsd(runs, out, notes)
     elif only == "sixteenth":
         exc_back(runs, out, notes)
+    elif only == "seventeenth":
+        kinfo_exit(runs, out, notes)
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -879,10 +892,10 @@ def main():
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
                     "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth",
-                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth") + SEVENTH_WORDS:
+                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth", "seventeenth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
                  "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth, "
-                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth, fourteenth, fifteenth or sixteenth")
+                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth, fourteenth, fifteenth, sixteenth or seventeenth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
