@@ -9,7 +9,7 @@
  * Then, five times, a child between its fork and its exec sets the mask 0x17fe to none, reads its port, behavior and flavor
  * for EXC_CORPSE_NOTIFY, and sets those for EXC_RESOURCE, or none where it has no port there. After its exec it prints the
  * calls' answers and its ports, and aborts. Each line says how the child ended, after how long, and whether the parent's
- * port heard of it. The first child of each case is one that changes nothing ("as inherited"), and does not abort. */
+ * port heard of it, up to 1 s after the end. The first child of each case is one that changes nothing ("as inherited"), and does not abort. */
 #include <mach/mach.h>
 #include <signal.h>
 #include <stdio.h>
@@ -74,6 +74,7 @@ int main(int argc, char **argv)
             got = waitpid(c, &st, WNOHANG);
         }
         double ms = now() - t;
+        if (heard == MACH_RCV_TIMED_OUT) heard = mach_msg(&msg.h, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, sizeof msg, port, 1000, MACH_PORT_NULL);   /* one sent as the child ended */
         if (heard == KERN_SUCCESS) mach_msg_destroy(&msg.h);
         if (got == 0) { kill(c, SIGKILL); waitpid(c, &st, 0); }
         printf("      %s by %s %d; the parent's port heard: %s\n", got ? "ended" : "still there after 5 s or at the message, ended", WIFEXITED(st) ? "exit" : "signal",
