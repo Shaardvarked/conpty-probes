@@ -626,6 +626,17 @@ def eio(runs, out, notes):
             run(out, name, f"{name} run {n}", [str(exe), *args], 300)
 
 
+def exc_back(runs, out, notes):
+    """The sixteenth batch. macOS: darwin/excback.c, a child that gives its parent's exception ports back before its exec."""
+    if os.uname().sysname != "Darwin":
+        notes.append("sixteenth: not here (it is for macOS)")
+        return
+    exe = build(out, HERE / "darwin" / "excback.c", "excback", notes)
+    for host in ("untouched", "faults", "resource", "corpse", "every") if exe else ():
+        for n in range(1, runs + 1):
+            run(out, "excback", f"excback {host} run {n}", [str(exe), host], 60)
+
+
 def fg_bsd(runs, out, notes):
     """The fifteenth batch. The four BSDs: bsd/fgzombie_bsd.c, a foreground group with a living member, a zombie alone, or none."""
     if os.uname().sysname not in ("FreeBSD", "OpenBSD", "NetBSD", "DragonFly"):
@@ -822,6 +833,8 @@ def work(runs, out, only="all"):
         write_after_eio(runs, out, notes)
     elif only == "fifteenth":
         fg_bsd(runs, out, notes)
+    elif only == "sixteenth":
+        exc_back(runs, out, notes)
     elif only == "followup":
         for name, cases in FOLLOWUP.items():
             run(out, name, f"{name} {runs} followup", py(f"{name}.py", str(runs), *cases), 600)
@@ -866,10 +879,10 @@ def main():
     only = sys.argv[3] if len(sys.argv) > 3 else "all"
     if only not in ("all", "pidreuse", "sessid", "sidreuse", "python", "pidfdstate", "facts", "tiocsig", "second", "followup", "third", "both", "fourth",
                     "python-user", "refuse", "ending", "rootfirst", "user2", "pidmax", "yama", "facts-sdk", "fifth", "anchor", "eighth", "tenth",
-                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth", "fifteenth") + SEVENTH_WORDS:
+                    "eleventh-a", "eleventh-b", "eleventh-c", "twelfth", "thirteenth", "fourteenth", "fifteenth", "sixteenth") + SEVENTH_WORDS:
         sys.exit(f"unknown choice {only!r}: all, pidreuse, sessid, sidreuse, python, pidfdstate, facts, tiocsig, second, followup, third, both, "
                  "fourth, python-user, refuse, ending, rootfirst, user2, pidmax, yama, facts-sdk, fifth, anchor, seventh, seventh-user2, seventh-rootfirst, eighth, "
-                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth, fourteenth or fifteenth")
+                 "tenth, eleventh-a, eleventh-b, eleventh-c, twelfth, thirteenth, fourteenth, fifteenth or sixteenth")
     out.mkdir(parents=True, exist_ok=True)
     pid = os.fork()
     if pid == 0:
